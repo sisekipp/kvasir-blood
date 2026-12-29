@@ -5,7 +5,7 @@ its parent does. This is the guide. The designs of [the core](../openspec/change
 [supervision](../openspec/changes/archive/2026-12-29-supervision/design.md) explain why it is built this way.
 
 [An actor](#an-actor) · [Several kinds](#several-kinds-of-actors) · [Sending](#sending) · [Life cycle](#life-cycle) ·
-[Failures](#failures-and-traps) · [Supervision](#supervision) · [Watching](#watching) · [Beside other work](#beside-other-work) · [Limits](#limits) · [Testing](#testing)
+[Asking](#asking) · [Failures](#failures-and-traps) · [Supervision](#supervision) · [Watching](#watching) · [Beside other work](#beside-other-work) · [Limits](#limits) · [Testing](#testing)
 
 ## Add it
 
@@ -13,11 +13,12 @@ its parent does. This is the guide. The designs of [the core](../openspec/change
 Package {
     name: "my.app"
     deps: [Dep { name: "kvasir.actor", source: .Path { path: "../kvasir-blood/actor" }, caps: [] }]
-    caps: [.Scheduler]
+    caps: [.Scheduler, .Clock]
 }
 ```
 
-`kvasir.actor` has no capabilities of its own. It cannot open a file or a socket, and gets its threads from your `needs`.
+`kvasir.actor` has no capabilities of its own. It cannot open a file or a socket, and gets its threads and its clock
+from your `needs`.
 
 ## An actor
 
@@ -144,6 +145,85 @@ Do not wait like this inside of an actor, because it holds up a worker. Keep the
 
 Messages from one actor to another arrive in the order in which they were sent. Between different senders there is no order.
 If a message is `linear`, for example because it owns a connection, the compiler refuses a program that ignores the answer.
+
+## Asking
+
+`tell` says something, `ask` wants to know something. The question carries a `Reply`, the right to answer it, and has a time
+limit. Here a desk asks for a price:
+
+```rust
+struct Price { cents: u64 }
+enum SupplierMsg { PriceOf { item: u64, reply: kvasir.actor.Reply<Price> } }
+```
+
+```rust
+        match c.ask(to, std.time.millis(100), { move reply: kvasir.actor.Reply<Price> => SupplierMsg.PriceOf { item, reply: move reply } }) {
+            .Ok(id) => s.open.push(id)
+            .Err(_) => s.silent += 1
+        }
+```
+
+Nobody waits for the answer. The desk goes on with its next message, and later its handler is told the outcome of each question,
+**exactly once**. The `AskId` says which question it was:
+
+```rust
+                // The outcome of a question, exactly once for each.
+                .Answered { ask, msg: .Price(p) } => note(mut all, ask, .Some(p.cents), c)
+                .Unanswered { ask } => note(mut all, ask, .None, c)
+```
+
+The supplier answers with `c.answer`. It does not need to know who has asked, and the compiler refuses an answer of another type:
+
+```rust
+            // Too late? Then the answer comes back, and here nobody needs it any more.
+            let _ = c.answer(move reply, Price { cents: item * factor })
+```
+
+A `Reply` is part of a message, so it can be passed on or kept for later. Then somebody else answers, and the asker does not notice.
+
+What you can rely on:
+
+- **There is always an outcome.** If the other actor is busy, has failed or is gone, `.Unanswered` arrives at the time limit.
+- **An answer is not refused by a full mailbox.** It waits its turn there like a message. For that, an actor can only have as many
+  open questions as its mailbox has places. One more comes back as `.Err(.Busy { msg })`.
+- **A refused question comes back at once**, as with `tell`, and nothing follows.
+- **An answer that nobody waits for comes back as `Late`**: after the time limit, the second one, or if the asker has ended.
+- **A restarted actor hears nothing of its old questions.** It can still answer those that wait in its own mailbox.
+- **Open questions hold up nothing**, neither the end of an actor nor a shutdown.
+
+> [!TIP]
+> If the other actor may end, [watch](#watching) it, and you need not wait for the time limit.
+
+### From outside
+
+In the last closure of `run_beside`, `sys.ask` waits for the answer in the calling thread. It returns at the latest when the time is
+over, the system has ended or the surrounding work is cancelled:
+
+```rust
+            match move sys.ask(desk, std.time.seconds(1), { move reply: kvasir.actor.Reply<Offer> => DeskMsg.Best { item, reply: move reply } }) {
+                .Ok(.Offer(o)) => found.with { mut f => f = .Some(o) }
+                _ => {}
+            }
+```
+
+Never call it in a handler, because it would hold up a worker. The whole program is [`examples/offers.blood`](../examples/offers.blood):
+
+```sh
+$ blood run kvasir.examples.offers.main
+best price 210, 1 without an answer
+```
+
+### A duty to answer
+
+Whoever forgets a question lets the asker wait until the limit. If that must not happen, put the `Reply` into a `linear` struct.
+Then every handler has to deal with it, or the program does not compile:
+
+```rust
+linear struct Duty { reply: kvasir.actor.Reply<Msg> }
+linear enum Msg { PriceOf(Duty), Price(u64) }
+```
+
+[`checks/refused/forgotten_question.blood`](../checks/refused/forgotten_question.blood) is such a program.
 
 ## Life cycle
 
@@ -316,7 +396,7 @@ message, and every state reaches `finish` before the cancelled work ends.
 |---|---|---|
 | `workers` | 4 | Threads that run actors |
 | `max_actors` | 1,024 | Living at the same time. The places are reserved at the start |
-| `mailbox` | 1,024 | Messages that wait for one actor |
+| `mailbox` | 1,024 | Messages that wait for one actor, and also its open questions |
 | `budget` | 16 | Messages an actor may process before it is somebody else's turn |
 | `calm` | 10 s | After this time without a failure, an actor's failures are counted from the beginning |
 
@@ -329,17 +409,17 @@ system stands still. Do slow work beside the actors, and send the result.
 
 The closures have only the effects that you give them, so a test can replace every service. It has to be a
 `shareable service`, because handlers run on several threads. With `Tasks.Deterministic`, each seed is another order of
-events, and a failure can be repeated exactly:
+events, and a failure can be repeated exactly. `SimClock` is a clock that only moves when everybody waits:
 
 ```rust
 test "closing it is a normal end" (seed: u64) {
     let _ = seed
-    let out = provide { std.tasks.Tasks.Deterministic } { serve([.Deposit(1), .Close]) }
+    let out = provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } { serve([.Deposit(1), .Close]) }
     assert out.exit == kvasir.actor.Exit.Stopped
 }
 ```
 
-Delays cost no time in a test. Add `std.tasks.SimClock`, and a pause of an hour is over at once, at exactly the right moment.
+So delays and time limits cost no time in a test. A pause of an hour is over at once, at exactly the right moment.
 [`examples/examples_tests.blood`](../examples/examples_tests.blood) checks every line of the output above that way.
 
 > [!NOTE]

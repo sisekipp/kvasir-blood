@@ -1,8 +1,8 @@
 namespace kvasir.actor
 
 /// The open questions of an actor, and the outcomes that its handler has not seen. Everything here
-/// is only changed under the asker's own lock. The model in `ask_model_tests.blood` describes the
-/// steps.
+/// is only changed under the asker's own lock, and `ask_conform_tests.blood` checks every step
+/// against a model.
 priv struct Asks {
     /// One place for each open question. Places are used again, numbers never are.
     places: Vec<Open>,
@@ -93,14 +93,17 @@ priv fn asks_close(mut k: Asks, number: u64, place: u32) -> bool {
     true
 }
 
-/// Takes back a question that was refused.
+/// Takes back a question that was refused. Its limit may have passed in the meantime, but the
+/// handler must not hear of it.
 priv fn slot_withdraw<A: ?Discard, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(mut s: Slot<A, M, F>, number: u64, place: u32) {
     if !has_asks(s) { return }
-    with_asks(mut s) { mut k => { let _ = asks_close(mut k, number, place) } }
+    with_asks(mut s) { mut k => if !asks_close(mut k, number, place) {
+        for _ in 0..k.missed.len() { if k.missed.pop_front() is .Some(n) { if n != number { k.missed.push_back(n) } } }
+    } }
 }
 
 /// Takes the answer out of `msg` if the question is still open. The flag says whether the asker has
-/// to be put into a queue. A full mailbox does not matter: `slot_enter` has kept room.
+/// to be put into a queue. A full mailbox does not matter, because `slot_enter` limits the answers.
 priv fn slot_answered<A: ?Discard, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable, R: ?Discard + std.Portable + std.Storable + Protocol<M>>(
     mut s: Slot<A, M, F>, gen: u32, number: u64, place: u32, mut msg: Option<R>,
 ) -> bool {

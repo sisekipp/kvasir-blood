@@ -1,0 +1,11 @@
+// refused: expected `kvasir.bench.Price`, found `kvasir.bench.Name`
+// A question for a price does not take a name.
+namespace kvasir.bench
+
+struct Price { cents: u64 }
+struct Name { text: str }
+enum Msg { Price(Price), Name(Name) }
+impl kvasir.actor.Protocol<Msg> for Price { fn wrap(move p: Self) -> Msg { .Price(move p) } }
+impl kvasir.actor.Protocol<Msg> for Name { fn wrap(move n: Self) -> Msg { .Name(move n) } }
+fn answer(c: kvasir.actor.Context<u64, Msg, u64>, move reply: kvasir.actor.Reply<Price>) { let _ = c.answer(move reply, Name { text: "tea" }) }
+pub fn main() -> u8 { 0 }

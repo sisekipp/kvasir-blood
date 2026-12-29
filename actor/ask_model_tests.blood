@@ -29,21 +29,25 @@ struct Desk {
     q0: Quest = Quest {}, q1: Quest = Quest {},
     pen: Pen = Pen.Rest,
     time: u8 = 0,
-    /// The deadline that the asker counts on, and those in the scheduler. 0 is none.
-    armed: u8 = 0, bell1: bool = false, bell2: bool = false,
+    /// Which question's answer the handler reads first, if there are two.
+    first: u8 = 0,
+    /// The deadline that the asker counts on, or 0, and how often each one is in the scheduler.
+    armed: u8 = 0, bell1: u8 = 0, bell2: u8 = 0,
     /// A worker that is about to enter the next deadline.
     rearm: u8 = 0,
     renewed: bool = false, over: bool = false, wrong: bool = false, unfair: bool = false,
 }
 @derive(Copy, Eq, Hash)
-enum Quill { Ask(u8), Go, Refuse, Answer(u8), Ring(u8), Rearm, Purge(u8), Read(u8), Renew, End, Tick }
-@derive(Copy, Eq) enum Blot { None, EnterLater, SecondAnswer, StaysOpen, NoRearm, KeepsOnRenew, KeepsRefused, IgnoresEarlier }
+enum Quill { Ask(u8), Go, Refuse, Answer(u8), Ring(u8), Rearm, Purge(u8), Read, Renew, End, Tick }
+@derive(Copy, Eq) enum Blot { None, EnterLater, SecondAnswer, StaysOpen, NoRearm, KeepsOnRenew, KeepsRefused, IgnoresEarlier,
+    /// Not mistakes, but the code does something else.
+    AnswersFirst, Disarms }
 @derive(Copy) struct Asker { blot: Blot = Blot.None }
 
 fn quest(d: Desk, q: u8) -> Quest { if q == 0 { d.q0 } else { d.q1 } }
 fn with_quest(d: Desk, q: u8, x: Quest) -> Desk { if q == 0 { Desk { q0: x, ..d } } else { Desk { q1: x, ..d } } }
-fn bell(d: Desk, due: u8) -> bool { if due == 1 { d.bell1 } else { d.bell2 } }
-fn with_bell(d: Desk, due: u8, on: bool) -> Desk { if due == 1 { Desk { bell1: on, ..d } } else { Desk { bell2: on, ..d } } }
+fn bell(d: Desk, due: u8) -> u8 { if due == 1 { d.bell1 } else { d.bell2 } }
+fn with_bell(d: Desk, due: u8, on: u8) -> Desk { if due == 1 { Desk { bell1: on, ..d } } else { Desk { bell2: on, ..d } } }
 /// The earliest time limit of an open question, or 0.
 fn next_limit(d: Desk) -> u8 {
     let a = if d.q0.open { d.q0.due } else { 0 }
@@ -57,19 +61,33 @@ fn enter(m: Asker, d: Desk, q: u8) -> (Desk, bool) {
     let first = d.armed == 0 || (x.due < d.armed && m.blot != Blot.IgnoresEarlier)
     (if first { Desk { armed: x.due, ..y } } else { y }, first)
 }
+fn more_bells(d: Desk, due: u8) -> Desk { with_bell(d, due, bell(d, due) + 1) }
+fn less_bells(d: Desk, due: u8) -> Desk { with_bell(d, due, bell(d, due) - 1) }
+/// What the handler is told next: first the questions without an answer, by their limits, then the
+/// answers in their order. 2 if there is nothing.
+fn next_news(d: Desk) -> u8 {
+    let (a, b) = (d.q0, d.q1)
+    if a.ready == 2 && b.ready == 2 { return if b.due < a.due { 1 } else { 0 } }
+    if a.ready == 2 { return 0 }
+    if b.ready == 2 { return 1 }
+    if a.ready == 1 && b.ready == 1 { return d.first }
+    if a.ready == 1 { 0 } else if b.ready == 1 { 1 } else { 2 }
+}
+/// `first` only means something while two answers wait.
+fn settled(d: Desk) -> Desk { if d.q0.ready == 1 && d.q1.ready == 1 { d } else { Desk { first: 0, ..d } } }
 fn expire(d: Desk, q: u8) -> Desk {
     let x = quest(d, q)
     if x.open && x.due <= d.time { with_quest(d, q, Quest { open: false, ready: 2, ..x }) } else { d }
 }
 
 impl verify.Named<Quill> for Asker {
-    fn action_name(_m: Self, a: Quill) -> str { match a { .Ask(l) => "ask for $l", .Go => "go on", .Refuse => "refuse", .Answer(q) => "answer $q", .Ring(l) => "ring $l", .Rearm => "enter the next deadline", .Purge(l) => "purge $l", .Read(q) => "read $q", .Renew => "restart", .End => "end", .Tick => "tick" } }
+    fn action_name(_m: Self, a: Quill) -> str { match a { .Ask(l) => "ask for $l", .Go => "go on", .Refuse => "refuse", .Answer(q) => "answer $q", .Ring(l) => "ring $l", .Rearm => "enter the next deadline", .Purge(l) => "purge $l", .Read => "read", .Renew => "restart", .End => "end", .Tick => "tick" } }
 }
 impl verify.Model<Desk, Quill> for Asker {
     fn init(_m: Self, mut out: Vec<Desk>) { out.push(Desk {}) }
     fn actions(m: Self, d: Desk, mut out: Vec<Quill>) {
         for a in [Quill.Ask(1), Quill.Ask(2), Quill.Go, Quill.Refuse, Quill.Answer(0), Quill.Answer(1), Quill.Ring(1), Quill.Ring(2), Quill.Rearm,
-            Quill.Purge(1), Quill.Purge(2), Quill.Read(0), Quill.Read(1), Quill.Renew, Quill.End, Quill.Tick] {
+            Quill.Purge(1), Quill.Purge(2), Quill.Read, Quill.Renew, Quill.End, Quill.Tick] {
             if verify.Model.step(m, d, a) is .Some(_) { out.push(a) }
         }
     }
@@ -90,7 +108,7 @@ impl verify.Model<Desk, Quill> for Asker {
                     let then: Pen = if m.blot == Blot.EnterLater { .Rest } else { .Send { q } }
                     .Some(Desk { pen: if first { .Arm { q, due } } else { then }, ..x })
                 }
-                .Arm { q, due } => .Some(Desk { pen: if m.blot == Blot.EnterLater { .Rest } else { .Send { q } }, ..with_bell(d, due, true) })
+                .Arm { q, due } => .Some(Desk { pen: if m.blot == Blot.EnterLater { .Rest } else { .Send { q } }, ..more_bells(d, due) })
                 .Send { q } => {
                     let x = with_quest(d, q, Quest { sent: true, owed: true, ..quest(d, q) })
                     .Some(Desk { pen: if m.blot == Blot.EnterLater { .Enter { q, due: quest(d, q).due } } else { .Rest }, ..x })
@@ -102,38 +120,41 @@ impl verify.Model<Desk, Quill> for Asker {
                 let x = quest(d, q)
                 if !x.sent || x.answers == 2 { return .None }
                 let ok = (x.open || (m.blot == Blot.SecondAnswer && x.ready == 0)) && !d.over
+                let last = m.blot == Blot.Disarms && ok && !quest(d, 1 - q).open
                 let y = Quest { answers: x.answers + 1, open: x.open && m.blot == Blot.StaysOpen, ..x }
                 // The first answer is accepted if it is in time.
                 let unfair = !ok && x.answers == 0 && d.time < x.due && !d.over && !d.renewed
-                .Some(with_quest(Desk { unfair: d.unfair || unfair, ..d }, q, if ok { Quest { ready: 1, taken: x.taken + 1, ..y } } else { Quest { late: x.late + 1, open: x.open, ..y } }))
+                let first = if !ok { d.first } else if quest(d, 1 - q).ready == 1 { 1 - q } else { q }
+                .Some(settled(with_quest(Desk { unfair: d.unfair || unfair, first, armed: if last { 0 } else { d.armed }, ..d }, q, if ok { Quest { ready: 1, taken: x.taken + 1, ..y } } else { Quest { late: x.late + 1, open: x.open, ..y } })))
             }
             .Ring(due) => {
-                if !bell(d, due) || due > d.time || d.rearm != 0 { return .None }
-                let x = with_bell(d, due, false)
+                if bell(d, due) == 0 || due > d.time || d.rearm != 0 { return .None }
+                let x = less_bells(d, due)
                 if d.armed != due || d.over { return .Some(x) }
                 let y = expire(expire(x, 0), 1)
                 let next = if m.blot == Blot.NoRearm { 0 } else { next_limit(y) }
                 .Some(Desk { armed: next, rearm: next, ..y })
             }
-            .Rearm => if d.rearm != 0 { .Some(Desk { rearm: 0, ..with_bell(d, d.rearm, true) }) } else { .None }
-            .Purge(due) => if bell(d, due) && d.armed != due { .Some(with_bell(d, due, false)) } else { .None }
-            .Read(q) => {
+            .Rearm => if d.rearm != 0 { .Some(Desk { rearm: 0, ..more_bells(d, d.rearm) }) } else { .None }
+            .Purge(due) => if bell(d, due) > 0 && d.armed != due { .Some(less_bells(d, due)) } else { .None }
+            .Read => {
+                let q = if m.blot == Blot.AnswersFirst && d.q0.ready == 2 && d.q1.ready == 1 { 1 } else { next_news(d) }
+                if d.pen != Pen.Rest || d.over || q == 2 { return .None }
                 let x = quest(d, q)
-                if d.pen != Pen.Rest || d.over || x.ready == 0 { return .None }
-                .Some(Desk { wrong: d.wrong || !x.owed, ..with_quest(d, q, Quest { ready: 0, owed: false, told: x.told + 1, ..x }) })
+                .Some(settled(Desk { wrong: d.wrong || !x.owed, ..with_quest(d, q, Quest { ready: 0, owed: false, told: x.told + 1, ..x }) }))
             }
             // Drops the list. Answers that wait go to `discard`.
             .Renew => {
                 if d.pen != Pen.Rest || d.renewed || d.over { return .None }
-                let a = Quest { owed: false, ..d.q0 }
-                let b = Quest { owed: false, ..d.q1 }
-                let x = Desk { q0: a, q1: b, renewed: true, ..d }
+                let one = Quest { owed: false, ..d.q0 }
+                let two = Quest { owed: false, ..d.q1 }
+                let x = Desk { q0: one, q1: two, renewed: true, ..d }
                 if m.blot == Blot.KeepsOnRenew { return .Some(x) }
-                .Some(Desk { q0: Quest { open: false, ready: 0, ..a }, q1: Quest { open: false, ready: 0, ..b }, armed: 0, ..x })
+                .Some(Desk { q0: Quest { open: false, ready: 0, ..one }, q1: Quest { open: false, ready: 0, ..two }, armed: 0, first: 0, ..x })
             }
             .End => {
                 if d.pen != Pen.Rest || d.over { return .None }
-                .Some(Desk { q0: Quest { open: false, ready: 0, owed: false, ..d.q0 }, q1: Quest { open: false, ready: 0, owed: false, ..d.q1 }, armed: 0, over: true, ..d })
+                .Some(Desk { q0: Quest { open: false, ready: 0, owed: false, ..d.q0 }, q1: Quest { open: false, ready: 0, owed: false, ..d.q1 }, armed: 0, first: 0, over: true, ..d })
             }
             .Tick => if d.time < 2 { .Some(Desk { time: d.time + 1, ..d }) } else { .None }
         }
@@ -148,7 +169,7 @@ impl verify.Model<Desk, Quill> for Asker {
             if x.taken + x.late != x.answers { flag(mut broken, "an_answer_was_lost") }
             // Whoever waits for an outcome has it, or it can still come.
             if x.owed && x.ready == 0 && !x.open && d.pen == Pen.Rest { flag(mut broken, "outcome_missed") }
-            if x.open && d.pen == Pen.Rest && d.rearm == 0 && !((d.bell1 && d.armed == 1) || (d.bell2 && d.armed == 2 && x.due == 2)) { flag(mut broken, "nobody_watches_the_limit") }
+            if x.open && d.pen == Pen.Rest && d.rearm == 0 && !((d.bell1 > 0 && d.armed == 1) || (d.bell2 > 0 && d.armed == 2 && x.due == 2)) { flag(mut broken, "nobody_watches_the_limit") }
         }
     }
 }
@@ -158,12 +179,12 @@ impl verify.Temporal<Desk, Quill, Hope, Fair> for Asker {
     fn holds(_m: Self, h: Hope, d: Desk) -> bool { let owed = d.q0.owed || d.q1.owed; match h { .Owed => owed, .Quiet => !owed } }
     /// Time goes on, and workers do their work. Nobody has to answer.
     fn law(_m: Self, a: Quill) -> Option<Fair> {
-        match a { .Go => .Some(Fair { who: 0 }), .Tick => .Some(Fair { who: 1 }), .Ring(l) => .Some(Fair { who: 1 + l }), .Rearm => .Some(Fair { who: 4 }), .Read(q) => .Some(Fair { who: 5 + q }), _ => .None }
+        match a { .Go => .Some(Fair { who: 0 }), .Tick => .Some(Fair { who: 1 }), .Ring(l) => .Some(Fair { who: 1 + l }), .Rearm => .Some(Fair { who: 4 }), .Read => .Some(Fair { who: 5 }), _ => .None }
     }
     fn law_bit(_m: Self, l: Fair) -> u8 { l.who }
     fn properties(_m: Self, mut props: Vec<verify.Property<Hope>>, mut fair: Vec<verify.Fairness<Fair>>) {
         props.push(.LeadsTo { trigger: .Owed, response: .Quiet })
-        for i: u8 in 0..7 { fair.push(.Weak(Fair { who: i })) }
+        for i: u8 in 0..6 { fair.push(.Weak(Fair { who: i })) }
     }
 }
 fn asker(b: Blot) -> verify.Spec<Asker, Desk, Quill, verify.Exact<Asker, Desk>> { verify.spec<Asker, Desk, Quill>(Asker { blot: b }) }

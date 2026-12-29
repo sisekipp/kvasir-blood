@@ -1,0 +1,204 @@
+/// Questions, answers and time limits on real threads.
+namespace kvasir.actor
+
+/// Two questions, as an application sees them: 0 is not asked, 1 open, 2 answered, 3 out of time,
+/// 4 done.
+@derive(Eq, Ord, Hash, Copy, Show) enum Word { Ask(u8), Give { q: u8, ok: bool }, Expire, Read(u8), Nothing, Other }
+@derive(Eq, Hash, Copy) struct Talk { a: u8, b: u8 }
+@derive(Copy) struct Talks {}
+fn state_of(t: Talk, q: u8) -> u8 { if q == 1 { t.a } else { t.b } }
+fn with_state(t: Talk, q: u8, x: u8) -> Talk { if q == 1 { Talk { a: x, ..t } } else { Talk { b: x, ..t } } }
+impl verify.Named<Word> for Talks { fn action_name(_m: Self, a: Word) -> str { "${a}" } }
+impl verify.Model<Talk, Word> for Talks {
+    fn init(_m: Self, mut out: Vec<Talk>) { out.push(Talk { a: 0, b: 0 }) }
+    fn actions(_m: Self, _s: Talk, mut _out: Vec<Word>) {}
+    fn step(_m: Self, t: Talk, w: Word) -> Option<Talk> {
+        match w {
+            .Ask(q) => if state_of(t, q) == 0 { .Some(with_state(t, q, 1)) } else { .None }
+            .Give { q, ok } => if ok != (state_of(t, q) == 1) { .None } else { .Some(if ok { with_state(t, q, 2) } else { t }) }
+            .Expire => .Some(Talk { a: if t.a == 1 { 3 } else { t.a }, b: if t.b == 1 { 3 } else { t.b } })
+            // Those without an answer first.
+            .Read(q) => {
+                let (mine, other) = (state_of(t, q), state_of(t, 3 - q))
+                if mine == 3 || (mine == 2 && other != 3) { .Some(with_state(t, q, 4)) } else { .None }
+            }
+            .Nothing => if t.a is 2 | 3 || t.b is 2 | 3 { .None } else { .Some(t) }
+            .Other => .Some(t)
+        }
+    }
+}
+
+fn speak(sys: System<u64, u64, u64>, w: u64, i: u64, round: u64, places: [std.sync.Atomic<u64>; 3]) -> Word needs { std.sys.Clock } {
+    let slots = sys.slots.view_linear()
+    if w == 1 {
+        let q = 1 + (std.rand.splitmix_mix(round * 10 + i) % 2)
+        // Whoever answers has been given the right to do so.
+        let place = places[q].load(.Acquire)
+        if place == 0 { return .Other }
+        let ok = answer_to(sys, 1, Reply<u64> { to: ROOT, number: q, place: (place - 1).to_u32() }, q).is_ok()
+        return .Give { q: q.to_u8(), ok }
+    }
+    if w == 2 {
+        let hit = false
+        for a in take_alarms(sys.ready) { if slots[0].with({ mut s => slot_ring(mut s, a.gen, a.due, NEVER - 1, false) }) is .Limit { .. } { hit = true } }
+        return if hit { .Expire } else { .Other }
+    }
+    let c: Context<u64, u64, u64> = Context { sys, worker: 0, me: ROOT }
+    if i == 0 || i == round % 3 + 1 {
+        let q: u64 = if i == 0 { 1 } else { 2 }
+        let to: Ref<u64> = c.self_ref()
+        let _ = c.ask(to, std.time.seconds(1), { move r: Reply<u64> => places[q].store(r.place.to_u64() + 1, .Release); 100 + q })
+        return .Ask(q.to_u8())
+    }
+    slots[0].with { mut s =>
+        if slot_missed(mut s) is .Some(n) { Word.Read(n.to_u8()) } else {
+            // The questions themselves are in the same mailbox.
+            let got: Word = .Nothing
+            for _ in 0..s.mail.len { if got == Word.Nothing { if mail_pop(mut s.mail) is .Answer(_) { got = .Read(slot_asked(mut s).number.to_u8()) } } }
+            got
+        }
+    }
+}
+
+fn talks(round: u64) -> Vec<verify.Call<Word>> needs { std.tasks.Tasks, std.sys.Clock } {
+    let sys = system_new<u64, u64, u64>(0, .{ workers: 2, max_actors: 2, mailbox: 8 })
+    let clock = std.sync.Atomic.new(1u64)
+    let gate = std.sync.Barrier.new(3)
+    let places = [zero(), zero(), zero()]
+    let parts = std.tasks.run_workers(3) { w =>
+        let log: Vec<verify.Call<Word>> = []
+        let _ = gate.wait()
+        for i in 0..(if w == 0 { 8u64 } else { 4 }) {
+            let from = clock.fetch_add(1, .SeqCst)
+            let op = speak(sys, w, i, round, places)
+            log.push(verify.Call.completed<Word>(w.to_u16(), from, clock.fetch_add(1, .SeqCst), 0, op))
+        }
+        log
+    }
+    scrap(move sys)
+    let all: Vec<verify.Call<Word>> = []
+    for p in move parts { all.append_move(move p) }
+    all
+}
+
+@timeout(ms: 60000)
+test "threads: ask, answer and a time limit fit some order" {
+    let (expired, late, given) = (0u64, 0u64, 0u64)
+    for round in 0..4000 {
+        let calls = provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock = std.sys.Clock.Live } { talks(round) }
+        for c in calls { match c.op { .Expire => expired += 1, .Give { ok, .. } => if ok { given += 1 } else { late += 1 }, _ => {} } }
+        verify.spec<Talks, Talk, Word>(Talks {}).linearizable(calls, .{ name: "talks" })
+    }
+    assert expired > 100 && late > 100 && given > 100
+}
+
+test "threads: two outcomes of one question would be noticed" {
+    let calls: Vec<verify.Call<Word>> = [
+        verify.Call.completed<Word>(0, 1, 2, 0, Word.Ask(1)), verify.Call.completed<Word>(2, 3, 6, 0, Word.Expire),
+        verify.Call.completed<Word>(1, 4, 5, 0, Word.Give { q: 1, ok: true }), verify.Call.completed<Word>(0, 7, 8, 0, Word.Read(1)), verify.Call.completed<Word>(0, 9, 10, 0, Word.Read(1)),
+    ]
+    verify.assert_all_break([verify.breaks("read twice", verify.spec<Talks, Talk, Word>(Talks {}).try_linearizable(calls, .{ name: "wrong" }), .{})])
+}
+
+/// What all askers together have counted.
+struct Tab { asked: std.sync.Atomic<u64>, answered: std.sync.Atomic<u64>, missed: std.sync.Atomic<u64>, gave: std.sync.Atomic<u64>, late: std.sync.Atomic<u64>, early: std.sync.Atomic<u64>, bad: std.sync.Atomic<u64>, done: std.sync.Atomic<u64> }
+enum Chat { Begin(Vec<Ref<Chat>>), Quest(u64, Reply<Chat>), Fine(u64) }
+impl Protocol<Chat> for Chat { fn wrap(move m: Self) -> Chat { move m } }
+struct Guest { number: u64, left: u64, friends: Vec<Ref<Chat>>, open: Vec<(AskId, u64, u64)> }
+
+/// Asks a neighbor. The limit is about as long as an answer takes.
+fn chat_ask(mut g: Guest, c: Context<Guest, Chat, u64>, t: Tab) needs { std.sys.Clock } {
+    if g.left == 0 { if g.open.len() == 0 { bump(t.done) }; return }
+    g.left -= 1
+    let k = g.number * 1_000_000 + g.left
+    let within = std.rand.splitmix_mix(k) % 40_000
+    let from = std.sys.Clock.now()
+    match c.ask(g.friends[k % g.friends.len()], std.time.Duration { ns: within.to_i64() }, { move r: Reply<Chat> => Chat.Quest(k, r) }) {
+        .Ok(id) => { bump(t.asked); g.open.push((id, k, from + within)) }
+        .Err(_) => bump(t.bad)
+    }
+}
+fn chat_heard(mut g: Guest, id: AskId) -> Option<(u64, u64)> {
+    let hit: Option<(u64, u64)> = .None
+    for (x, k, due) in g.open { if x == id { hit = .Some((k, due)) } }
+    g.open.retain { x => x.0 != id }
+    hit
+}
+fn chat(mut g: Guest, e: Event<Chat, u64>, c: Context<Guest, Chat, u64>, t: Tab, guests: u64) -> Result<Next, u64> needs { std.sys.Clock } {
+    match e {
+        .Started => if g.number == 0 {
+            let all: Vec<Ref<Chat>> = []
+            for i in 1..=guests { let r: Result<Ref<Chat>, SpawnRefused<Guest>> = c.spawn(Guest { number: i, left: 400, friends: [], open: [] }); if r is .Ok(x) { all.push(x) } }
+            for r in all { let _ = c.tell(r, Chat.Begin(all.clone())) }
+        }
+        .Message(.Begin(all)) => { g.friends = all.clone(); for _ in 0..4 { chat_ask(mut g, c, t) } }
+        .Message(.Quest(k, r)) => { let mine = r; if c.answer(move mine, Chat.Fine(k)).is_ok() { bump(t.gave) } else { bump(t.late) } }
+        .Answered { ask, msg } => {
+            let ok = if chat_heard(mut g, ask) is .Some(x) { msg is .Fine(k) && k == x.0 } else { false }
+            if ok { bump(t.answered) } else { bump(t.bad) }
+            chat_ask(mut g, c, t)
+        }
+        .Unanswered { ask } => {
+            if chat_heard(mut g, ask) is .Some(x) { bump(t.missed); if std.sys.Clock.now() < x.1 { bump(t.early) } } else { bump(t.bad) }
+            chat_ask(mut g, c, t)
+        }
+        _ => {}
+    }
+    .Ok(.Continue)
+}
+
+@timeout(ms: 60000)
+test "threads: every question has one outcome, however close the limit is" {
+    let missed: u64 = 0
+    for workers: u64 in [1u64, 2, 4] {
+        let t = Tab { asked: zero(), answered: zero(), missed: zero(), gave: zero(), late: zero(), early: zero(), bad: zero(), done: zero() }
+        let _ = provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock = std.sys.Clock.Live } {
+            run_beside<Guest, Chat, u64>(Guest { number: 0, left: 0, friends: [], open: [] }, .{ workers: Workers(workers), max_actors: 65 },
+                { (mut g: Guest, move e: Event<Chat, u64>, c: Context<Guest, Chat, u64>) -> Result<Next, u64> => chat(mut g, e, c, t, 64) },
+                { (move _g: Guest, _x: Exit<u64>) -> Result<(), u64> => .Ok(()) },
+                { move _m: Chat => () },
+                { sys: System<Guest, Chat, u64> => { let _ = reaches(t.done, 64); sys.shutdown() } })
+        }
+        assert sum(t.done) == 64
+        assert sum(t.bad) == 0 && sum(t.early) == 0
+        assert sum(t.asked) == 64 * 400
+        assert sum(t.answered) + sum(t.missed) == sum(t.asked)
+        assert sum(t.gave) == sum(t.answered) && sum(t.late) <= sum(t.missed)
+        missed += sum(t.missed)
+    }
+    assert missed > 0
+}
+
+@timeout(ms: 60000)
+test "threads: four callers ask from outside until the system ends" {
+    for round: u64 in 0..20 {
+        let (right, none, wrong) = (zero(), zero(), zero())
+        let _ = provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock = std.sys.Clock.Live } {
+            run_beside<u8, Chat, u64>(0u8, .{ workers: 2 },
+                { (mut _a: u8, move e: Event<Chat, u64>, c: Context<u8, Chat, u64>) -> Result<Next, u64> =>
+                    if e is .Message(.Quest(k, r)) { let mine = r; if k % 7 != 0 { let _ = c.answer(move mine, Chat.Fine(k)) } }
+                    .Ok(.Continue) },
+                { (move _a: u8, _x: Exit<u64>) -> Result<(), u64> => .Ok(()) },
+                { move _m: Chat => () },
+                { sys: System<u8, Chat, u64> =>
+                    let root: Ref<Chat> = sys.root()
+                    let _ = std.tasks.run_workers(5) { w =>
+                        if w == 4 { wait_ms(2 + round.to_i64() % 5); sys.shutdown(); return 0 }
+                        let k = w * 1_000_000 + 1
+                        while true {
+                            match sys.ask(root, if k % 14 == 0 { std.time.seconds(3600) } else { std.time.Duration { ns: 50_000 } }, { move r: Reply<Chat> => Chat.Quest(k, r) }) {
+                                .Ok(.Fine(x)) => if x == k { bump(right) } else { bump(wrong) }
+                                .Ok(_) => bump(wrong)
+                                .Err(.Unanswered) => bump(none)
+                                .Err(.Full { .. }) => {}
+                                .Err(.Stopped { .. }) => { break }
+                            }
+                            k += 1
+                        }
+                        0u64
+                    }
+                })
+        }
+        assert sum(wrong) == 0 && sum(right) > 0 && sum(none) > 0
+    }
+}

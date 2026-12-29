@@ -44,7 +44,8 @@ struct Pool {
     /// Time passes from 0 to 2. An actor may wait for 1 and one for 2. `guard` is the earliest time at
     /// which a sleeping worker has promised to wake up, or 0.
     time: u8 = 0, first: bool = false, second: bool = false, guard: u8 = 0,
-    /// How many deadlines may still be added.
+    /// How many deadlines may still be added, by any worker that runs something. That covers a
+    /// deadline of a question, which only leads to the next one and to no actor.
     alarms: u8 = 0,
 }
 

@@ -37,9 +37,9 @@ test "asking: other messages are processed while a question is open" (seed: u64)
 test "asking: without an answer the asker is told exactly at the limit" (seed: u64) {
     let _ = seed
     let l = lab_new()
-    let _ = provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } { asking(l, two_at_once(), [kid(1), query(1, 1, 100, .Never), query(1, 2, 40, .Never), query(1, 3, 70, .Now), query(1, 4, 100, .Never)]) { sys => wait_ms(300); sys.shutdown() } }
+    let _ = provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } { asking(l, two_at_once(), [kid(1), query(1, 1, 100, .Never), query(1, 2, 40, .Never), query(1, 3, 70, .Now), query(1, 4, 160, .Never)]) { sys => wait_ms(300); sys.shutdown() } }
     let log = lab_close(move l)
-    assert log.contains(.Unanswered { by: 0, k: 1, at: 100 }) && log.contains(.Unanswered { by: 0, k: 2, at: 40 }) && log.contains(.Unanswered { by: 0, k: 4, at: 100 })
+    assert log.contains(.Unanswered { by: 0, k: 1, at: 100 }) && log.contains(.Unanswered { by: 0, k: 2, at: 40 }) && log.contains(.Unanswered { by: 0, k: 4, at: 160 })
     assert unanswered(log, 0, 1) == 1 && unanswered(log, 0, 2) == 1 && unanswered(log, 0, 3) == 0 && unanswered(log, 0, 4) == 1
     assert answered(log, 0, 3) == 1
 }
@@ -296,7 +296,7 @@ test "asking from outside: the end of the system ends the wait" (seed: u64) {
         // The system has ended.
         expect(l, sys.ask(ref_of(l, 1), std.time.seconds(3600), { move reply: Reply<Do> => Do.Query { k: 2, how: .Now, reply } }) is .Err(.Stopped { .. }))
     } }
-    let _ = lab_close(move l)
+    assert times(lab_close(move l), .Finished(0, .Shutdown)) == 1
 }
 
 test "asking from outside: a cancelled caller does not wait" (seed: u64) {
@@ -312,7 +312,7 @@ test "asking from outside: a cancelled caller does not wait" (seed: u64) {
         now_ms()
     }
     assert took == 30
-    let _ = lab_close(move l)
+    assert times(lab_close(move l), .Finished(0, .Shutdown)) == 1
 }
 
 test "asking from outside: an answer may come from outside as well" (seed: u64) {
@@ -333,5 +333,16 @@ test "asking from outside: an answer may come from outside as well" (seed: u64) 
         let _ = held.into_inner()
         sys.shutdown()
     } }
-    let _ = lab_close(move l)
+    assert times(lab_close(move l), .Finished(0, .Shutdown)) == 1
+}
+
+test "asking: ever shorter limits do not pile up in the scheduler" {
+    let sys = system_new<u64, u64, u64>(0, .{ workers: 1, max_actors: 2, mailbox: 200 })
+    let c: Context<u64, u64, u64> = Context { sys, worker: 0, me: ROOT }
+    let me: Ref<u64> = c.self_ref()
+    provide { std.tasks.SimClock } { for k in 0i64..100 { let _ = c.ask(me, std.time.seconds(1000 - k), { move _r: Reply<u64> => 0u64 }) } }
+    let left = take_alarms(sys.ready)
+    // The one that counts is among them.
+    assert left.len() <= 5 && left.map({ a => a.due }).contains(901_000_000_000)
+    scrap(move sys)
 }

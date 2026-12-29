@@ -1,0 +1,193 @@
+/// Ties the code to the model of `ask_model_tests.blood`: every step of the model is done by the
+/// real functions, and both must agree on the state afterwards.
+namespace kvasir.actor
+
+/// What only the application and the other actor know: everything of `Desk` but the lists.
+struct Clerk { sys: Mutex<Vec<System<u64, u64, u64>>>, desk: Mutex<Desk> }
+@derive(Copy) struct Office { clerk: view Clerk }
+/// The asker. The root is the one that is asked.
+const ASKER: Id = Id { slot: 1, gen: 1 }
+
+fn office_system() -> Vec<System<u64, u64, u64>> {
+    let v: Vec<System<u64, u64, u64>> = Vec.new_linear()
+    v.push_linear(system_new<u64, u64, u64>(0, .{ workers: 1, max_actors: 2, mailbox: 4, budget: 1 }))
+    let all = v.view_linear()
+    let c: Context<u64, u64, u64> = Context { sys: all[0], worker: 0, me: ROOT }
+    let _: Result<Ref<u64>, SpawnRefused<u64>> = c.spawn(0u64)
+    let slots = all[0].slots.view_linear()
+    slots[1].with { mut s => s.todo = .Nothing; s.scheduled = false }
+    v
+}
+fn clerk_new() -> Clerk { Clerk { sys: Mutex.new(office_system()), desk: Mutex.new(Desk {}) } }
+fn office_scrap(move v: Vec<System<u64, u64, u64>>) { v.drain_with() { move s => scrap(move s) } }
+
+/// One turn of the asker, long enough for one event.
+fn office_turn(sys: System<u64, u64, u64>, mut d: Desk, fails: bool, ends: bool) {
+    let slots = sys.slots.view_linear()
+    slots[1].with { mut s => s.scheduled = true; if ends { slot_stop(mut s, false) } }
+    let heard: Mutex<(u64, bool)> = Mutex.new((0u64, false))
+    take_turn(sys, 0, 1,
+        { (mut _a: u64, move e: Event<u64, u64>, _c: Context<u64, u64, u64>) -> Result<Next, u64> =>
+            match e { .Answered { ask, msg } => heard.with { mut h => h = (ask.number, msg != ask.number) }, .Unanswered { ask } => heard.with { mut h => h = (ask.number, false) }, _ => {} }
+            if fails { .Err(1) } else { .Ok(.Continue) } },
+        { (_a: u64, _f: u64, _p: Past) -> Directive => .Restart { after: std.time.Duration { ns: 0 } } },
+        { (move a: u64) -> u64 => a },
+        { (move _a: u64, _x: Exit<u64>) -> Result<(), u64> => .Ok(()) },
+        { move _m: u64 => () }, { () -> u64 => 1 })
+    slots[1].with { mut s => s.scheduled = false }
+    let (number, wrong) = heard.into_inner()
+    if number > 0 {
+        let q = (number - 1).to_u8()
+        let x = quest(d, q)
+        d = Desk { wrong: wrong || !x.owed, ..with_quest(d, q, Quest { owed: false, told: x.told + 1, ..x }) }
+    }
+}
+
+fn office_step(sys: System<u64, u64, u64>, mut d: Desk, a: Quill) -> bool {
+    let slots = sys.slots.view_linear()
+    let id = ASKER
+    match a {
+        .Ask(limit) => {
+            let q: u8 = if d.q0.due == 0 { 0 } else { 1 }
+            let due = std.num.min(d.time + limit, 2)
+            d = Desk { pen: .Enter { q, due }, ..with_quest(d, q, Quest { due, ..quest(d, q) }) }
+        }
+        // The parts of `Context.ask`, one at a time.
+        .Go => match d.pen {
+            .Rest => { return false }
+            .Enter { q, due } => match slots[1].with({ mut s => slot_enter(mut s, due.to_u64(), 4) }) {
+                .At { number, arm, .. } => { if number != q.to_u64() + 1 { return false }; d.pen = if arm { .Arm { q, due } } else { .Send { q } } }
+                _ => { return false }
+            }
+            .Arm { q, due } => { set_alarm(sys, Alarm { due: due.to_u64(), slot: 1, gen: id.gen }); d.pen = .Send { q } }
+            .Send { q } => d = Desk { pen: .Rest, ..with_quest(d, q, Quest { sent: true, owed: true, ..quest(d, q) }) }
+            .Remove { q } => {
+                let place = place_of(sys, q)
+                slots[1].with { mut s => slot_withdraw(mut s, q.to_u64() + 1, place) }
+                d.pen = .Rest
+            }
+        }
+        .Refuse => if d.pen is .Send { q } { d.pen = .Remove { q } } else { return false }
+        .Answer(q) => {
+            let x = quest(d, q)
+            let number = q.to_u64() + 1
+            // The first question is in the first place. The second one has the other place, or the first one again.
+            let ok = answer_to(sys, 0, Reply<u64> { to: id, number, place: place_of(sys, q) }, number).is_ok()
+            let unfair = !ok && x.answers == 0 && d.time < x.due && !d.over && !d.renewed
+            d = with_quest(Desk { unfair: d.unfair || unfair, ..d }, q, Quest { answers: x.answers + 1, taken: x.taken + if ok { 1 } else { 0 }, late: x.late + if ok { 0 } else { 1 }, ..x })
+        }
+        .Ring(due) => {
+            if !remove_alarm(sys, due.to_u64()) { return false }
+            // `ring_actor` without the last step, which is `Rearm`.
+            let r = slots[1].with { mut s => slot_ring(mut s, id.gen, due.to_u64(), d.time.to_u64(), false) }
+            if r is .Limit { next, .. } { if next != NEVER { d.rearm = next.to_u8() } }
+        }
+        .Rearm => { set_alarm(sys, Alarm { due: d.rearm.to_u64(), slot: 1, gen: id.gen }); d.rearm = 0 }
+        .Purge(due) => {
+            if slots[1].with({ mut s => s.gen == id.gen && slot_waits(s, due.to_u64()) }) { return false }
+            return remove_alarm(sys, due.to_u64())
+        }
+        .Read => office_turn(sys, mut d, false, false)
+        .Renew => {
+            fail_actor(sys, 0, id, 0u64, 1u64, { (_a: u64, _f: u64, _p: Past) -> Directive => .Restart { after: std.time.Duration { ns: 0 } } }, { move _m: u64 => () }, { () -> u64 => 1 })
+            office_turn(sys, mut d, false, false)
+            d = Desk { renewed: true, q0: Quest { owed: false, ..d.q0 }, q1: Quest { owed: false, ..d.q1 }, ..d }
+        }
+        .End => {
+            office_turn(sys, mut d, false, true)
+            d = Desk { over: true, q0: Quest { owed: false, ..d.q0 }, q1: Quest { owed: false, ..d.q1 }, ..d }
+        }
+        .Tick => d.time += 1
+    }
+    true
+}
+/// Where question `q` is or was.
+fn place_of(sys: System<u64, u64, u64>, q: u8) -> u32 {
+    let slots = sys.slots.view_linear()
+    slots[1].with { mut s => if has_asks(s) { with_asks(mut s) { mut k => let at: u32 = 0; for i in 0..k.places.len() { if k.places[i].number == q.to_u64() + 1 { at = i.to_u32() } }; at } } else { 0 } }
+}
+fn remove_alarm(sys: System<u64, u64, u64>, due: u64) -> bool {
+    let hit = false
+    let rest: Vec<Alarm> = []
+    for a in take_alarms(sys.ready) { if !hit && a.due == due { hit = true } else { rest.push(a) } }
+    for a in rest { let _ = add_alarm(sys.ready, a) }
+    hit
+}
+
+fn numbers(q: std.VecDeque<u64>) -> Vec<u64> {
+    let left = q.clone()
+    let out: Vec<u64> = []
+    while left.pop_front() is .Some(n) { out.push(n) }
+    out
+}
+
+/// What the lists say, on top of what the clerk remembers.
+fn office_look(sys: System<u64, u64, u64>, known: Desk) -> Desk {
+    let d = Desk { q0: Quest { open: false, ready: 0, ..known.q0 }, q1: Quest { open: false, ready: 0, ..known.q1 }, armed: 0, bell1: 0, bell2: 0, first: known.first, ..known }
+    let slots = sys.slots.view_linear()
+    slots[1].with { mut s => if s.gen == ASKER.gen && s.phase == Phase.Running && has_asks(s) {
+        with_asks(mut s) { mut k =>
+            for p in k.places { if p.number != 0 { let q = (p.number - 1).to_u8(); d = with_quest(d, q, Quest { open: true, ..quest(d, q) }) } }
+            let told = numbers(k.told)
+            if told.len() > 0 { d.first = (told[0] - 1).to_u8() }
+            for n in told { let q = (n - 1).to_u8(); d = with_quest(d, q, Quest { ready: 1, ..quest(d, q) }) }
+            for n in numbers(k.missed) { let q = (n - 1).to_u8(); d = with_quest(d, q, Quest { ready: 2, ..quest(d, q) }) }
+            if k.armed != NEVER { d.armed = k.armed.to_u8() }
+        }
+    } }
+    let bells = sys.ready.alarms.with { mut h => h.clone().into_vec() }
+    for a in bells { d = more_bells(d, a.value.due.to_u8()) }
+    settled(d)
+}
+
+fn office_do(v: Vec<System<u64, u64, u64>>, desk: Mutex<Desk>, a: Quill) -> bool {
+    let all = v.view_linear()
+    let d = desk.with { mut d => d }
+    let ok = office_step(all[0], mut d, a)
+    let now = office_look(all[0], d)
+    desk.with { mut x => x = now }
+    ok
+}
+
+impl verify.Sut<Desk, Quill> for Office {
+    fn reset(mut o: Self) {
+        let old = o.clerk.sys.with { mut v => std.mem.replace(mut v, office_system()) }
+        office_scrap(move old)
+        o.clerk.desk.with { mut d => d = Desk {} }
+    }
+    fn apply(mut o: Self, a: Quill) fails { verify.Refused } {
+        let c = o.clerk
+        let ok = c.sys.with { mut v => office_do(v, c.desk, a) }
+        if !ok { fail verify.Refused {} }
+    }
+    fn observe(o: Self) -> Desk { o.clerk.desk.with { mut d => d } }
+}
+
+fn office_close(move c: Clerk) {
+    let Clerk { sys, desk } = move c
+    office_scrap(sys.into_inner())
+    let _ = desk.into_inner()
+}
+
+@timeout(ms: 60000)
+test "asking: the code follows the model in every step" {
+    let sp = asker(.None)
+    let space = sp.explore(.{ name: "office" })
+    let c = clerk_new()
+    let o = Office { clerk: c }
+    sp.conform(space, mut o, .{ name: "office" })
+    office_close(move c)
+}
+
+test "asking: a model that differs from the code is noticed" {
+    let c = clerk_new()
+    let o = Office { clerk: c }
+    let all: Vec<verify.BreakVerdict> = []
+    for (name, b) in [("answers are read before questions without one", Blot.AnswersFirst), ("the last answer takes the deadline back", Blot.Disarms)] {
+        let other = asker(b)
+        let space = other.explore(.{ name: "differs" })
+        all.push(verify.breaks(name, other.try_conform(space, mut o, .{ name: "differs" }), .{}))
+    }
+    verify.assert_all_break(all)
+    office_close(move c)
+}

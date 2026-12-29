@@ -52,3 +52,18 @@ test "a server that stays away ends the link, and then the hub" (seed: u64) {
     // Five pauses, the last one of 1,600 ms, make 3.1 seconds.
     assert seen[seen.len() - 1] == "3200 ms: unreachable"
 }
+
+namespace kvasir.examples.offers
+
+test "the desk answers with the best offer, and does not wait longer than the limit" (seed: u64) {
+    let _ = seed
+    let (offer, took) = provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let from = std.sys.Clock.now()
+        let o = best_offer(7)
+        (o, std.sys.Clock.now() - from)
+    }
+    // The dealer asks for one item more.
+    let .Some(o) = offer else { assert false; return }
+    assert o.best == .Some(210) && o.silent == 1
+    assert took == 100_000_000
+}
