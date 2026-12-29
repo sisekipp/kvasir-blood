@@ -1,0 +1,316 @@
+namespace kvasir.actor
+
+/// The open questions of an actor, and the outcomes that its handler has not seen. Everything here
+/// is only changed under the asker's own lock, and `ask_conform_tests.blood` checks every step
+/// against a model.
+priv struct Asks {
+    /// One place for each open question. Places are used again, numbers never are.
+    places: Vec<Open>,
+    free: Vec<u32>,
+    /// The time limits, the next one on top. Those of questions that were answered stay until they
+    /// are due, or until they are most of the heap.
+    limits: std.BinaryHeap<std.Reverse<Limit>>,
+    /// The answers in the mailbox, in the same order. They look like messages there.
+    told: std.VecDeque<Given>,
+    /// How many messages were taken out since `told` was empty.
+    taken: u64,
+    /// Those that had no answer in time. The handler has not heard of them.
+    missed: std.VecDeque<u64>,
+    /// The deadline in the scheduler that this actor counts on. There is at most one.
+    armed: u64,
+    last: u64,
+}
+/// `number` is 0 if the place is free.
+@derive(Copy) priv struct Open { number: u64, due: u64 }
+/// The answer to question `number` is the one behind `ahead` others, counted like `Asks.taken`.
+@derive(Copy) priv struct Given { number: u64, ahead: u64 }
+@derive(Copy, Eq, std.Ord) priv struct Limit { due: u64, number: u64, place: u32 }
+
+/// Stands for the place of a question that was asked from outside.
+priv const OUTSIDE: u32 = 0xFFFF_FFFDu32
+/// Somebody outside the actors who waits for an answer.
+priv struct Caller<M> { number: u64, sink: std.sync.Sink<M> }
+priv struct Callers<M> { waiting: Vec<Caller<M>>, last: u64 }
+
+priv fn asks_new() -> Asks {
+    Asks { places: [], free: [], limits: std.BinaryHeap.new(), told: std.VecDeque.new(), taken: 0, missed: std.VecDeque.new(), armed: NEVER, last: 0 }
+}
+
+/// Lets `change` work on the questions of an actor, which come into being when they are needed.
+priv fn with_asks<A: ?Discard, M: ?Discard, F: std.Portable + std.Storable, R>(mut s: Slot<A, M, F>, change: (mut Asks) -> R) -> R {
+    let f = match move std.mem.take(mut s.family) { .Some(f) => move f, .None => Box.new(family_new<F>()) }
+    let all = f.view_of_mut()
+    if all[0].asks.len() == 0 { all[0].asks.push(asks_new()) }
+    let r = change(mut all[0].asks[0])
+    s.family = .Some(move f)
+    r
+}
+@inline
+priv fn has_asks<A: ?Discard, M: ?Discard, F>(s: Slot<A, M, F>) -> bool { if s.family is .Some(f) { f.view().asks.len() > 0 } else { false } }
+
+@derive(Copy) priv enum Entered {
+    /// `arm` says that the scheduler has to learn about this deadline.
+    At { number: u64, place: u32, arm: bool },
+    /// There are too many open questions.
+    Busy,
+    /// The asker is stopping and will not hear of anything any more.
+    Stops,
+}
+
+/// The asker's side of `ask`.
+priv fn slot_enter<A: ?Discard, M: ?Discard, F: std.Portable + std.Storable>(mut s: Slot<A, M, F>, due: u64, most: u64) -> Entered {
+    if s.phase != Phase.Running { return .Stops }
+    with_asks(mut s) { mut k => asks_enter(mut k, due, most) }
+}
+priv fn asks_enter(mut k: Asks, due: u64, most: u64) -> Entered {
+    let open = k.places.len() - k.free.len()
+    if open + k.told.len() + k.missed.len() >= most { return .Busy }
+    k.last += 1
+    let number = k.last
+    let place = match try k.free.pop() { .Ok(p) => p, .Err(_) => { k.places.push(Open { number: 0, due: 0 }); (k.places.len() - 1).to_u32() } }
+    k.places[place.to_u64()] = Open { number, due }
+    if k.limits.len() > 2 * open + 32 { asks_tidy(mut k) } else { k.limits.push(std.Reverse.new(Limit { due, number, place })) }
+    let arm = due < k.armed
+    if arm { k.armed = due }
+    .At { number, place, arm }
+}
+
+/// Keeps only the limits of open questions.
+@cold
+priv fn asks_tidy(mut k: Asks) {
+    k.limits.clear()
+    for i in 0..k.places.len() {
+        let o = k.places[i]
+        if o.number != 0 { k.limits.push(std.Reverse.new(Limit { due: o.due, number: o.number, place: i.to_u32() })) }
+    }
+}
+
+/// Takes a question off the list. False if it is not open any more.
+@inline
+priv fn asks_close(mut k: Asks, number: u64, place: u32) -> bool {
+    let i = place.to_u64()
+    if number == 0 || i >= k.places.len() || k.places[i].number != number { return false }
+    k.places[i] = Open { number: 0, due: 0 }
+    k.free.push(place)
+    true
+}
+
+/// Takes back a question that was refused. Its limit may have passed in the meantime, but the
+/// handler must not hear of it.
+priv fn slot_withdraw<A: ?Discard, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(mut s: Slot<A, M, F>, number: u64, place: u32) {
+    if !has_asks(s) { return }
+    with_asks(mut s) { mut k => if !asks_close(mut k, number, place) {
+        for _ in 0..k.missed.len() { if k.missed.pop_front() is .Some(n) { if n != number { k.missed.push_back(n) } } }
+    } }
+}
+
+/// Takes the answer out of `msg` if the question is still open. The flag says whether the asker has
+/// to be put into a queue. A full mailbox does not matter, because `slot_enter` limits the answers.
+priv fn slot_answered<A: ?Discard, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable, R: ?Discard + std.Portable + std.Storable + Protocol<M>>(
+    mut s: Slot<A, M, F>, gen: u32, number: u64, place: u32, mut msg: Option<R>,
+) -> bool {
+    if s.gen != gen || s.phase != Phase.Running || !has_asks(s) { return false }
+    let ahead = s.mail.len.to_u64()
+    let ok = with_asks(mut s) { mut k =>
+        let open = asks_close(mut k, number, place)
+        if open {
+            if k.told.len() == 0 { k.taken = 0 }
+            k.told.push_back(Given { number, ahead: k.taken + ahead })
+        }
+        open
+    }
+    if !ok { return false }
+    let one: Option<R> = .None
+    std.mem.swap(mut msg, mut one)
+    match move one { .Some(m) => mail_push(mut s.mail, move Protocol.wrap(move m)), .None => {} }
+    // From now on `slot_rare` takes the messages out, and it knows which of them is the answer.
+    if s.todo == Todo.Nothing { s.todo = .News }
+    slot_schedule(mut s)
+}
+
+/// A message was just taken out: which question it answers, if it is an answer. `slot_rare` stays
+/// in charge as long as there are more of them.
+priv fn slot_asked<A: ?Discard, M: ?Discard, F: std.Portable + std.Storable>(mut s: Slot<A, M, F>) -> Option<u64> {
+    if !has_asks(s) { return .None }
+    let (got, more) = with_asks(mut s) { mut k =>
+        let got: Option<u64> = .None
+        if k.told.front() is .Some(x) { if x.ahead == k.taken { got = .Some(x.number) } }
+        k.taken += 1
+        if got is .Some(_) { let _ = k.told.pop_front() }
+        (got, k.told.len() > 0)
+    }
+    if more { s.todo = .News }
+    got
+}
+
+/// The deadline `due` of this actor has passed: notes every question whose limit is over. The next
+/// deadline has to go into the scheduler, unless it is `NEVER`.
+priv fn slot_expire<A: ?Discard, M: ?Discard, F: std.Portable + std.Storable>(mut s: Slot<A, M, F>, due: u64, now: u64) -> Rung {
+    if !slot_waits(s, due) { return .Late }
+    let (next, some) = with_asks(mut s) { mut k => asks_expire(mut k, now) }
+    if some && s.todo == Todo.Nothing { s.todo = .News }
+    .Limit { next, runs: some && slot_schedule(mut s) }
+}
+/// The next deadline, and whether there is something to tell.
+priv fn asks_expire(mut k: Asks, now: u64) -> (u64, bool) {
+    let some = false
+    k.armed = NEVER
+    while true {
+        let l = if k.limits.peek_view() is .Some(r) { r.value } else { break }
+        let open = k.places[l.place.to_u64()].number == l.number
+        if open && l.due > now { k.armed = l.due; break }
+        let _ = k.limits.pop()
+        if open {
+            let _ = asks_close(mut k, l.number, l.place)
+            k.missed.push_back(l.number)
+            some = true
+        }
+    }
+    (k.armed, some)
+}
+
+/// Takes one question without an answer for the handler.
+@inline
+priv fn slot_missed<A: ?Discard, M: ?Discard, F: std.Portable + std.Storable>(mut s: Slot<A, M, F>) -> Option<u64> {
+    let some = if s.family is .Some(f) { f.view().asks.len() > 0 && f.view().asks[0].missed.len() > 0 } else { false }
+    if !some || s.phase != Phase.Running { return .None }
+    with_asks(mut s) { mut k => k.missed.pop_front() }
+}
+
+/// Forgets all questions, and answers with the answers that were not handled. Numbers go on, so
+/// that no late answer fits a later question.
+priv fn slot_forget<A: ?Discard, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(mut s: Slot<A, M, F>) -> Mailbox<M> {
+    if !has_asks(s) { return mail_new() }
+    let which = std.VecDeque.new<u64>()
+    with_asks(mut s) { mut k =>
+        while k.told.pop_front() is .Some(x) { which.push_back(x.ahead - k.taken) }
+        k.places.clear()
+        k.free.clear()
+        k.limits.clear()
+        k.missed.clear()
+        k.armed = NEVER
+    }
+    if which.len() == 0 { return mail_new() }
+    mail_split(mut s.mail, mut which)
+}
+
+/// Asks the actor behind `to` a question that has to be answered within `within`. Never waits.
+/// `question` gets the right to answer and builds the message from it.
+///
+/// The handler is told the outcome exactly once: `Event.Answered`, or `Event.Unanswered` when the
+/// time is over. A refused question comes back and has no other outcome.
+pub fn Context.ask<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable, P: ?Discard + std.Portable + std.Storable + Protocol<M>, R: ?Discard + std.Portable + std.Storable + Protocol<M>>(
+    c: Context<A, M, F>, to: Ref<P>, within: std.time.Duration, question: (move Reply<R>) -> P,
+) -> Result<AskId, AskRefused<P>> needs { std.sys.Clock } {
+    let sys = c.sys
+    let mine = c.me.slot.to_u64()
+    let due = std.sys.Clock.now().saturating_add(ns_of(within))
+    let most: u64 = sys.config.mailbox
+    let id: u64 = 0
+    let at: u32 = 0
+    let v = sys.slots.view_linear()
+    let entered = v[mine].with { mut s => slot_enter(mut s, due, most) }
+    match entered {
+        .Busy => { return .Err(.Busy { msg: question(Reply<R> { to: c.me, number: 0, place: 0 }) }) }
+        .Stops => {}
+        .At { number, place, arm } => {
+            id = number
+            at = place
+            if arm { set_alarm(sys, Alarm { due, slot: c.me.slot, gen: c.me.gen }) }
+        }
+    }
+    match move deliver(sys, c.worker, to, question(Reply<R> { to: c.me, number: id, place: at })) {
+        .Ok(_) => .Ok(AskId { number: id })
+        .Err(e) => {
+            v[mine].with { mut s => slot_withdraw(mut s, id, at) }
+            match move e { .Full { msg } => .Err(.Full { msg: move msg }), .Stopped { msg } => .Err(.Stopped { msg: move msg }) }
+        }
+    }
+}
+
+/// Answers a question. The answer comes back if nobody waits for it any more: the time is over, it
+/// was answered before, or the asker has ended or was restarted.
+pub fn Context.answer<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable, R: ?Discard + std.Portable + std.Storable + Protocol<M>>(
+    c: Context<A, M, F>, move reply: Reply<R>, move answer: R,
+) -> Result<(), Late<R>> { answer_to(c.sys, c.worker, move reply, move answer) }
+
+/// Answers a question from outside the actors.
+pub fn System.answer<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable, R: ?Discard + std.Portable + std.Storable + Protocol<M>>(
+    sys: System<A, M, F>, move reply: Reply<R>, move answer: R,
+) -> Result<(), Late<R>> { answer_to(sys, sys.config.workers, move reply, move answer) }
+
+priv fn answer_to<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable, R: ?Discard + std.Portable + std.Storable + Protocol<M>>(
+    sys: System<A, M, F>, at: u64, move reply: Reply<R>, move answer: R,
+) -> Result<(), Late<R>> {
+    let Reply { to, number, place } = move reply
+    let held: Option<R> = .Some(move answer)
+    if to.slot == OUTSIDE {
+        sys.callers.with { mut c => callers_tell(mut c, number, mut held) }
+    } else if to.slot.to_u64() < sys.config.max_actors {
+        let v = sys.slots.view_linear()
+        if v[to.slot.to_u64()].with({ mut s => slot_answered(mut s, to.gen, number, place, mut held) }) { push_actor(sys.ready, at, to.slot) }
+    }
+    match move held { .None => .Ok(()), .Some(m) => .Err(Late { answer: move m }) }
+}
+
+/// Asks from outside the actors, for example in the last closure of `run_beside`, and waits for the
+/// outcome. The answer arrives as the application's message type. Do not call it in a handler: it
+/// would hold up a worker.
+pub fn System.ask<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable, P: ?Discard + std.Portable + std.Storable + Protocol<M>, R: ?Discard + std.Portable + std.Storable + Protocol<M>>(
+    sys: System<A, M, F>, to: Ref<P>, within: std.time.Duration, question: (move Reply<R>) -> P,
+) -> Result<M, NoAnswer<P>> {
+    let bell: std.sync.Channel<M> = std.sync.Channel.new<M>(1)
+    // The table is closed after `over` is set.
+    let number = sys.callers.with { mut c =>
+        if sys.over.load(.Acquire) { 0 } else { c.last += 1; let n = c.last; c.waiting.push_linear(Caller<M> { number: n, sink: bell.sink() }); n }
+    }
+    match move deliver(sys, sys.config.workers, to, question(Reply<R> { to: Id { slot: OUTSIDE, gen: 0 }, number, place: 0 })) {
+        .Err(e) => {
+            sys.callers.with { mut c => callers_leave(mut c, number) }
+            bell.close_drain() { move m => stuck(move m) }
+            match move e { .Full { msg } => .Err(.Full { msg: move msg }), .Stopped { msg } => .Err(.Stopped { msg: move msg }) }
+        }
+        .Ok(_) => {
+            let got: Option<M> = if number == 0 { .None } else { match move bell.recv_timeout(ns_of(within)) { .Ok(m) => .Some(move m), .Err(_) => .None } }
+            // An answer may have come at the last moment.
+            sys.callers.with { mut c => callers_leave(mut c, number) }
+            let all = move got
+            if all is .None { let last: Option<M> = match move bell.try_recv() { .Ok(m) => .Some(move m), .Err(_) => .None }; std.mem.swap(mut all, mut last); gone(move last) }
+            bell.close_drain() { move m => stuck(move m) }
+            match move all { .Some(m) => .Ok(move m), .None => .Err(.Unanswered) }
+        }
+    }
+}
+
+priv fn callers_find<M: ?Discard>(c: Callers<M>, number: u64) -> Option<u64> {
+    let v = c.waiting.view_linear()
+    for i in 0..v.len() { if v[i].number == number { return .Some(i) } }
+    .None
+}
+priv fn callers_leave<M: ?Discard + std.Portable>(mut c: Callers<M>, number: u64) {
+    let .Some(i) = callers_find(c, number) else { return }
+    match move (try c.waiting.swap_remove(i)) { .Ok(x) => { let Caller { sink, .. } = move x; sink.release() }, .Err(_) => {} }
+}
+priv fn callers_tell<M: ?Discard + std.Portable, R: ?Discard + std.Storable + Protocol<M>>(mut c: Callers<M>, number: u64, mut msg: Option<R>) {
+    let .Some(i) = callers_find(c, number) else { return }
+    match move (try c.waiting.swap_remove(i)) {
+        .Ok(x) => {
+            let Caller { sink, .. } = move x
+            let one: Option<R> = .None
+            std.mem.swap(mut msg, mut one)
+            match move one {
+                // There is room for one message, and nobody else sends here.
+                .Some(m) => match move sink.try_send(move Protocol.wrap(move m)) { .Ok(_) => {}, .Err(e) => match move e { .Full { item } | .Closed { item } => stuck(move item) } }
+                .None => {}
+            }
+            sink.release()
+        }
+        .Err(_) => {}
+    }
+}
+/// Nobody answers any more: wakes everybody who still waits.
+priv fn callers_close<M: ?Discard + std.Portable>(mut c: Callers<M>) {
+    while c.waiting.len_linear() > 0 {
+        match move (try c.waiting.pop_linear()) { .Ok(x) => { let Caller { sink, .. } = move x; sink.close(); sink.release() }, .Err(_) => {} }
+    }
+}

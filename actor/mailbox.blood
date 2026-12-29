@@ -46,6 +46,20 @@ priv fn gone<T: ?Discard>(move x: Option<T>) {
 }
 priv fn stuck<T: ?Discard>(move v: T) requires false { stuck(move v) }
 
+/// Takes out the messages with these numbers, counted from the oldest one, which is 0. The others
+/// stay in their order.
+priv fn mail_split<M: ?Discard + std.Portable + std.Storable>(mut b: Mailbox<M>, mut which: std.VecDeque<u64>) -> Mailbox<M> {
+    let out: Mailbox<M> = mail_new()
+    let next = which.pop_front()
+    for i in 0..b.len.to_u64() {
+        match move mail_pop(mut b) {
+            .Some(m) => if next == .Some(i) { mail_push(mut out, move m); next = which.pop_front() } else { mail_push(mut b, move m) }
+            .None => {}
+        }
+    }
+    move out
+}
+
 /// Hands over everything that is left, oldest first, and answers how many there were.
 priv fn mail_drain<M: ?Discard + std.Portable + std.Storable>(move b: Mailbox<M>, discard: (move M) -> ()) -> u64 {
     let n: u64 = 0

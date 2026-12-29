@@ -5,7 +5,7 @@ import re
 import sys
 
 root = pathlib.Path(__file__).resolve().parent.parent
-code = [p.read_text() for d in ("examples", "actor") for p in sorted((root / d).glob("*.blood"))]
+code = [p.read_text() for d in ("examples", "actor", "checks") for p in sorted((root / d).rglob("*.blood"))]
 diagram = (root / "actor/diagram_tests.blood").read_text()
 bad = 0
 for doc in ("README.md", "actor/README.md"):

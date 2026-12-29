@@ -1,0 +1,124 @@
+/// Questions with a time limit. A desk asks three suppliers for a price and takes the best offer
+/// that arrives in time. One supplier passes the question on, and one never answers.
+namespace kvasir.examples.offers
+
+/// `silent` suppliers did not answer in time.
+struct Offer { best: Option<u64>, silent: u64 }
+
+enum DeskMsg { Best { item: u64, reply: kvasir.actor.Reply<Offer> } }
+struct Price { cents: u64 }
+enum SupplierMsg { PriceOf { item: u64, reply: kvasir.actor.Reply<Price> } }
+
+/// An answer is a message as well, so it has its place here.
+enum Msg { Desk(DeskMsg), Supplier(SupplierMsg), Price(Price), Offer(Offer) }
+impl kvasir.actor.Protocol<Msg> for DeskMsg { fn wrap(move m: Self) -> Msg { .Desk(move m) } }
+impl kvasir.actor.Protocol<Msg> for SupplierMsg { fn wrap(move m: Self) -> Msg { .Supplier(move m) } }
+impl kvasir.actor.Protocol<Msg> for Price { fn wrap(move p: Self) -> Msg { .Price(move p) } }
+impl kvasir.actor.Protocol<Msg> for Offer { fn wrap(move o: Self) -> Msg { .Offer(move o) } }
+
+/// What a customer waits for, and which questions are still open for it.
+struct Search { reply: kvasir.actor.Reply<Offer>, open: Vec<kvasir.actor.AskId>, best: Option<u64>, silent: u64 }
+@derive(Copy, Eq, Show) enum Failure { NoPlace }
+enum Actor {
+    Desk { suppliers: Vec<kvasir.actor.Ref<SupplierMsg>>, searches: Vec<Search> },
+    Maker { factor: u64 },
+    Dealer { maker: kvasir.actor.Ref<SupplierMsg> },
+    Silent,
+}
+
+fn hire(c: kvasir.actor.Context<Actor, Msg, Failure>, move a: Actor) -> kvasir.actor.Ref<SupplierMsg> fails { Failure } {
+    let got: Result<kvasir.actor.Ref<SupplierMsg>, kvasir.actor.SpawnRefused<Actor>> = c.spawn(move a)
+    let .Ok(r) = got else { fail Failure.NoPlace }
+    r
+}
+
+/// The dealer passes every question on to the maker.
+fn hire_all(c: kvasir.actor.Context<Actor, Msg, Failure>) -> Vec<kvasir.actor.Ref<SupplierMsg>> fails { Failure } {
+    let maker = hire(c, .Maker { factor: 30 })?
+    [maker, hire(c, .Dealer { maker })?, hire(c, .Silent)?]
+}
+
+fn handle(mut a: Actor, move e: kvasir.actor.Event<Msg, Failure>, c: kvasir.actor.Context<Actor, Msg, Failure>) -> Result<kvasir.actor.Next, Failure> needs { std.sys.Clock } {
+    match a {
+        .Desk { suppliers, searches } => {
+            let to = suppliers.clone()
+            let all = searches.clone()
+            match move e {
+                .Started => {
+                    match try hire_all(c) { .Ok(three) => a = .Desk { suppliers: three, searches: [] }, .Err(f) => { return .Err(f) } }
+                    return .Ok(.Continue)
+                }
+                .Message(.Desk(.Best { item, reply })) => all.push(search(to, item, move reply, c))
+                // The outcome of a question, exactly once for each.
+                .Answered { ask, msg: .Price(p) } => note(mut all, ask, .Some(p.cents), c)
+                .Unanswered { ask } => note(mut all, ask, .None, c)
+                _ => {}
+            }
+            a = .Desk { suppliers: to, searches: all }
+        }
+        .Maker { factor } => if move e is .Message(.Supplier(.PriceOf { item, reply })) {
+            // Too late? Then the answer comes back, and here nobody needs it any more.
+            let _ = c.answer(move reply, Price { cents: item * factor })
+        }
+        // The answer goes straight to the desk.
+        .Dealer { maker } => if move e is .Message(.Supplier(.PriceOf { item, reply })) { let _ = c.tell(maker, SupplierMsg.PriceOf { item: item + 1, reply: move reply }) }
+        .Silent => {}
+    }
+    .Ok(.Continue)
+}
+
+/// Asks all suppliers at once. Nobody waits: the desk goes on with its next message.
+fn search(suppliers: Vec<kvasir.actor.Ref<SupplierMsg>>, item: u64, move reply: kvasir.actor.Reply<Offer>, c: kvasir.actor.Context<Actor, Msg, Failure>) -> Search needs { std.sys.Clock } {
+    let s = Search { reply: move reply, open: [], best: .None, silent: 0 }
+    for to in suppliers {
+        match c.ask(to, std.time.millis(100), { move reply: kvasir.actor.Reply<Price> => SupplierMsg.PriceOf { item, reply: move reply } }) {
+            .Ok(id) => s.open.push(id)
+            .Err(_) => s.silent += 1
+        }
+    }
+    s
+}
+
+/// Notes one outcome, and answers the customer after the last one.
+fn note(mut all: Vec<Search>, ask: kvasir.actor.AskId, cents: Option<u64>, c: kvasir.actor.Context<Actor, Msg, Failure>) {
+    for i in 0..all.len() {
+        if !all[i].open.contains(ask) { continue }
+        all[i].open.retain { id => id != ask }
+        match cents {
+            .Some(n) => if n < (all[i].best ?? n + 1) { all[i].best = .Some(n) }
+            .None => all[i].silent += 1
+        }
+        if all[i].open.len() == 0 {
+            let .Ok(done) = try all.remove(i) else { return }
+            let Search { reply, best, silent, .. } = move done
+            let _ = c.answer(move reply, Offer { best, silent })
+        }
+        return
+    }
+}
+
+/// Asks the desk from outside and waits for the outcome, at most a second.
+fn best_offer(item: u64) -> Option<Offer> needs { std.tasks.Tasks, std.sys.Clock } {
+    let found: std.sync.Mutex<Option<Offer>> = std.sync.Mutex.new(.None)
+    let _ = kvasir.actor.run_beside<Actor, Msg, Failure>(Actor.Desk { suppliers: [], searches: [] }, .{ workers: 2 },
+        { (mut a: Actor, move e: kvasir.actor.Event<Msg, Failure>, c: kvasir.actor.Context<Actor, Msg, Failure>) -> Result<kvasir.actor.Next, Failure> => handle(mut a, move e, c) },
+        { (move _a: Actor, _x: kvasir.actor.Exit<Failure>) -> Result<(), Failure> => .Ok(()) },
+        { move _m: Msg => () },
+        { sys: kvasir.actor.System<Actor, Msg, Failure> =>
+            let desk: kvasir.actor.Ref<DeskMsg> = sys.root()
+            match move sys.ask(desk, std.time.seconds(1), { move reply: kvasir.actor.Reply<Offer> => DeskMsg.Best { item, reply: move reply } }) {
+                .Ok(.Offer(o)) => found.with { mut f => f = .Some(o) }
+                _ => {}
+            }
+            sys.shutdown()
+        })
+    found.into_inner()
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Clock } {
+    match provide { std.tasks.PoolTasks } { best_offer(7) } {
+        .Some(o) => std.sys.Stdio.eprintln("best price ${o.best ?? 0}, ${o.silent} without an answer")
+        .None => std.sys.Stdio.eprintln("no answer")
+    }
+    0
+}

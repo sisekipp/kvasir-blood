@@ -3,12 +3,12 @@ namespace kvasir.examples.account
 
 test "overdrawing ends the actor with the missing amount" (seed: u64) {
     let _ = seed
-    let out = provide { std.tasks.Tasks.Deterministic } { serve([.Deposit(100), .Withdraw(30), .Withdraw(90), .Deposit(1)]) }
+    let out = provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } { serve([.Deposit(100), .Withdraw(30), .Withdraw(90), .Deposit(1)]) }
     assert out.exit == kvasir.actor.Exit.Failed(Overdrawn { missing: 20 })
 }
 test "closing it is a normal end" (seed: u64) {
     let _ = seed
-    let out = provide { std.tasks.Tasks.Deterministic } { serve([.Deposit(1), .Close]) }
+    let out = provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } { serve([.Deposit(1), .Close]) }
     assert out.exit == kvasir.actor.Exit.Stopped
 }
 
@@ -16,7 +16,7 @@ namespace kvasir.examples.shop
 
 test "a failing cart does not disturb the others" (seed: u64) {
     let _ = seed
-    let day = provide { std.tasks.Tasks.Deterministic } { trade([[0, 1], [2], [1, 9]], std.time.millis(50)) }
+    let day = provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } { trade([[0, 1], [2], [1, 9]], std.time.millis(50)) }
     assert day == Day { earned: 125, lost: 1 }
 }
 
@@ -24,11 +24,11 @@ namespace kvasir.examples.beside
 
 test "it stops when it has everything" (seed: u64) {
     let _ = seed
-    assert provide { std.tasks.Tasks.Deterministic } { count(["one", "two", "three"], std.time.millis(500)) } == 11
+    assert provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } { count(["one", "two", "three"], std.time.millis(500)) } == 11
 }
 test "the time limit ends it, and the count so far is kept" (seed: u64) {
     let _ = seed
-    assert provide { std.tasks.Tasks.Deterministic } { count(["one"], std.time.millis(500)) } == 3
+    assert provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } { count(["one"], std.time.millis(500)) } == 3
 }
 
 namespace kvasir.examples.link
@@ -51,4 +51,19 @@ test "a server that stays away ends the link, and then the hub" (seed: u64) {
     assert out.exit == kvasir.actor.Exit.Failed(Failure.NoLink) && out.restarts == 5
     // Five pauses, the last one of 1,600 ms, make 3.1 seconds.
     assert seen[seen.len() - 1] == "3200 ms: unreachable"
+}
+
+namespace kvasir.examples.offers
+
+test "the desk answers with the best offer, and does not wait longer than the limit" (seed: u64) {
+    let _ = seed
+    let (offer, took) = provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let from = std.sys.Clock.now()
+        let o = best_offer(7)
+        (o, std.sys.Clock.now() - from)
+    }
+    // The dealer asks for one item more.
+    let .Some(o) = offer else { assert false; return }
+    assert o.best == .Some(210) && o.silent == 1
+    assert took == 100_000_000
 }

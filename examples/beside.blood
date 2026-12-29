@@ -6,7 +6,7 @@ impl kvasir.actor.Protocol<Msg> for Msg { fn wrap(move m: Self) -> Msg { move m 
 
 /// Counts the characters of `lines` in an actor while this thread goes on. Ends early after
 /// `limit`; also then the actor finishes properly, and `finish` still gets its state.
-fn count(lines: Vec<str>, limit: std.time.Duration) -> u64 needs { std.tasks.Tasks } {
+fn count(lines: Vec<str>, limit: std.time.Duration) -> u64 needs { std.tasks.Tasks, std.sys.Clock } {
     let total = std.sync.Atomic.new(0u64)
     let _ = try { with_timeout(limit) {
         let _ = kvasir.actor.run_beside<u64, Msg, u64>(0u64, .{ workers: 2 },
@@ -43,7 +43,7 @@ fn send(sys: kvasir.actor.System<u64, Msg, u64>, to: kvasir.actor.Ref<Msg>, move
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio } {
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Clock } {
     let n = provide { std.tasks.PoolTasks } { count(["one", "two", "three"], std.time.millis(500)) }
     std.sys.Stdio.eprintln("$n characters")
     0

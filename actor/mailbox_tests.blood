@@ -56,8 +56,10 @@ test "mailbox: a send does not allocate while there is room" {
 
 /// Takes a system apart that may still have actors. Only for tests, and only without `linear` data.
 fn scrap<A: std.Portable + std.Storable, M: std.Portable + std.Storable, F: std.Portable + std.Storable>(move sys: System<A, M, F>) {
-    let System { slots, free, rank, ready, result, .. } = move sys
+    let System { slots, callers, free, rank, ready, result, .. } = move sys
     slots.drain_with() { move m => { let Slot { mail, .. } = move m.into_inner(); let _ = mail_drain(move mail) { move _x => () } } }
+    let Callers { waiting, .. } = move callers.into_inner()
+    waiting.drain_with() { move c => stuck(move c) }
     let _ = free.into_inner()
     rank.drain_with() { move r => { let _ = r.into_inner() } }
     scheduler_close(move ready)

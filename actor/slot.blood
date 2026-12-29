@@ -21,9 +21,11 @@ priv enum Phase {
 @inline
 priv fn alive(p: Phase) -> bool { p is .Running | .Restarting | .Waiting }
 
-/// What only actors with children or watches need.
-priv struct Family<F> { kids: Vec<u32>, ended: Vec<Note<F>>, watch: Option<Box<Watch>> }
-priv fn family_new<F>() -> Family<F> { Family<F> { kids: [], ended: [], watch: .None } }
+/// What only actors with children, watches or questions need.
+priv struct Family<F> { kids: Vec<u32>, ended: Vec<Note<F>>, watch: Option<Box<Watch>>, 
+    /// Empty or one, so that it can be changed in place.
+    asks: Vec<Asks> }
+priv fn family_new<F>() -> Family<F> { Family<F> { kids: [], ended: [], watch: .None, asks: [] } }
 priv struct Note<F> { child: Id, exit: Exit<F> }
 
 /// What only actors that have failed need.
@@ -33,8 +35,9 @@ priv struct Trouble<F> {
     failures: u64,
     /// When it failed or was started again.
     since: u64,
-    /// The delay before it starts again, in nanoseconds.
+    /// The delay before it starts again, in nanoseconds, and when it is over.
     after: u64,
+    due: u64,
 }
 
 /// The place of one actor. A worker takes `state` out while it runs the actor, and `scheduled`
@@ -60,7 +63,8 @@ priv enum Todo {
     Nothing,
     /// The handler has not seen `Started`. There may be news as well.
     Start,
-    /// A child or a watched actor has ended, and the handler may not know yet.
+    /// A child or a watched actor has ended, or a question has an outcome, and the handler may not
+    /// know yet.
     News,
 }
 
@@ -145,10 +149,11 @@ priv fn slot_rare<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.P
         return (.Handle(.ChildEnded { child, exit }), move mine)
     }
     if slot_news(mut s) is .Some(id) { return (.Handle(.WatchedEnded { id }), move mine) }
+    if slot_missed(mut s) is .Some(number) { return (.Handle(.Unanswered { ask: AskId { number } }), move mine) }
     s.todo = .Nothing
     match s.phase {
         .Running => match move mail_pop(mut s.mail) {
-            .Some(m) => (.Handle(.Message(move m)), move mine)
+            .Some(m) => (.Handle(match slot_asked(mut s) { .Some(number) => .Answered { ask: AskId { number }, msg: move m }, .None => .Message(move m) }), move mine)
             .None => { s.rest(mut mine); (.Rest, move mine) }
         }
         .Restarting | .Waiting => { s.rest(mut mine); (.Rest, move mine) }
@@ -166,8 +171,8 @@ priv fn slot_rare<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.P
     }
 }
 
-/// Takes the messages and the children of a closed actor.
-priv fn slot_strip<A: ?Discard, M: ?Discard + std.Portable + std.Storable, F>(mut s: Slot<A, M, F>) -> (Mailbox<M>, Vec<u32>, bool) {
+/// Takes the messages and the children of a closed actor. What it has asked ends with it.
+priv fn slot_strip<A: ?Discard, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(mut s: Slot<A, M, F>) -> (Mailbox<M>, Vec<u32>, bool) {
     let mail = std.mem.replace(mut s.mail, mail_new())
     let kids: Vec<u32> = if s.family is .Some(f) { f.view().kids.clone() } else { [] }
     (move mail, kids, s.shutdown)
@@ -194,7 +199,7 @@ priv fn slot_break<A: ?Discard, M: ?Discard, F: std.Portable + std.Storable>(mut
 
 /// Takes the box out of its slot, or makes one. The caller puts it back.
 priv fn trouble_of<A: ?Discard, M: ?Discard, F: std.Portable + std.Storable>(mut s: Slot<A, M, F>) -> Box<Trouble<F>> {
-    match std.mem.take(mut s.trouble) { .Some(b) => move b, .None => Box.new(Trouble<F> { why: .None, failures: 0, since: 0, after: 0 }) }
+    match move std.mem.take(mut s.trouble) { .Some(b) => move b, .None => Box.new(Trouble<F> { why: .None, failures: 0, since: 0, after: 0, due: 0 }) }
 }
 
 /// Counts a failure. `None` means that the actor is stopping, so that there is nothing to decide.
@@ -240,7 +245,7 @@ priv fn slot_reset<A: ?Discard, M: ?Discard, F: std.Portable + std.Storable>(mut
     (kids, slot_blind(mut s))
 }
 
-@derive(Copy) priv enum Renewed { Runs, Waits { gen: u32, after: u64 }, Stops }
+@derive(Copy) priv enum Renewed { Runs, Waits { gen: u32, due: u64 }, Stops }
 
 /// Puts the new state into its place. The actor runs now or after its delay, or it ends if it was
 /// told to stop in the meantime.
@@ -253,9 +258,14 @@ priv fn slot_renew<A: ?Discard + std.Portable + std.Storable, M: ?Discard, F: st
     if s.phase != Phase.Restarting { return .Stops }
     let after = if s.trouble is .Some(b) { b.view().after } else { 0 }
     if after == 0 { slot_restart(mut s, now); return .Runs }
+    let due = now.saturating_add(after)
+    let b = trouble_of(mut s)
+    let all = b.view_of_mut()
+    all[0].due = due
+    s.trouble = .Some(move b)
     s.phase = .Waiting
     s.scheduled = false
-    .Waits { gen: s.gen, after }
+    .Waits { gen: s.gen, due }
 }
 
 priv fn slot_restart<A: ?Discard, M: ?Discard, F: std.Portable + std.Storable>(mut s: Slot<A, M, F>, now: u64) {
@@ -268,14 +278,29 @@ priv fn slot_restart<A: ?Discard, M: ?Discard, F: std.Portable + std.Storable>(m
     s.trouble = .Some(move b)
 }
 
-@derive(Copy, Eq) priv enum Rung { Late, Runs, Stops }
+@derive(Copy, Eq) priv enum Rung { Late, Runs, Stops,
+    /// It was about questions. `next` is the next deadline of this actor, and `runs` says whether it
+    /// has to be run now.
+    Limit { next: u64, runs: bool } }
 
-/// The delay of actor `gen` is over. `Late` means that it was stopped before.
-priv fn slot_ring<A: ?Discard, M: ?Discard, F: std.Portable + std.Storable>(mut s: Slot<A, M, F>, gen: u32, now: u64, shutting: bool) -> Rung {
-    if s.gen != gen || s.phase != Phase.Waiting { return .Late }
+/// The deadline `due` of actor `gen` has passed: the end of its delay, or the limit of a question.
+/// `Late` means that nobody waits for it any more.
+priv fn slot_ring<A: ?Discard, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(mut s: Slot<A, M, F>, gen: u32, due: u64, now: u64, shutting: bool) -> Rung {
+    if s.gen != gen { return .Late }
+    if s.phase != Phase.Waiting { return slot_expire(mut s, due, now) }
+    if !slot_waits(s, due) { return .Late }
     if shutting { let _ = slot_halt(mut s, true); return .Stops }
     slot_restart(mut s, now)
     .Runs
+}
+
+/// Whether the deadline `due` is one that this actor still counts on.
+priv fn slot_waits<A: ?Discard, M: ?Discard, F>(s: Slot<A, M, F>, due: u64) -> bool {
+    match s.phase {
+        .Waiting => if s.trouble is .Some(b) { b.view().due == due } else { false }
+        .Running => if s.family is .Some(f) { f.view().asks.len() > 0 && f.view().asks[0].armed == due } else { false }
+        _ => false
+    }
 }
 
 /// Puts the state back.
@@ -305,8 +330,9 @@ priv fn slot_schedule<A: ?Discard, M: ?Discard, F>(mut s: Slot<A, M, F>) -> bool
 /// Takes the news of one ended child, if there is any.
 @inline
 priv fn Slot.pop_note<A: ?Discard, M: ?Discard, F: std.Portable + std.Storable>(mut s: Slot<A, M, F>) -> Option<Note<F>> {
-    let fam = std.mem.take(mut s.family)
-    let .Some(f) = move fam else { return .None }
+    let some = if s.family is .Some(f) { f.view().ended.len() > 0 } else { false }
+    if !some { return .None }
+    let f = match move std.mem.take(mut s.family) { .Some(f) => move f, .None => { return .None } }
     let all = f.view_of_mut()
     let one = try all[0].ended.pop()
     s.family = .Some(move f)

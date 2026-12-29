@@ -14,7 +14,8 @@ fn settle_work(move w: Work, l: Ledger) { match move w { .Do(j) => j.done(l), .H
 
 fn handle_work(mut _c: Conn, move e: Event<Work, u64>, c: Context<Conn, Work, u64>, l: Ledger) -> Result<Next, u64> {
     match move e {
-        .Started | .ChildEnded { .. } | .WatchedEnded { .. } => .Ok(.Continue)
+        .Started | .ChildEnded { .. } | .WatchedEnded { .. } | .Unanswered { .. } => .Ok(.Continue)
+        .Answered { msg, .. } => { settle_work(move msg, l); .Ok(.Continue) }
         .Message(w) => match move w {
             .Do(j) => { j.done(l); .Ok(.Continue) }
             .Hire => {
@@ -43,7 +44,7 @@ fn take_back(move r: Result<(), Refused<Work>>, l: Ledger) {
 
 test "linear: every state and every message is given back exactly once" (seed: u64) {
     let l = Ledger { closed: std.sync.Atomic.new(0u64), jobs: std.sync.Atomic.new(0u64), refused: std.sync.Atomic.new(0u64) }
-    let out: Outcome<u64> = provide { std.tasks.Tasks.Deterministic } {
+    let out: Outcome<u64> = provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
         run_beside<Conn, Work, u64>(Conn { id: 9 }, .{ workers: 2, max_actors: 3, mailbox: 6 },
             { (mut a: Conn, move e: Event<Work, u64>, c: Context<Conn, Work, u64>) -> Result<Next, u64> => handle_work(mut a, move e, c, l) },
             { (move a: Conn, _x: Exit<u64>) -> Result<(), u64> => a.close(l); .Ok(()) },
@@ -93,4 +94,80 @@ test "linear: every state is given back exactly once over several restarts" (see
     assert hired % 3 == 0 && hired <= 9
     assert l.jobs.load(.Acquire) == (hired - l.refused.load(.Acquire)) * 8
     assert out.restarts < made.load(.Acquire)
+}
+
+/// What is asked for, and the duty to answer: a `Duty` that nobody deals with does not compile.
+linear struct Crate { number: u64 }
+linear struct Duty { reply: Reply<Deal> }
+linear enum Deal { Buy { from: Ref<Deal>, limit: i64 }, Want(Duty), Goods(Crate), Close }
+impl Protocol<Deal> for Deal { fn wrap(move d: Self) -> Deal { move d } }
+struct Stock { made: std.sync.Atomic<u64>, gone: std.sync.Atomic<u64>, open: std.sync.Atomic<u64> }
+
+fn Crate.scrap(move x: Crate, s: Stock) { let Crate { number: _ } = move x; let _ = s.gone.fetch_add(1, .AcqRel) }
+fn deal_over(move d: Deal, s: Stock) {
+    match move d {
+        .Goods(x) => x.scrap(s)
+        .Want(duty) => { let Duty { reply: _ } = move duty; let _ = s.open.fetch_sub(1, .AcqRel) }
+        .Buy { .. } | .Close => {}
+    }
+}
+fn deal(move e: Event<Deal, u64>, c: Context<u64, Deal, u64>, s: Stock) -> Result<Next, u64> needs { std.sys.Clock } {
+    match move e {
+        .Message(m) => match move m {
+            .Buy { from, limit } => {
+                let _ = s.open.fetch_add(1, .AcqRel)
+                match move c.ask(from, std.time.millis(limit), { move reply: Reply<Deal> => Deal.Want(Duty { reply: move reply }) }) {
+                    .Ok(_) => {}
+                    .Err(no) => match move no { .Full { msg } | .Stopped { msg } | .Busy { msg } => deal_over(move msg, s) }
+                }
+                .Ok(.Continue)
+            }
+            .Want(duty) => {
+                let Duty { reply } = move duty
+                let _ = s.open.fetch_sub(1, .AcqRel)
+                let _ = s.made.fetch_add(1, .AcqRel)
+                match move c.answer(move reply, Deal.Goods(Crate { number: 1 })) {
+                    .Ok(_) => {}
+                    .Err(late) => { let Late { answer } = move late; deal_over(move answer, s) }
+                }
+                .Ok(.Continue)
+            }
+            .Goods(x) => { x.scrap(s); .Ok(.Continue) }
+            .Close => .Err(1)
+        }
+        .Answered { msg, .. } => { deal_over(move msg, s); .Ok(.Continue) }
+        .Started | .ChildEnded { .. } | .WatchedEnded { .. } | .Unanswered { .. } => .Ok(.Continue)
+    }
+}
+
+/// The root buys from itself and is restarted now and then, so that some answers find nobody.
+test "linear: every question is dealt with once, and so is every answer" (seed: u64) {
+    let s = Stock { made: std.sync.Atomic.new(0u64), gone: std.sync.Atomic.new(0u64), open: std.sync.Atomic.new(0u64) }
+    let _ = provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        run_supervised<u64, Deal, u64>(0u64, .{ workers: 2, mailbox: 6, budget: 1 },
+            { (mut _a: u64, move e: Event<Deal, u64>, c: Context<u64, Deal, u64>) -> Result<Next, u64> => deal(move e, c, s) },
+            { (_a: u64, _f: u64, _p: Past) -> Directive => .Restart { after: std.time.millis((seed % 3).to_i64()) } },
+            { (move a: u64) -> u64 => a },
+            { (move _a: u64, _x: Exit<u64>) -> Result<(), u64> => .Ok(()) },
+            { move d: Deal => deal_over(move d, s) },
+            { sys: System<u64, Deal, u64> =>
+                let me: Ref<Deal> = sys.root()
+                // One that is answered in time, whatever comes after it.
+                let first: Deal = .Buy { from: me, limit: 5 }
+                match move sys.tell(me, move first) { .Ok(_) => {}, .Err(no) => match move no { .Full { msg } | .Stopped { msg } => deal_over(move msg, s) } }
+                let _ = try std.tasks.sleep(std.time.millis(2))
+                for k: u64 in 0..24 {
+                    let next: Deal = if (seed + k) % 5 == 4 { .Close } else { .Buy { from: me, limit: (k % 3).to_i64() } }
+                    match move sys.tell(me, move next) { .Ok(_) => {}, .Err(no) => match move no { .Full { msg } | .Stopped { msg } => deal_over(move msg, s) } }
+                    if (seed >> (k % 8)) % 2 == 0 { let _ = try std.tasks.sleep(std.time.millis(1)) }
+                }
+                match move sys.ask(me, std.time.millis(1), { move reply: Reply<Deal> => let _ = s.open.fetch_add(1, .AcqRel); Deal.Want(Duty { reply: move reply }) }) {
+                    .Ok(d) => deal_over(move d, s)
+                    .Err(no) => match move no { .Full { msg } | .Stopped { msg } => deal_over(move msg, s), .Unanswered => {} }
+                }
+                sys.shutdown()
+            })
+    }
+    assert s.open.load(.Acquire) == 0
+    assert s.made.load(.Acquire) > 0 && s.made.load(.Acquire) == s.gone.load(.Acquire)
 }

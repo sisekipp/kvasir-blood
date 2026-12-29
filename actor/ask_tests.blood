@@ -1,0 +1,348 @@
+/// Questions, answers and time limits, in virtual time and on every seed's own schedule.
+namespace kvasir.actor
+
+fn asking(l: Lab, config: Config, script: Vec<Do>, beside: (System<Node, Do, u64>) -> ()) -> Outcome<u64> needs { std.tasks.Tasks, std.sys.Clock } {
+    play_on(l, config, script, three(), beside)
+}
+fn kid(name: u8) -> Do { .Spawn { name, then: [] } }
+fn query(name: u8, k: u64, ms: u64, how: How) -> Do { .Ask { name, k, ms, how } }
+fn answered(log: Vec<Seen>, by: u8, k: u64) -> u64 { let n: u64 = 0; for s in log { if s is .Answered { by: b, k: x, .. } && b == by && x == k { n += 1 } }; n }
+fn unanswered(log: Vec<Seen>, by: u8, k: u64) -> u64 { let n: u64 = 0; for s in log { if s is .Unanswered { by: b, k: x, .. } && b == by && x == k { n += 1 } }; n }
+fn two_at_once() -> Config { .{ workers: 2, max_actors: 4, mailbox: 8, budget: 2 } }
+
+test "asking: a question and its answer" (seed: u64) {
+    let _ = seed
+    let l = lab_new()
+    let out = provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } { asking(l, two_at_once(), [kid(1), query(1, 7, 100, .Now)]) { sys => wait_ms(200); sys.shutdown() } }
+    let log = lab_close(move l)
+    assert answered(log, 0, 7) == 1 && unanswered(log, 0, 7) == 0 && times(log, .Gave(7)) == 1
+    assert out.discarded == 0
+}
+
+test "asking: other messages are processed while a question is open" (seed: u64) {
+    let _ = seed
+    let l = lab_new()
+    let _ = provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } { asking(l, two_at_once(), [kid(1), query(1, 7, 100, .Keep), .Note(1)]) { sys =>
+        wait_ms(10)
+        expect(l, seen(l, .Note(0, 1)))
+        let root: Ref<Do> = sys.root()
+        let _ = sys.tell(root, Do.Kid { name: 1, msg: .Settle })
+        wait_ms(10)
+        sys.shutdown()
+    } }
+    let log = lab_close(move l)
+    assert answered(log, 0, 7) == 1
+}
+
+test "asking: without an answer the asker is told exactly at the limit" (seed: u64) {
+    let _ = seed
+    let l = lab_new()
+    let _ = provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } { asking(l, two_at_once(), [kid(1), query(1, 1, 100, .Never), query(1, 2, 40, .Never), query(1, 3, 70, .Now), query(1, 4, 160, .Never)]) { sys => wait_ms(300); sys.shutdown() } }
+    let log = lab_close(move l)
+    assert log.contains(.Unanswered { by: 0, k: 1, at: 100 }) && log.contains(.Unanswered { by: 0, k: 2, at: 40 }) && log.contains(.Unanswered { by: 0, k: 4, at: 160 })
+    assert unanswered(log, 0, 1) == 1 && unanswered(log, 0, 2) == 1 && unanswered(log, 0, 3) == 0 && unanswered(log, 0, 4) == 1
+    assert answered(log, 0, 3) == 1
+}
+
+test "asking: the asked actor ends or fails" (seed: u64) {
+    let _ = seed
+    let l = lab_new()
+    // The first question ends the other actor, the second one waits in its mailbox then.
+    let out = provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } { asking(l, two_at_once(), [kid(1), query(1, 1, 100, .Crash), query(1, 2, 100, .Now)]) { sys => wait_ms(300); sys.shutdown() } }
+    let log = lab_close(move l)
+    assert log.contains(.Unanswered { by: 0, k: 1, at: 100 }) && answered(log, 0, 1) == 0
+    // It was dropped with the mailbox, or came too late.
+    assert unanswered(log, 0, 2) + times(log, .Stopped(1, 2)) == 1
+    assert out.discarded == times(log, .Dropped(2))
+}
+
+test "asking: a full mailbox does not matter" (seed: u64) {
+    let _ = seed
+    let l = lab_new()
+    let _ = provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } { asking(l, .{ workers: 2, max_actors: 4, mailbox: 2, budget: 1 }, [.All([kid(1), query(1, 1, 100, .After(5)), .Wait(1)]), .Note(1)]) { sys =>
+        wait_ms(1)
+        let root: Ref<Do> = sys.root()
+        for k: u64 in 2..5 { log_refusal(l, 0, sys.tell(root, Do.Note(k))) }
+        // The answer arrives now, while the root is held up and has no room for another message.
+        wait_ms(20)
+        expect(l, seen(l, .Full(0, 4)) && seen(l, .Gave(1)))
+        open(l, 1)
+        wait_ms(200)
+        sys.shutdown()
+    } }
+    let log = lab_close(move l)
+    assert answered(log, 0, 1) == 1 && unanswered(log, 0, 1) == 0
+}
+
+test "asking: an answer at the last moment is the outcome or comes back" (seed: u64) {
+    let _ = seed
+    let l = lab_new()
+    let _ = provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } { asking(l, two_at_once(), [kid(1), query(1, 1, 50, .After(50))]) { sys => wait_ms(200); sys.shutdown() } }
+    let log = lab_close(move l)
+    assert answered(log, 0, 1) + unanswered(log, 0, 1) == 1
+    assert times(log, .Gave(1)) == answered(log, 0, 1) && times(log, .Late(1)) == unanswered(log, 0, 1)
+}
+
+test "asking: a restarted asker is told nothing" (seed: u64) {
+    let _ = seed
+    let l = lab_new()
+    let _ = provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } { asking(l, two_at_once(), [kid(1), .Spawn { name: 2, then: [query(1, 1, 100, .Never), query(1, 2, 30, .Keep), .Fail(30)] }]) { sys =>
+        wait_ms(10)
+        let root: Ref<Do> = sys.root()
+        let _ = sys.tell(root, Do.Kid { name: 1, msg: .Settle })
+        wait_ms(200)
+        sys.shutdown()
+    } }
+    let log = lab_close(move l)
+    assert times(log, .Renewed(2)) == 1 && times(log, .Late(2)) == 1 && times(log, .Strange(2)) == 0
+    for k: u64 in 1..3 { assert answered(log, 2, k) + unanswered(log, 2, k) == 0 }
+}
+
+test "asking: an old limit does not shorten the delay of a restart" (seed: u64) {
+    let _ = seed
+    let l = lab_new()
+    // The question ends after 20 ms, the delay after 100.
+    let _ = provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } { asking(l, two_at_once(), [kid(1), .Spawn { name: 2, then: [query(1, 1, 20, .Never), .Fail(40)] }]) { sys => wait_ms(300); sys.shutdown() } }
+    assert starts_of(l, 2) == [0, 100]
+    let _ = lab_close(move l)
+}
+
+test "asking: a restarted actor still answers what waits in its mailbox" (seed: u64) {
+    let _ = seed
+    let l = lab_new()
+    let _ = provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } { asking(l, two_at_once(), [.Spawn { name: 1, then: [.Fail(40)] }, query(1, 1, 500, .Now)]) { sys => wait_ms(600); sys.shutdown() } }
+    let log = lab_close(move l)
+    assert times(log, .Renewed(1)) == 1 && log.contains(.Answered { by: 0, k: 1, at: 100 })
+}
+
+test "asking: a refused question comes back and has no other outcome" (seed: u64) {
+    let _ = seed
+    let l = lab_new()
+    let _ = provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } { asking(l, .{ workers: 2, max_actors: 4, mailbox: 3, budget: 1 }, [.Spawn { name: 1, then: [.Halt] }, .Spawn { name: 2, then: [.Wait(1)] }]) { sys =>
+        wait_ms(10)
+        let root: Ref<Do> = sys.root()
+        let _ = sys.tell(root, Do.All([query(1, 1, 50, .Now), query(2, 2, 50, .Now), query(2, 3, 50, .Now), query(2, 4, 50, .Now)]))
+        wait_ms(10)
+        // The first one was refused by an actor that has ended. Three are open.
+        let _ = sys.tell(root, query(2, 5, 50, .Now))
+        wait_ms(100)
+        let _ = sys.tell(root, query(2, 6, 50, .Now))
+        wait_ms(100)
+        open(l, 1)
+        wait_ms(100)
+        sys.shutdown()
+    } }
+    let log = lab_close(move l)
+    assert times(log, .Stopped(1, 1)) == 1 && times(log, .Busy(0, 5)) == 1 && times(log, .Full(2, 6)) == 1
+    for k: u64 in [1u64, 5, 6] { assert answered(log, 0, k) + unanswered(log, 0, k) == 0 }
+    for k: u64 in 2..5 { assert unanswered(log, 0, k) == 1 && times(log, .Late(k)) == 1 }
+}
+
+test "asking: late and second answers come back" (seed: u64) {
+    let _ = seed
+    let l = lab_new()
+    let _ = provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } { asking(l, two_at_once(), [kid(1), query(1, 1, 100, .Twice), query(1, 2, 20, .Keep)]) { sys =>
+        wait_ms(50)
+        let root: Ref<Do> = sys.root()
+        // The open question has the place of the first one now.
+        let _ = sys.tell(root, Do.All([query(1, 3, 100, .Never), .Kid { name: 1, msg: .Settle }]))
+        wait_ms(200)
+        sys.shutdown()
+    } }
+    let log = lab_close(move l)
+    assert answered(log, 0, 1) == 1 && times(log, .Gave(1)) == 1 && times(log, .Late(1)) == 1
+    assert log.contains(.Unanswered { by: 0, k: 2, at: 20 }) && answered(log, 0, 2) == 0 && times(log, .Late(2)) == 1
+    assert log.contains(.Unanswered { by: 0, k: 3, at: 150 }) && times(log, .Strange(0)) == 0
+}
+
+test "asking: a new actor in the asker's place receives nothing" (seed: u64) {
+    let _ = seed
+    let l = lab_new()
+    let place = std.sync.Atomic.new(99u64)
+    let _ = provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } { asking(l, .{ workers: 2, max_actors: 3, mailbox: 8, budget: 2 }, [kid(1), .Spawn { name: 2, then: [query(1, 1, 100, .Keep), .Halt] }]) { sys =>
+        wait_ms(10)
+        let root: Ref<Do> = sys.root()
+        place.store(ref_of(l, 2).to.slot.to_u64(), .Release)
+        let _ = sys.tell(root, Do.Spawn { name: 3, then: [query(1, 2, 100, .Never)] })
+        wait_ms(10)
+        expect(l, place.load(.Acquire) == ref_of(l, 3).to.slot.to_u64())
+        let _ = sys.tell(root, Do.Kid { name: 1, msg: .Settle })
+        wait_ms(200)
+        sys.shutdown()
+    } }
+    let log = lab_close(move l)
+    assert times(log, .Late(1)) == 1 && times(log, .Strange(3)) == 0 && answered(log, 3, 2) == 0 && unanswered(log, 3, 2) == 1
+}
+
+test "asking: somebody else can answer" (seed: u64) {
+    let _ = seed
+    let l = lab_new()
+    let _ = provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } { asking(l, two_at_once(), [kid(1), kid(2), query(1, 1, 100, .Pass(2))]) { sys => wait_ms(200); sys.shutdown() } }
+    let log = lab_close(move l)
+    assert answered(log, 0, 1) == 1 && answered(log, 1, 1) == 0 && times(log, .Gave(1)) == 1
+}
+
+test "asking: an actor can ask itself" (seed: u64) {
+    let _ = seed
+    let l = lab_new()
+    let _ = provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } { asking(l, two_at_once(), [query(0, 1, 100, .Now), query(0, 2, 100, .Never)]) { sys => wait_ms(200); sys.shutdown() } }
+    let log = lab_close(move l)
+    assert answered(log, 0, 1) == 1 && unanswered(log, 0, 2) == 1
+}
+
+test "asking: open questions hold up neither a stop nor a shutdown nor a cancellation" (seed: u64) {
+    let l = lab_new()
+    let hour: u64 = 3_600_000
+    let took = provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let script: Vec<Do> = [kid(1), .Spawn { name: 2, then: [query(1, 1, hour, .Never)] }, query(1, 2, hour, .Never)]
+        let _ = try { with_timeout(std.time.millis(30)) {
+            let _ = play_on(l, two_at_once(), script, three()) { sys =>
+                wait_ms(10)
+                let root: Ref<Do> = sys.root()
+                let _ = sys.tell(root, Do.StopKid(2))
+                wait_ms(10)
+                expect(l, seen(l, .Finished(2, .Stopped)))
+                if seed % 2 == 0 { sys.shutdown() }
+            }
+        } }
+        now_ms()
+    }
+    assert took == if seed % 2 == 0 { 20 } else { 30 }
+    let log = lab_close(move l)
+    assert times(log, .Finished(0, .Shutdown)) == 1 && unanswered(log, 0, 2) + unanswered(log, 2, 1) == 0
+}
+
+test "asking: an accepted answer that nobody reads is discarded" (seed: u64) {
+    let l = lab_new()
+    let fails = seed % 2 == 0
+    let out = provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } { asking(l, .{ workers: 2, max_actors: 4, mailbox: 8, budget: 1 }, [kid(1), .Spawn { name: 2, then: [.All([query(1, 1, 100, .Now), .Wait(1)]), if fails { .Fail(30) } else { .Halt }, .Note(5)] }]) { sys =>
+        wait_ms(10)
+        expect(l, seen(l, .Gave(1)))
+        open(l, 1)
+        wait_ms(200)
+        sys.shutdown()
+    } }
+    let log = lab_close(move l)
+    assert times(log, .Dropped(1 + ANSWER)) == 1 && answered(log, 2, 1) + unanswered(log, 2, 1) == 0
+    // The message behind it survives a restart.
+    assert times(log, if fails { .Note(2, 5) } else { .Dropped(5) }) == 1
+    assert out.discarded == if fails { 1 } else { 2 }
+}
+
+@timeout(ms: 60000)
+test "asking: the numbers and the memory of many questions" {
+    let sys = system_new<u64, u64, u64>(0, .{ workers: 1, max_actors: 2, mailbox: 4 })
+    let slots = sys.slots.view_linear()
+    slots[0].with { mut s => s.todo = .Nothing }
+    let most = provide { std.sys.Clock = std.sys.Clock.Live } { ask_often(sys) }
+    assert most.0 <= 2 && most.1 <= 40 && most.2 <= 4
+    scrap(move sys)
+}
+/// Asks a million times, with one old question that stays open. Answers the most entries that were
+/// in the scheduler, and among the limits and the places of the asker.
+fn ask_often(sys: System<u64, u64, u64>) -> (u64, u64, u64) needs { std.sys.Clock } {
+    let c: Context<u64, u64, u64> = Context { sys, worker: 0, me: ROOT }
+    let slots = sys.slots.view_linear()
+    let me: Ref<u64> = c.self_ref()
+    let _ = c.ask(me, std.time.seconds(5), { move _r: Reply<u64> => 0u64 })
+    let most: (u64, u64, u64) = (0, 0, 0)
+    for k in 0u64..1_000_000 {
+        let right: Mutex<Vec<Reply<u64>>> = Mutex.new([])
+        let _ = c.ask(me, std.time.seconds(1), { move r: Reply<u64> => right.with { mut v => v.push(r) }; 0u64 })
+        for r in right.into_inner() { let mine = r; let _ = c.answer(move mine, k) }
+        // Its own question and the answer.
+        slots[0].with { mut s => while mail_pop(mut s.mail) is .Some(_) { let _ = slot_asked(mut s) } }
+        if k % 64 == 0 {
+            let n = sys.ready.alarms.with { mut h => h.len() }
+            let (a, b) = slots[0].with { mut s => with_asks(mut s) { mut q => (q.limits.len(), q.places.len()) } }
+            most = (std.num.max(most.0, n), std.num.max(most.1, a), std.num.max(most.2, b))
+        }
+    }
+    most
+}
+
+test "asking from outside: an answer, none, and a refusal" (seed: u64) {
+    let _ = seed
+    let l = lab_new()
+    let _ = provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } { asking(l, two_at_once(), [kid(1), .Spawn { name: 2, then: [.Halt] }]) { sys =>
+        wait_ms(10)
+        let one = ref_of(l, 1)
+        expect(l, sys.ask(one, std.time.seconds(1), { move reply: Reply<Do> => Do.Query { k: 1, how: .After(20), reply } }) is .Ok(.Is(1)))
+        expect(l, now_ms() == 30)
+        expect(l, sys.ask(one, std.time.millis(50), { move reply: Reply<Do> => Do.Query { k: 2, how: .Keep, reply } }) is .Err(.Unanswered))
+        expect(l, now_ms() == 80)
+        expect(l, sys.ask(ref_of(l, 2), std.time.seconds(1), { move reply: Reply<Do> => Do.Query { k: 3, how: .Now, reply } }) is .Err(.Stopped { .. }))
+        let _ = sys.tell(one, Do.Settle)
+        wait_ms(10)
+        expect(l, sys.callers.with { mut c => c.waiting.len_linear() } == 0)
+        sys.shutdown()
+    } }
+    let log = lab_close(move l)
+    assert times(log, .Gave(1)) == 1 && times(log, .Late(2)) == 1 && times(log, .Late(3)) + times(log, .Gave(3)) == 0
+}
+
+test "asking from outside: the end of the system ends the wait" (seed: u64) {
+    let _ = seed
+    let l = lab_new()
+    let _ = provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } { asking(l, two_at_once(), [kid(1)]) { sys =>
+        wait_ms(10)
+        let _ = sys.tell(sys.root(), Do.All([.Wait(0), .Kid { name: 1, msg: .All([.Wait(0)]) }]))
+        let _ = std.tasks.run_workers(2) { w =>
+            if w == 1 { wait_ms(20); sys.shutdown(); return 0 }
+            expect(l, sys.ask(ref_of(l, 1), std.time.seconds(3600), { move reply: Reply<Do> => Do.Query { k: 1, how: .Never, reply } }) is .Err(.Unanswered))
+            expect(l, now_ms() == 30)
+            0u64
+        }
+        // The system has ended.
+        expect(l, sys.ask(ref_of(l, 1), std.time.seconds(3600), { move reply: Reply<Do> => Do.Query { k: 2, how: .Now, reply } }) is .Err(.Stopped { .. }))
+    } }
+    assert times(lab_close(move l), .Finished(0, .Shutdown)) == 1
+}
+
+test "asking from outside: a cancelled caller does not wait" (seed: u64) {
+    let _ = seed
+    let l = lab_new()
+    let took = provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let _ = try { with_timeout(std.time.millis(30)) {
+            let _ = play_on(l, two_at_once(), [kid(1)], three()) { sys =>
+                wait_ms(10)
+                expect(l, sys.ask(ref_of(l, 1), std.time.seconds(3600), { move reply: Reply<Do> => Do.Query { k: 1, how: .Never, reply } }) is .Err(.Unanswered))
+            }
+        } }
+        now_ms()
+    }
+    assert took == 30
+    assert times(lab_close(move l), .Finished(0, .Shutdown)) == 1
+}
+
+test "asking from outside: an answer may come from outside as well" (seed: u64) {
+    let _ = seed
+    let l = lab_new()
+    let _ = provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } { asking(l, two_at_once(), [query(0, 1, 100, .Keep)]) { sys =>
+        let held: Mutex<Vec<Reply<Do>>> = Mutex.new([])
+        let _ = std.tasks.run_workers(2) { w =>
+            if w == 1 {
+                wait_ms(20)
+                for r in held.with({ mut v => std.mem.take(mut v) }) { let mine = r; expect(l, sys.answer(move mine, Do.Is(5)).is_ok()) }
+                return 0
+            }
+            let got = sys.ask(sys.root(), std.time.seconds(1), { move reply: Reply<Do> => held.with { mut v => v.push(reply) }; Do.Note(1) })
+            expect(l, got is .Ok(.Is(5)))
+            0u64
+        }
+        let _ = held.into_inner()
+        sys.shutdown()
+    } }
+    assert times(lab_close(move l), .Finished(0, .Shutdown)) == 1
+}
+
+test "asking: ever shorter limits do not pile up in the scheduler" {
+    let sys = system_new<u64, u64, u64>(0, .{ workers: 1, max_actors: 2, mailbox: 200 })
+    let c: Context<u64, u64, u64> = Context { sys, worker: 0, me: ROOT }
+    let me: Ref<u64> = c.self_ref()
+    provide { std.tasks.SimClock } { for k in 0i64..100 { let _ = c.ask(me, std.time.seconds(1000 - k), { move _r: Reply<u64> => 0u64 }) } }
+    let left = take_alarms(sys.ready)
+    // The one that counts is among them.
+    assert left.len() <= 5 && left.map({ a => a.due }).contains(901_000_000_000)
+    scrap(move sys)
+}

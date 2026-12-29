@@ -39,7 +39,7 @@ fn step(mut a: Actor, move e: kvasir.actor.Event<Msg, u64>, c: kvasir.actor.Cont
             let got = seen
             match move e {
                 .Started => { left = start(job, c) }
-                .WatchedEnded { .. } => {}
+                .WatchedEnded { .. } | .Answered { .. } | .Unanswered { .. } => {}
                 .ChildEnded { .. } => { if left > 0 { left -= 1; if left == 0 { next = .Stop } } }
                 .Message(m) => if m is .Halt { next = .Stop } else if m is .Inc { got += 1; if job is .FanIn { senders, each } && got == senders * each { next = .Stop } }
             }
@@ -47,7 +47,7 @@ fn step(mut a: Actor, move e: kvasir.actor.Event<Msg, u64>, c: kvasir.actor.Cont
         }
         .Back => {}
         .Player { mate } => match move e {
-            .Started | .ChildEnded { .. } | .WatchedEnded { .. } => {}
+            .Started | .ChildEnded { .. } | .WatchedEnded { .. } | .Answered { .. } | .Unanswered { .. } => {}
             .Message(m) => match m {
                 .Meet(r) => a = .Player { mate: .Some(r) }
                 .Ball(k) => if k == 0 { next = .Stop } else if mate is .Some(r) {
@@ -121,7 +121,7 @@ fn measure_supervised(name: str, job: Job, workers: u64, actors: u64, units: u64
     }
 }
 
-fn measure(name: str, job: Job, workers: u64, actors: u64, units: u64) needs { std.sys.Stdio, std.tasks.Tasks } {
+fn measure(name: str, job: Job, workers: u64, actors: u64, units: u64) needs { std.sys.Stdio, std.tasks.Tasks, std.sys.Clock } {
     let t0 = std.perf.now_ns()
     let out: kvasir.actor.Outcome<u64> = kvasir.actor.run<Actor, Msg, u64>(Actor.Root(Box.new(Root { job, open: 0, seen: 0 })), kvasir.actor.Config { workers: kvasir.actor.Workers(workers), max_actors: kvasir.actor.MaxActors(actors + 1), mailbox: 100000000 },
         { (mut a: Actor, move e: kvasir.actor.Event<Msg, u64>, c: kvasir.actor.Context<Actor, Msg, u64>) -> Result<kvasir.actor.Next, u64> => step(mut a, move e, c) },
@@ -147,6 +147,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock } {
             if only == "" || only == "pair" { measure("one pair", .PingPong { pairs: 1, balls: 3000000 }, w, 2, 3000000) }
             if only == "" || only == "pairs" { measure("1,000 pairs", .PingPong { pairs: 1000, balls: 10000 }, w, 2000, 10000000) }
             if only == "" || only == "supervised" { measure_supervised("1,000 pairs, supervised", .PingPong { pairs: 1000, balls: 10000 }, w, 2000, 10000000) }
+            if only == "" || only == "questions" { measure_questions(Market { pairs: 1000, each: 5000 }, w) }
             if only == "" || only == "restarts" { measure_supervised("restarts", .Restarts { n: 2000000 }, w, 1, 2000000) }
             if only == "" || only == "storm" { measure_supervised("100,000 deadlines", .Storm { n: 100000 }, w, 100000, 100000) }
             if only == "" || only == "flood" { measure("100 senders, one receiver", .FanIn { senders: 100, each: 20000 }, w, 100, 2000000) }

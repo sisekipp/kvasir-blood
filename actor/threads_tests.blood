@@ -3,7 +3,7 @@ namespace kvasir.actor
 
 @derive(Copy) struct Count { sum: u64 }
 
-fn count_app(sys_config: Config, total: std.sync.Atomic<u64>, beside: (System<Count, u64, u64>) -> ()) -> Outcome<u64> needs { std.tasks.Tasks } {
+fn count_app(sys_config: Config, total: std.sync.Atomic<u64>, beside: (System<Count, u64, u64>) -> ()) -> Outcome<u64> needs { std.tasks.Tasks, std.sys.Clock } {
     run_beside<Count, u64, u64>(Count { sum: 0 }, sys_config,
         { (mut a: Count, move e: Event<u64, u64>, _c: Context<Count, u64, u64>) -> Result<Next, u64> =>
             if e is .Message(k) { if k == 0 { return .Ok(.Stop) }; a.sum += k }
@@ -16,7 +16,7 @@ fn count_app(sys_config: Config, total: std.sync.Atomic<u64>, beside: (System<Co
 test "threads: a thousand messages from four threads are counted exactly" {
     for _ in 0..50 {
         let total = std.sync.Atomic.new(0u64)
-        let out = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let out = provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock = std.sys.Clock.Live } {
             count_app(.{ workers: 4 }, total) { sys =>
                 let root: Ref<u64> = sys.root()
                 let _ = std.tasks.run_workers(4) { w =>
@@ -57,7 +57,7 @@ fn many(mut a: Many, e: Event<Idle, u64>, c: Context<Many, Idle, u64>, n: u64) -
 @timeout(ms: 20000)
 test "threads: ten thousand idle actors all answer, and nothing stays behind" {
     let ended = std.sync.Atomic.new(0u64)
-    let out = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+    let out = provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock = std.sys.Clock.Live } {
         run_beside<Many, Idle, u64>(Many { kids: [], boss: .None, heard: 0 }, .{ workers: 4, max_actors: 10001, mailbox: 20000 },
             { (mut a: Many, move e: Event<Idle, u64>, c: Context<Many, Idle, u64>) -> Result<Next, u64> => many(mut a, e, c, 10000) },
             { (move _a: Many, _x: Exit<u64>) -> Result<(), u64> => { let _ = ended.fetch_add(1, .AcqRel); .Ok(()) } },
@@ -74,7 +74,7 @@ test "threads: random trees keep every promise" {
     for k in 0..60 {
         let t = std.tape.fresh(k)
         let told = Told {}
-        let bad = provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock = std.sys.Clock.Live } { run_tree(mut t, mut told) }
+        let bad = provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock = std.sys.Clock.Live } { run_tree(mut t, mut told, 1000) }
         assert bad.unwrap_or("fine") == "fine"
     }
 }
@@ -83,7 +83,7 @@ test "threads: random trees keep every promise" {
 test "threads: a cancelled caller shuts the system down, and every actor is told" {
     for _ in 0..20 {
         let l = lab_new()
-        provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock = std.sys.Clock.Live } {
             let late = try { with_timeout(std.time.millis(20)) {
                 let _ = play(l, .{ workers: 3 }, [.Spawn { name: 1, then: [.Spawn { name: 2, then: [] }] }]) { _sys => () }
             } }

@@ -1,0 +1,49 @@
+/// Questions and answers, with states and messages of their own.
+namespace kvasir.bench
+
+enum Trade { Begin(kvasir.actor.Ref<Trade>), Price(kvasir.actor.Reply<Trade>), Costs(u64), Closed }
+impl kvasir.actor.Protocol<Trade> for Trade { fn wrap(move t: Self) -> Trade { t } }
+@derive(Copy) struct Trader { store: Option<kvasir.actor.Ref<Trade>>, left: u64 }
+/// In `left`: this is the first actor, which starts the others.
+const ROOT: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+@derive(Copy) struct Market { pairs: u64, each: u64 }
+
+fn want(mut a: Trader, c: kvasir.actor.Context<Trader, Trade, u64>) -> Result<kvasir.actor.Next, u64> needs { std.sys.Clock } {
+    let .Some(store) = a.store else { return .Err(1) }
+    if a.left == 0 { let _ = c.tell(store, Trade.Closed); return .Ok(.Stop) }
+    a.left -= 1
+    if c.ask(store, std.time.seconds(5), { move r: kvasir.actor.Reply<Trade> => Trade.Price(r) }).is_err() { .Err(2) } else { .Ok(.Continue) }
+}
+
+fn trade(mut a: Trader, e: kvasir.actor.Event<Trade, u64>, c: kvasir.actor.Context<Trader, Trade, u64>, m: Market) -> Result<kvasir.actor.Next, u64> needs { std.sys.Clock } {
+    match e {
+        .Started => {
+            if a.left != ROOT { return .Ok(.Continue) }
+            a.left = 2 * m.pairs
+            for _ in 0..m.pairs {
+                let store: Result<kvasir.actor.Ref<Trade>, kvasir.actor.SpawnRefused<Trader>> = c.spawn(Trader { store: .None, left: 0 })
+                let buyer: Result<kvasir.actor.Ref<Trade>, kvasir.actor.SpawnRefused<Trader>> = c.spawn(Trader { store: .None, left: m.each })
+                if store is .Ok(s) && buyer is .Ok(b) { let _ = c.tell(b, Trade.Begin(s)) }
+            }
+            .Ok(.Continue)
+        }
+        .Message(.Begin(store)) => { a.store = .Some(store); want(mut a, c) }
+        .Message(.Price(reply)) => if c.answer(reply, Trade.Costs(1)).is_err() { .Err(3) } else { .Ok(.Continue) }
+        .Message(.Closed) => .Ok(.Stop)
+        .Answered { .. } => want(mut a, c)
+        .ChildEnded { exit, .. } => { a.left -= 1; if exit != kvasir.actor.Exit.Stopped { .Err(4) } else if a.left == 0 { .Ok(.Stop) } else { .Ok(.Continue) } }
+        _ => .Err(5)
+    }
+}
+
+/// `pairs` buyers ask one store each, `each` times, and wait for every answer.
+fn measure_questions(m: Market, workers: u64) needs { std.sys.Stdio, std.tasks.Tasks, std.sys.Clock } {
+    let t0 = std.perf.now_ns()
+    let out: kvasir.actor.Outcome<u64> = kvasir.actor.run<Trader, Trade, u64>(Trader { store: .None, left: ROOT }, kvasir.actor.Config { workers: kvasir.actor.Workers(workers), max_actors: kvasir.actor.MaxActors(2 * m.pairs + 1) },
+        { (mut a: Trader, move e: kvasir.actor.Event<Trade, u64>, c: kvasir.actor.Context<Trader, Trade, u64>) -> Result<kvasir.actor.Next, u64> => trade(mut a, e, c, m) },
+        { (move _a: Trader, _x: kvasir.actor.Exit<u64>) -> Result<(), u64> => .Ok(()) },
+        { move _m: Trade => () })
+    let ns = std.perf.now_ns() - t0
+    let n = m.pairs * m.each
+    std.sys.Stdio.eprintln("questions workers=$workers ns/unit=${ns / n} million/s=${n.to_f64() * 1000.0 / ns.to_f64()} exit=${out.exit}")
+}

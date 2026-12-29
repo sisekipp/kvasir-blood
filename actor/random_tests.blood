@@ -9,7 +9,7 @@ fn draw_steps(mut t: std.Tape, mut next: (u64, u8), depth: u64, kids: Vec<u8>) -
     out
 }
 fn draw_step(mut t: std.Tape, mut next: (u64, u8), depth: u64, mut kids: Vec<u8>) -> Do {
-    match t.pick(16) {
+    match t.pick(19) {
         0 | 1 | 2 => if depth < 3 && next.1 < 200 {
             next.1 += 1
             let name = next.1
@@ -27,6 +27,16 @@ fn draw_step(mut t: std.Tape, mut next: (u64, u8), depth: u64, mut kids: Vec<u8>
         10 => { return .Fail(20) }
         11 => { return .Fail(30) }
         12 => { return .Fail(if t.pick(2) == 0 { 40 } else { 50 }) }
+        16 => { return draw_question(mut t, mut next) }
+        17 => {
+            // Many at once, and then perhaps the end before the answers were read.
+            let steps: Vec<Do> = []
+            for _ in 0..1 + t.pick(5) { steps.push(draw_question(mut t, mut next)) }
+            if t.pick(2) == 0 { steps.push(.Wait(1)) }
+            match t.pick(6) { 0 => steps.push(.Halt), 1 => steps.push(.Fail(30)), _ => {} }
+            return .All(steps)
+        }
+        18 => { return .Settle }
         13 | 14 => if next.1 > 0 { let name = 1 + t.pick(next.1.to_u64()).to_u8(); return if t.pick(4) == 0 { .Unwatch(name) } else { .Watch(name) } }
         _ => {}
     }
@@ -34,14 +44,24 @@ fn draw_step(mut t: std.Tape, mut next: (u64, u8), depth: u64, mut kids: Vec<u8>
     .Note(next.0)
 }
 
+/// Asks itself, the root or anybody.
+fn draw_question(mut t: std.Tape, mut next: (u64, u8)) -> Do {
+    let name = t.pick(next.1.to_u64() + 1).to_u8()
+    next.0 += 1
+    let how: How = match t.pick(8) { 0 | 1 | 2 => .Now, 3 => .Twice, 4 => .Never, 5 => .Keep, 6 => .After(1 + t.pick(30)), _ => .Pass(t.pick(next.1.to_u64() + 1).to_u8()) }
+    .Ask { name, k: next.0, ms: match t.pick(6) { 0 => 3_600_000, 1 => 0, _ => 1 + t.pick(30) }, how }
+}
+
 @derive(Copy, Show)
 struct Told {
     full: bool = false, failed_while_stopping: bool = false, reused: bool = false, dropped: bool = false, limit: bool = false,
     restarted: bool = false, stopped_while_waiting: bool = false, failed_again: bool = false, full_while_restarting: bool = false, lost: bool = false,
+    answered: bool = false, unanswered: bool = false, late: bool = false, last_moment: bool = false, busy: bool = false, forgotten: bool = false, unread: bool = false,
 }
 
-/// Runs one random tree and answers what is wrong with its log, if anything.
-fn run_tree(mut t: std.Tape, mut told: Told) -> Option<str> needs { std.tasks.Tasks, std.sys.Clock } {
+/// Runs one random tree and answers what is wrong with its log, if anything. An outcome may be `slack`
+/// milliseconds late.
+fn run_tree(mut t: std.Tape, mut told: Told, slack: u64) -> Option<str> needs { std.tasks.Tasks, std.sys.Clock } {
     let next = (1000u64, 0u8)
     let script = draw_steps(mut t, mut next, 0, [])
     let (w, a, m, b) = (1 + t.pick(3), 2 + t.pick(4), 1 + t.pick(4), 1 + t.pick(3))
@@ -59,6 +79,7 @@ fn run_tree(mut t: std.Tape, mut told: Told) -> Option<str> needs { std.tasks.Ta
             // Whoever waits now gets messages from outside, more than its mailbox can hold.
             for k: u64 in 0..12 { let name = 1 + (k % 3).to_u8(); if born(l, name) { log_refusal(l, name, sys.tell(ref_of(l, name), Do.Note(100000 + k))) } }
             wait_ms(250)
+            see(l, .Calm(now_ms()))
         }
         sys.shutdown()
     }
@@ -67,24 +88,28 @@ fn run_tree(mut t: std.Tape, mut told: Told) -> Option<str> needs { std.tasks.Ta
     let log = m.into_inner()
     let places = ids.into_inner()
     for i in 0..places.len() { for j in 0..i { if places[i].1.to.slot == places[j].1.to.slot { told.reused = true } } }
-    judge(log, out, mut told)
+    judge(log, out, mut told, slack)
 }
 
 fn born(l: Lab, name: u8) -> bool { l.ids.with { mut v => let found = false; for (n, _) in v { if n == name { found = true } }; found } }
 
 /// What the log says about one actor.
 @derive(Copy) enum Stage { Unborn, Runs, Renewed, Over }
-struct Trail { stage: Stage, starts: u64, kids: Vec<u8>, watches: Vec<u8>, exit: Exit<u64> }
+struct Trail { stage: Stage, starts: u64, kids: Vec<u8>, watches: Vec<u8>, exit: Exit<u64>,
+    /// Its open questions and their limits.
+    asked: Vec<(u64, u64)> }
 
-fn judge(log: Vec<Seen>, out: Outcome<u64>, mut told: Told) -> Option<str> {
+fn judge(log: Vec<Seen>, out: Outcome<u64>, mut told: Told, slack: u64) -> Option<str> {
     let names: u64 = 1
     for s in log { if s is .Born(_, k) { if k.to_u64() >= names { names = k.to_u64() + 1 } } }
     let all: Vec<Trail> = []
-    for _ in 0..names { all.push(Trail { stage: .Unborn, starts: 0, kids: [], watches: [], exit: .Stopped }) }
+    for _ in 0..names { all.push(Trail { stage: .Unborn, starts: 0, kids: [], watches: [], exit: .Stopped, asked: [] }) }
     let notes: Vec<u64> = []
     let dropped: u64 = 0
     let restarts: u64 = 0
     let last: u64 = 1000
+    let gave: Vec<u64> = []
+    let heard: Vec<u64> = []
     for s in log {
         match s {
             .Started(n) => {
@@ -102,6 +127,8 @@ fn judge(log: Vec<Seen>, out: Outcome<u64>, mut told: Told) -> Option<str> {
                 all[i].stage = .Renewed
                 all[i].kids.clear()
                 all[i].watches.clear()
+                if all[i].asked.len() > 0 { told.forgotten = true }
+                all[i].asked.clear()
             }
             .Finished(n, x) => {
                 let i = n.to_u64()
@@ -143,9 +170,39 @@ fn judge(log: Vec<Seen>, out: Outcome<u64>, mut told: Told) -> Option<str> {
             }
             .Stopped(_, k) => if k > 1000 { if notes.contains(k) { return .Some("a refused message was processed") }; notes.push(k) }
             .Limit(_) => told.limit = true
-            .Stopping(_) | .Stranger(_) => {}
+            .Asked { by, k, due } => all[by.to_u64()].asked.push((k, due))
+            .Busy(_, k) => { told.busy = true; if notes.contains(k) { return .Some("a refused question was processed") }; notes.push(k) }
+            .Answered { by, k, at } => {
+                let i = by.to_u64()
+                told.answered = true
+                let due: Option<u64> = .None
+                for (x, d) in all[i].asked { if x == k { due = .Some(d) } }
+                let .Some(d) = due else { return .Some("an answer to no open question") }
+                if d == at { told.last_moment = true }
+                if !gave.contains(k) { heard.push(k) }
+                all[i].asked.retain { x => x.0 != k }
+            }
+            .Unanswered { by, k, at } => {
+                let i = by.to_u64()
+                told.unanswered = true
+                let due: Option<u64> = .None
+                for (x, d) in all[i].asked { if x == k { due = .Some(d) } }
+                let .Some(d) = due else { return .Some("no answer to no open question") }
+                if at < d { return .Some("the time was not over") }
+                all[i].asked.retain { x => x.0 != k }
+            }
+            .Strange(_) => { return .Some("an unknown outcome") }
+            .Gave(k) => { if gave.contains(k) { return .Some("two answers were accepted") }; gave.push(k) }
+            .Late(_) => told.late = true
+            .Calm(at) => for x in all { for (_, due) in x.asked { if x.stage is .Runs && due + slack < at { return .Some("an outcome is missing") } } }
+            _ => {}
         }
     }
+    // An answer is given once, and is read, discarded or waits for nobody. Who gives it may write
+    // that down after it was read.
+    for k in heard { if !gave.contains(k) { return .Some("an answer from nobody") } }
+    for k in gave { if notes.contains(k + ANSWER) { told.unread = true } }
+    for k in notes { if k > ANSWER && !gave.contains(k - ANSWER) { return .Some("an answer that was not accepted was discarded") } }
     for x in all { if x.stage is .Runs | .Renewed { return .Some("an actor did not finish") } }
     if last != 0 { return .Some("the root was not the last") }
     if dropped != out.discarded { return .Some("wrong number of discarded messages") }
@@ -157,16 +214,16 @@ fn judge(log: Vec<Seen>, out: Outcome<u64>, mut told: Told) -> Option<str> {
 /// which runs every fork inline, so the workers would never take turns.
 test "random trees keep every promise" (seed: u64, mut t: std.Tape) {
     let told = Told {}
-    let bad = provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } { run_tree(mut t, mut told) }
+    let bad = provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } { run_tree(mut t, mut told, 0) }
     let _ = seed
     assert bad.unwrap_or("fine") == "fine"
 }
 
 test "random trees reach the rare situations" {
     let rt = verify.ReachTracker.new()
-    verify.property(.{ name: "trees", trials: 300 }) { mut t =>
+    verify.property(.{ name: "trees", trials: 330 }) { mut t =>
         let told = Told {}
-        let bad = provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } { run_tree(mut t, mut told) }
+        let bad = provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } { run_tree(mut t, mut told, 0) }
         let _ = rt.sometimes("a mailbox was full", told.full)
         let _ = rt.sometimes("an actor failed during a stop", told.failed_while_stopping)
         let _ = rt.sometimes("a place was used again", told.reused)
@@ -177,6 +234,23 @@ test "random trees reach the rare situations" {
         let _ = rt.sometimes("an actor failed again after a restart", told.failed_again)
         let _ = rt.sometimes("a mailbox was full during a restart", told.full_while_restarting)
         let _ = rt.sometimes("a watcher was told", told.lost)
+        bad is .None
+    }
+    rt.assert_all()
+}
+
+test "random trees reach the rare situations of questions" {
+    let rt = verify.ReachTracker.new()
+    verify.property(.{ name: "questions", trials: 330 }) { mut t =>
+        let told = Told {}
+        let bad = provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } { run_tree(mut t, mut told, 0) }
+        let _ = rt.sometimes("a question was answered", told.answered)
+        let _ = rt.sometimes("a question was not answered in time", told.unanswered)
+        let _ = rt.sometimes("an answer came back", told.late)
+        let _ = rt.sometimes("an answer came at the last moment", told.last_moment)
+        let _ = rt.sometimes("an actor had too many open questions", told.busy)
+        let _ = rt.sometimes("a restart dropped an open question", told.forgotten)
+        let _ = rt.sometimes("an accepted answer was discarded", told.unread)
         bad is .None
     }
     rt.assert_all()

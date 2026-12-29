@@ -1,0 +1,9 @@
+// refused: linear_not_consumed
+// An application can make it a duty to answer. Then a handler must not drop a question.
+namespace kvasir.bench
+
+linear struct Duty { reply: kvasir.actor.Reply<Msg> }
+linear enum Msg { PriceOf(Duty), Price(u64) }
+impl kvasir.actor.Protocol<Msg> for Msg { fn wrap(move m: Self) -> Msg { move m } }
+fn handle(move m: Msg) { match move m { .PriceOf(_duty) => {}, .Price(_) => {} } }
+pub fn main() -> u8 { 0 }

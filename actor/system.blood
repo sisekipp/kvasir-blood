@@ -6,6 +6,8 @@ pub struct System<A, M, F> {
     priv slots: Vec<Mutex<Slot<A, M, F>>>,
     /// Places without an actor.
     priv free: Mutex<Vec<u32>>,
+    /// Those who have asked a question from outside.
+    priv callers: Mutex<Callers<M>>,
     /// Where each actor stands in its parent's `kids`. Only used under the parent's lock.
     priv rank: Vec<std.sync.Atomic<u32>>,
     priv ready: Scheduler,
@@ -40,7 +42,7 @@ priv fn system_new<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.
     }
     for i in 1..config.max_actors { free.push((config.max_actors - i).to_u32()) }
     let sys = System<A, M, F> {
-        slots, free: Mutex.new(move free), rank, ready: scheduler_new(config.workers),
+        slots, free: Mutex.new(move free), callers: Mutex.new(Callers<M> { waiting: Vec.new_linear(), last: 0 }), rank, ready: scheduler_new(config.workers),
         shutting: std.sync.Atomic.new(false), over: std.sync.Atomic.new(false),
         discarded: std.sync.Atomic.new(0u64), restarts: std.sync.Atomic.new(0u64), result: Mutex.new(Option<Exit<F>>.None), config,
     }
@@ -52,12 +54,14 @@ priv fn system_new<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.
 priv fn system_close<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(
     move sys: System<A, M, F>,
 ) -> Outcome<F> {
-    let System { slots, free, rank, ready, discarded, restarts, result, .. } = move sys
+    let System { slots, callers, free, rank, ready, discarded, restarts, result, .. } = move sys
     slots.drain_with() { move m => {
         let Slot { state, mail, .. } = move m.into_inner()
         gone(move state)
         let _ = mail_drain(move mail) { move x => stuck(move x) }
     } }
+    let Callers { waiting, .. } = move callers.into_inner()
+    waiting.drain_with() { move c => stuck(move c) }
     let _ = free.into_inner()
     rank.drain_with() { move r => { let _ = r.into_inner() } }
     scheduler_close(move ready)
@@ -124,7 +128,7 @@ priv fn take_turn<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.P
                         let st = move a
                         halt = match move handle(mut st, .Message(move m), Context<A, M, F> { sys, worker: me, me: Id { slot: i, gen } }) {
                             .Ok(n) => n == Next.Stop
-                            .Err(f) => { fail_actor(sys, me, Id { slot: i, gen }, st, move f, decide, now); false }
+                            .Err(f) => { fail_actor(sys, me, Id { slot: i, gen }, st, move f, decide, discard, now); false }
                         }
                         mine = .Some(move st)
                     }
@@ -175,7 +179,7 @@ priv fn rare_step<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.P
             let st = move a
             let stops = match move handle(mut st, move event, Context<A, M, F> { sys, worker: me, me: id }) {
                 .Ok(n) => n == Next.Stop
-                .Err(f) => { fail_actor(sys, me, id, st, move f, decide, now); false }
+                .Err(f) => { fail_actor(sys, me, id, st, move f, decide, discard, now); false }
             }
             (.Event { stops }, .Some(move st))
         }
@@ -217,23 +221,24 @@ priv fn renew_actor<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std
     let at = now()
     match slots[i.to_u64()].with({ mut s => slot_renew(mut s, move new, at) }) {
         .Runs => { let _ = sys.restarts.fetch_add(1, .AcqRel); true }
-        .Waits { gen, after } => {
-            let n = add_alarm(sys.ready, Alarm { due: at.saturating_add(after), slot: i, gen })
-            if n > 2 * sys.config.max_actors { drop_late_alarms(sys) }
-            false
-        }
+        .Waits { gen, due } => { set_alarm(sys, Alarm { due, slot: i, gen }); false }
         .Stops => true
     }
 }
 
-/// Forgets the deadlines of actors that were stopped while they waited. Otherwise they would stay
-/// until they are due. At least half of them are such, so this pays for itself.
+/// Enters a deadline.
+priv fn set_alarm<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(sys: System<A, M, F>, a: Alarm) {
+    if add_alarm(sys.ready, a) > 2 * sys.config.max_actors { drop_late_alarms(sys) }
+}
+
+/// Forgets the deadlines that no actor counts on any more. Otherwise they would stay until they
+/// are due. An actor counts on one at most. At least half of them are such, so this pays for itself.
 @inline(never)
 priv fn drop_late_alarms<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(sys: System<A, M, F>) {
     let slots = sys.slots.view_linear()
     for a in take_alarms(sys.ready) {
         // Adding one wakes a worker if nobody waits for it, as for a new one.
-        if slots[a.slot.to_u64()].with({ mut s => s.gen == a.gen && s.phase == Phase.Waiting }) { let _ = add_alarm(sys.ready, a) }
+        if slots[a.slot.to_u64()].with({ mut s => s.gen == a.gen && slot_waits(s, a.due) }) { let _ = add_alarm(sys.ready, a) }
     }
 }
 
@@ -241,7 +246,7 @@ priv fn drop_late_alarms<A: ?Discard + std.Portable + std.Storable, M: ?Discard 
 /// actor is stopping anyway.
 @cold
 priv fn fail_actor<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(
-    sys: System<A, M, F>, at: u64, id: Id, a: A, move f: F, decide: (A, F, Past) -> Directive, now: () -> u64,
+    sys: System<A, M, F>, at: u64, id: Id, a: A, move f: F, decide: (A, F, Past) -> Directive, discard: (move M) -> (), now: () -> u64,
 ) {
     let v = sys.slots.view_linear()
     let place = id.slot.to_u64()
@@ -253,6 +258,9 @@ priv fn fail_actor<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.
         .Resume => { return }
         .Restart { after } => if v[place].with({ mut s => slot_again(mut s, ns_of(after)) }) {
             let (kids, watched) = v[place].with { mut s => slot_reset(mut s) }
+            // Answers that the old state has not seen.
+            let n = mail_drain(v[place].with({ mut s => slot_forget(mut s) }), discard)
+            if n > 0 { let _ = sys.discarded.fetch_add(n, .AcqRel) }
             delist(sys, watched, id)
             for k in kids { stop_kid(sys, at, k, id.slot, false) }
             return
@@ -271,9 +279,13 @@ priv fn ring_actor<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.
 ) -> bool {
     let shutting = sys.shutting.load(.Acquire)
     let v = sys.slots.view_linear()
-    let r = v[a.slot.to_u64()].with { mut s => slot_ring(mut s, a.gen, now, shutting) }
-    if r == Rung.Runs { let _ = sys.restarts.fetch_add(1, .AcqRel) }
-    r != Rung.Late
+    let r = v[a.slot.to_u64()].with { mut s => slot_ring(mut s, a.gen, a.due, now, shutting) }
+    match r {
+        .Late => false
+        .Runs => { let _ = sys.restarts.fetch_add(1, .AcqRel); true }
+        .Stops => true
+        .Limit { next, runs } => { if next != NEVER { set_alarm(sys, Alarm { due: next, ..a }) }; runs }
+    }
 }
 
 /// Asks child `k` of `parent` to stop. Does nothing if that child has ended in the meantime: its
@@ -304,6 +316,7 @@ priv fn retire<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Port
     if parent == NOBODY {
         sys.result.with { mut r => r = .Some(move exit) }
         sys.over.store(true, .Release)
+        sys.callers.with { mut c => callers_close(mut c) }
         sys.ready.tokens.close()
         return
     }
