@@ -7,7 +7,7 @@ fn ring(ops: Vec<BoxOp>) -> Vec<u64> {
     let b: Mailbox<u64> = mail_new()
     let out: Vec<u64> = []
     for o in ops {
-        match o { .Push(k) => mail_push(mut b, k), .Pop => out.push(mail_pop(mut b) ?? 999) }
+        match o { .Push(k) => mail_push(mut b, .Msg(k)), .Pop => out.push(match mail_pop(mut b) { .Msg(k) | .Answer(k) => k, .Empty => 999 }) }
         out.push(b.len.to_u64())
     }
     let _ = mail_drain(move b) { move x => out.push(x) }
@@ -40,7 +40,7 @@ fn send_and_take(sys: System<u64, u64, u64>, r: Ref<u64>, k: u64) -> bool {
     let ok = sys.tell(r, k).is_ok()
     let slots = sys.slots.view_linear()
     let got = slots[0].with { mut s => mail_pop(mut s.mail) }
-    ok && got is .Some(x) && x == k
+    ok && got is .Msg(x) && x == k
 }
 impl Protocol<u64> for u64 { fn wrap(move p: Self) -> u64 { p } }
 
@@ -56,8 +56,10 @@ test "mailbox: a send does not allocate while there is room" {
 
 /// Takes a system apart that may still have actors. Only for tests, and only without `linear` data.
 fn scrap<A: std.Portable + std.Storable, M: std.Portable + std.Storable, F: std.Portable + std.Storable>(move sys: System<A, M, F>) {
-    let System { slots, free, rank, ready, result, .. } = move sys
+    let System { slots, callers, free, rank, ready, result, .. } = move sys
     slots.drain_with() { move m => { let Slot { mail, .. } = move m.into_inner(); let _ = mail_drain(move mail) { move _x => () } } }
+    let Callers { waiting, .. } = move callers.into_inner()
+    waiting.drain_with() { move c => stuck(move c) }
     let _ = free.into_inner()
     rank.drain_with() { move r => { let _ = r.into_inner() } }
     scheduler_close(move ready)

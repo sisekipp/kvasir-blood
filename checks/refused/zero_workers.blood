@@ -2,7 +2,7 @@
 // A system without workers would never end.
 namespace kvasir.bench
 
-pub fn main() -> u8 needs { std.sys.Env } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Clock } {
     let _ = provide { std.tasks.PoolTasks } { kvasir.actor.run<u64, u64, u64>(0u64, .{ workers: 0 },
         { (mut _a: u64, move _e: kvasir.actor.Event<u64, u64>, _c: kvasir.actor.Context<u64, u64, u64>) -> Result<kvasir.actor.Next, u64> => .Ok(.Stop) },
         { (move _a: u64, _x: kvasir.actor.Exit<u64>) -> Result<(), u64> => .Ok(()) },

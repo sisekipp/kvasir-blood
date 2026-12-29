@@ -13,7 +13,7 @@ pub fn run<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable
     handle: (mut A, move Event<M, F>, Context<A, M, F>) -> Result<Next, F>,
     finish: (move A, Exit<F>) -> Result<(), F>,
     discard: (move M) -> (),
-) -> Outcome<F> needs { std.tasks.Tasks } {
+) -> Outcome<F> needs { std.tasks.Tasks, std.sys.Clock } {
     run_beside<A, M, F>(move root, config, handle, finish, discard, { _sys: System<A, M, F> => () })
 }
 
@@ -25,10 +25,9 @@ pub fn run_beside<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.P
     finish: (move A, Exit<F>) -> Result<(), F>,
     discard: (move M) -> (),
     beside: (System<A, M, F>) -> (),
-) -> Outcome<F> needs { std.tasks.Tasks } {
-    // Nobody is restarted, so nobody needs to know what time it is.
+) -> Outcome<F> needs { std.tasks.Tasks, std.sys.Clock } {
     run_all<A, M, F>(move root, config, handle, { (_a: A, _f: F, _p: Past) -> Directive => .Stop }, { (move a: A) -> A => move a },
-        finish, discard, { () -> u64 => 0 }, beside)
+        finish, discard, { () -> u64 => std.sys.Clock.now() }, beside)
 }
 
 /// Like `run_beside`, but the application decides what happens after a failure.

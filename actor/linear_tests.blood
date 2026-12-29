@@ -14,7 +14,8 @@ fn settle_work(move w: Work, l: Ledger) { match move w { .Do(j) => j.done(l), .H
 
 fn handle_work(mut _c: Conn, move e: Event<Work, u64>, c: Context<Conn, Work, u64>, l: Ledger) -> Result<Next, u64> {
     match move e {
-        .Started | .ChildEnded { .. } | .WatchedEnded { .. } => .Ok(.Continue)
+        .Started | .ChildEnded { .. } | .WatchedEnded { .. } | .Unanswered { .. } => .Ok(.Continue)
+        .Answered { msg, .. } => { settle_work(move msg, l); .Ok(.Continue) }
         .Message(w) => match move w {
             .Do(j) => { j.done(l); .Ok(.Continue) }
             .Hire => {
@@ -43,7 +44,7 @@ fn take_back(move r: Result<(), Refused<Work>>, l: Ledger) {
 
 test "linear: every state and every message is given back exactly once" (seed: u64) {
     let l = Ledger { closed: std.sync.Atomic.new(0u64), jobs: std.sync.Atomic.new(0u64), refused: std.sync.Atomic.new(0u64) }
-    let out: Outcome<u64> = provide { std.tasks.Tasks.Deterministic } {
+    let out: Outcome<u64> = provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
         run_beside<Conn, Work, u64>(Conn { id: 9 }, .{ workers: 2, max_actors: 3, mailbox: 6 },
             { (mut a: Conn, move e: Event<Work, u64>, c: Context<Conn, Work, u64>) -> Result<Next, u64> => handle_work(mut a, move e, c, l) },
             { (move a: Conn, _x: Exit<u64>) -> Result<(), u64> => a.close(l); .Ok(()) },

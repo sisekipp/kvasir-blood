@@ -109,7 +109,42 @@ pub enum Event<M, F> {
     ChildEnded { child: Id, exit: Exit<F> },
     /// An actor that `Context.watch` was called for has ended. Only its parent learns why.
     WatchedEnded { id: Id },
+    /// The answer to a question of this actor. It arrives even with a full mailbox.
+    Answered { ask: AskId, msg: M },
+    /// There was no answer to this question in time, and there will be none.
+    Unanswered { ask: AskId },
 }
+
+/// Names one question of an actor.
+@derive(Copy, Eq, Hash, Show)
+pub struct AskId { priv number: u64 }
+
+/// The right to answer one question with an `R`. It can be put into a message, so that another
+/// actor answers. Only the first answer counts, and only in time.
+@derive(Eq, Show)
+pub struct Reply<R> { priv to: Id, priv number: u64, priv place: u32 }
+
+/// A question that was not accepted, returned to its asker.
+pub enum AskRefused<P> {
+    /// The mailbox of the asked actor has reached its limit.
+    Full { msg: P },
+    /// The asked actor is stopping or has ended.
+    Stopped { msg: P },
+    /// The asker has as many open questions as its own mailbox has places.
+    Busy { msg: P },
+}
+
+/// What `System.ask` answers if there is no answer.
+pub enum NoAnswer<P> {
+    /// The question was refused, as by `tell`.
+    Full { msg: P },
+    Stopped { msg: P },
+    /// The time is over, or the system has ended.
+    Unanswered,
+}
+
+/// An answer that nobody waits for any more, returned to its sender.
+pub struct Late<R> { pub answer: R }
 
 /// A message that was not accepted, returned to its sender.
 pub enum Refused<P> {

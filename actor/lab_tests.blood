@@ -31,11 +31,24 @@ enum Do {
     /// Watches the last actor that was started under this name, or takes that back.
     Watch(u8),
     Unwatch(u8),
+    /// Asks the last actor of this name question `k` with a limit of `ms`.
+    Ask { name: u8, k: u64, ms: u64, how: How },
+    /// Such a question, and the answer to it.
+    Query { k: u64, how: How, reply: Reply<Do> },
+    Is(u64),
+    /// Answers everything that was kept.
+    Settle,
 }
+/// What the other actor does with a question.
+@derive(Copy, Eq, Show) enum How { Now, Twice, Never, Keep, Crash,
+    /// Answers after this many milliseconds, and holds up its worker until then.
+    After(u64),
+    /// Passes the question on to the last actor of this name.
+    Pass(u8) }
 impl Protocol<Do> for Do { fn wrap(move d: Self) -> Do { move d } }
 
-struct Node { name: u8, kids: Vec<(u8, Ref<Do>)>, friend: Option<Ref<Do>>, broken: bool, weak: u64 }
-fn node(name: u8) -> Node { Node { name, kids: [], friend: .None, broken: false, weak: 0 } }
+struct Node { name: u8, kids: Vec<(u8, Ref<Do>)>, friend: Option<Ref<Do>>, broken: bool, weak: u64, asked: Vec<(AskId, u64)>, kept: Vec<(u64, Reply<Do>)> }
+fn node(name: u8) -> Node { Node { name, kids: [], friend: .None, broken: false, weak: 0, asked: [], kept: [] } }
 
 @derive(Copy, Eq, Show)
 enum Seen {
@@ -47,6 +60,16 @@ enum Seen {
     Born(u8, u8), Watches(u8, u8), Unwatches(u8, u8),
     /// It was told about a child that it does not know.
     Unknown(u8),
+    /// It has asked question `k`, which is open until `due`, or was refused because it asks too much.
+    Asked { by: u8, k: u64, due: u64 }, Busy(u8, u64),
+    /// The outcome of question `k`, and when it came.
+    Answered { by: u8, k: u64, at: u64 }, Unanswered { by: u8, k: u64, at: u64 },
+    /// An outcome that belongs to no question of this state.
+    Strange(u8),
+    /// An answer to question `k` was accepted, or came back.
+    Gave(u64), Late(u64),
+    /// Nobody has anything left to do at this time.
+    Calm(u64),
 }
 
 struct Lab { log: Mutex<Vec<Seen>>, gate: std.sync.Atomic<u64>, ids: Mutex<Vec<(u8, Ref<Do>)>>, wrong: std.sync.Atomic<u64>,
@@ -78,12 +101,14 @@ fn starts_of(l: Lab, name: u8) -> Vec<u64> { l.starts.with { mut v => let out: V
 /// The name under which `id` was started, or 255.
 fn name_of(l: Lab, id: Id) -> u8 { l.ids.with { mut v => let out: u8 = 255; for (n, r) in v { if r.id() == id { out = n } }; out } }
 
-fn payload(d: Do) -> u64 { match d { .Note(k) | .Fail(k) | .Wait(k) => k, _ => 0 } }
+/// Added to the number of a question for its answer.
+const ANSWER: u64 = 1_000_000
+fn payload(d: Do) -> u64 { match d { .Note(k) | .Fail(k) | .Wait(k) => k, .Query { k, .. } => k, .Is(k) => k + ANSWER, _ => 0 } }
 fn log_refusal(l: Lab, name: u8, r: Result<(), Refused<Do>>) {
     match r { .Ok(_) => {}, .Err(e) => match e { .Full { msg } => see(l, .Full(name, payload(msg))), .Stopped { msg } => see(l, .Stopped(name, payload(msg))) } }
 }
 
-fn perform(mut n: Node, d: Do, c: Context<Node, Do, u64>, l: Lab) -> Result<Next, u64> needs { std.tasks.Tasks } {
+fn perform(mut n: Node, d: Do, c: Context<Node, Do, u64>, l: Lab) -> Result<Next, u64> needs { std.tasks.Tasks, std.sys.Clock } {
     match d {
         .Note(k) => see(l, .Note(n.name, k))
         .All(steps) => for s in steps {
@@ -103,9 +128,42 @@ fn perform(mut n: Node, d: Do, c: Context<Node, Do, u64>, l: Lab) -> Result<Next
         .Halt => { return .Ok(.Stop) }
         .Fail(k) => { return .Err(k) }
         .Shutdown => c.shutdown()
+        .Ask { name, k, ms, how } => {
+            let due = now_ms() + ms
+            match c.ask(ref_of(l, name), std.time.millis(ms.to_i64()), { move reply: Reply<Do> => Do.Query { k, how, reply } }) {
+                .Ok(id) => { n.asked.push((id, k)); see(l, .Asked { by: n.name, k, due }) }
+                .Err(.Busy { .. }) => see(l, .Busy(n.name, k))
+                .Err(.Full { .. }) => see(l, .Full(name, k))
+                .Err(.Stopped { .. }) => see(l, .Stopped(name, k))
+            }
+        }
+        .Query { k, how, reply } => match how {
+            .Now => give(c, k, reply, l)
+            .Twice => { give(c, k, reply, l); give(c, k, reply, l) }
+            .Never => {}
+            .Keep => n.kept.push((k, reply))
+            .Crash => { return .Err(k) }
+            .After(ms) => { let _ = try std.tasks.sleep(std.time.millis(ms.to_i64())); give(c, k, reply, l) }
+            .Pass(name) => log_refusal(l, name, c.tell(ref_of(l, name), Do.Query { k, how: .Now, reply }))
+        }
+        .Is(_) => see(l, .Strange(n.name))
+        .Settle => { for (k, reply) in n.kept { give(c, k, reply, l) }; n.kept.clear() }
         .Wait(k) => while l.gate.load(.Acquire) < k { if (try std.tasks.sleep(std.time.millis(1))).is_err() { break } }
     }
     .Ok(.Continue)
+}
+
+fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1000000 }
+fn give(c: Context<Node, Do, u64>, k: u64, reply: Reply<Do>, l: Lab) {
+    let mine = reply
+    see(l, if c.answer(move mine, Do.Is(k)).is_ok() { .Gave(k) } else { .Late(k) })
+}
+/// The number of the question, which is over now.
+fn outcome_of(mut n: Node, ask: AskId) -> Option<u64> {
+    let k: Option<u64> = .None
+    for (id, x) in n.asked { if id == ask { k = .Some(x) } }
+    n.asked.retain { x => x.0 != ask }
+    k
 }
 
 fn start_kid(mut n: Node, kid: Node, then: Vec<Do>, c: Context<Node, Do, u64>, l: Lab) {
@@ -122,10 +180,19 @@ fn start_kid(mut n: Node, kid: Node, then: Vec<Do>, c: Context<Node, Do, u64>, l
     }
 }
 
-fn react_to(mut n: Node, move e: Event<Do, u64>, c: Context<Node, Do, u64>, l: Lab) -> Result<Next, u64> needs { std.tasks.Tasks } {
+fn react_to(mut n: Node, move e: Event<Do, u64>, c: Context<Node, Do, u64>, l: Lab) -> Result<Next, u64> needs { std.tasks.Tasks, std.sys.Clock } {
     match move e {
         .Started => { see(l, .Started(n.name)); if n.weak > 0 { .Err(50) } else { .Ok(.Continue) } }
         .Message(d) => perform(mut n, d, c, l)
+        .Answered { ask, msg } => {
+            let mine = outcome_of(mut n, ask)
+            see(l, if mine is .Some(k) && payload(msg) == k + ANSWER { .Answered { by: n.name, k, at: now_ms() } } else { .Strange(n.name) })
+            .Ok(.Continue)
+        }
+        .Unanswered { ask } => {
+            see(l, if outcome_of(mut n, ask) is .Some(k) { .Unanswered { by: n.name, k, at: now_ms() } } else { .Strange(n.name) })
+            .Ok(.Continue)
+        }
         .WatchedEnded { id } => { see(l, .Lost(n.name, name_of(l, id))); .Ok(.Continue) }
         .ChildEnded { child, exit } => {
             let known = false
@@ -143,7 +210,7 @@ fn begin(l: Lab, sys: System<Node, Do, u64>, script: Vec<Do>) {
 }
 
 /// Runs a system whose root, number 0, gets `script`. `beside` runs next to it.
-fn play(l: Lab, config: Config, script: Vec<Do>, beside: (System<Node, Do, u64>) -> ()) -> Outcome<u64> needs { std.tasks.Tasks } {
+fn play(l: Lab, config: Config, script: Vec<Do>, beside: (System<Node, Do, u64>) -> ()) -> Outcome<u64> needs { std.tasks.Tasks, std.sys.Clock } {
     run_beside<Node, Do, u64>(node(0), config,
         { (mut n: Node, move e: Event<Do, u64>, c: Context<Node, Do, u64>) -> Result<Next, u64> =>
             react_to(mut n, move e, c, l) },

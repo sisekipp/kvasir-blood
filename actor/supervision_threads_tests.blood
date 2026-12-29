@@ -155,7 +155,7 @@ fn peeps(round: u64) -> Vec<verify.Call<Peep>> needs { std.tasks.Tasks } {
 @timeout(ms: 60000)
 test "threads: watch, unwatch and an ending fit some order" {
     for round in 0..4000 {
-        let calls = provide { std.tasks.Tasks = std.tasks.PoolTasks } { peeps(round) }
+        let calls = provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock = std.sys.Clock.Live } { peeps(round) }
         verify.spec<Minds, Mind, Peep>(Minds {}).linearizable(calls, .{ name: "peeps" })
     }
 }

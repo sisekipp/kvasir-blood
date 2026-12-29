@@ -27,7 +27,7 @@ fn price(item: u64) -> u64 fails { Failure } {
 fn handle(mut a: Actor, move e: kvasir.actor.Event<Msg, Failure>, c: kvasir.actor.Context<Actor, Msg, Failure>) -> Result<kvasir.actor.Next, Failure> {
     match a {
         .Shop { earned, open, lost } => match move e {
-            .Started | .WatchedEnded { .. } => {}
+            .Started | .WatchedEnded { .. } | .Answered { .. } | .Unanswered { .. } => {}
             .Message(m) => match move m {
                 .Shop(s) => match move s {
                     .Visit { customer: _, items } => if visit(c, items) { a = .Shop { earned, open: open + 1, lost } }
@@ -66,7 +66,7 @@ fn visit(c: kvasir.actor.Context<Actor, Msg, Failure>, items: Vec<u64>) -> bool 
 @derive(Copy, Eq, Show) struct Day { earned: u64, lost: u64 }
 
 /// Lets the customers in, and closes the shop after `open`.
-fn trade(customers: Vec<Vec<u64>>, open: std.time.Duration) -> Day needs { std.tasks.Tasks } {
+fn trade(customers: Vec<Vec<u64>>, open: std.time.Duration) -> Day needs { std.tasks.Tasks, std.sys.Clock } {
     let day = std.sync.Mutex.new(Day { earned: 0, lost: 0 })
     let _ = kvasir.actor.run_beside<Actor, Msg, Failure>(Actor.Shop { earned: 0, open: 0, lost: 0 }, .{},
         { (mut a: Actor, move e: kvasir.actor.Event<Msg, Failure>, c: kvasir.actor.Context<Actor, Msg, Failure>) -> Result<kvasir.actor.Next, Failure> => handle(mut a, move e, c) },
@@ -85,7 +85,7 @@ fn trade(customers: Vec<Vec<u64>>, open: std.time.Duration) -> Day needs { std.t
     day.into_inner()
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio } {
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Clock } {
     let day = provide { std.tasks.PoolTasks } { trade([[0, 1], [2], [1, 9]], std.time.millis(50)) }
     std.sys.Stdio.eprintln("earned ${day.earned}, lost ${day.lost}")
     0

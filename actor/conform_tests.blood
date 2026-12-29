@@ -44,7 +44,7 @@ fn react(mut a: Link, e: Event<Cmd, u64>, c: Context<Link, Cmd, u64>, t: Tally) 
     match e {
         .Started => {}
         .ChildEnded { child, .. } => { bump(t.heard[me]); if a.kid is .Some(k) && k == child { a.kid = .None } }
-        .WatchedEnded { .. } => {}
+        .WatchedEnded { .. } | .Answered { .. } | .Unanswered { .. } => {}
         .Message(m) => {
             bump(t.done)
             match m {
@@ -79,8 +79,8 @@ fn unit_of(s: Slot<Link, Cmd, u64>) -> Unit {
     if s.phase == Phase.Restarting && s.trouble is .Some(b) { u.later = b.view().after > 0 }
     if !alive(s.phase) { u.end = if s.trouble is .Some(b) && b.view().why is .Some(_) { .Failed } else if s.shutdown { .Shutdown } else { .Stopped } }
     let room = s.mail.cells.len()
-    if u.n > 0 && s.mail.cells[s.mail.head.to_u64()] is .Some(c) { u.a = c }
-    if u.n > 1 && s.mail.cells[(s.mail.head.to_u64() + 1) % room] is .Some(c) { u.b = c }
+    if u.n > 0 && s.mail.cells[s.mail.head.to_u64()] is .Msg(c) { u.a = c }
+    if u.n > 1 && s.mail.cells[(s.mail.head.to_u64() + 1) % room] is .Msg(c) { u.b = c }
     if s.family is .Some(f) { let notes = f.view().ended; if notes.len() > 0 { u.note = end_of(notes[0].exit) } }
     u
 }

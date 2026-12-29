@@ -143,7 +143,7 @@ fn judge(log: Vec<Seen>, out: Outcome<u64>, mut told: Told) -> Option<str> {
             }
             .Stopped(_, k) => if k > 1000 { if notes.contains(k) { return .Some("a refused message was processed") }; notes.push(k) }
             .Limit(_) => told.limit = true
-            .Stopping(_) | .Stranger(_) => {}
+            _ => {}
         }
     }
     for x in all { if x.stage is .Runs | .Renewed { return .Some("an actor did not finish") } }

@@ -24,7 +24,7 @@ test "supervision: each kind of failure has its own answer" (seed: u64) {
 
 test "supervision: without a decision an actor ends" {
     let l = lab_new()
-    let out = provide { std.tasks.Tasks.Deterministic } {
+    let out = provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
         play(l, small(), [.Spawn { name: 1, then: [.Fail(30)] }]) { sys => settle(); sys.shutdown() }
     }
     let log = lab_close(move l)

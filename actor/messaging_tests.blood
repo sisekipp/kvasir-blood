@@ -4,7 +4,7 @@ namespace kvasir.actor
 
 test "messaging: a reference in a message can be used" (seed: u64) {
     let l = lab_new()
-    let out = provide { std.tasks.Tasks.Deterministic } {
+    let out = provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
         play(l, .{ workers: 2 }, [.Spawn { name: 1, then: [] }, .Spawn { name: 2, then: [] }]) { sys =>
             settle()
             // 2 learns about 1 only through this message.
@@ -20,7 +20,7 @@ test "messaging: a reference in a message can be used" (seed: u64) {
 
 test "messaging: a send does not wait for a busy recipient" (seed: u64) {
     let l = lab_new()
-    let _ = provide { std.tasks.Tasks.Deterministic } {
+    let _ = provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
         play(l, .{ workers: 2 }, [.Spawn { name: 1, then: [.Wait(1), .Note(1)] }, .Kid { name: 1, msg: .Note(2) }, .Note(3)]) { sys =>
             settle()
             // The root has sent and gone on while its child still waits.
@@ -35,7 +35,7 @@ test "messaging: a send does not wait for a busy recipient" (seed: u64) {
 
 test "messaging: full and stopped give the message back" (seed: u64) {
     let l = lab_new()
-    let out = provide { std.tasks.Tasks.Deterministic } {
+    let out = provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
         play(l, .{ workers: 2, mailbox: 2 }, [.Spawn { name: 1, then: [] }]) { sys =>
             settle()
             let kid = ref_of(l, 1)
@@ -60,7 +60,7 @@ test "messaging: full and stopped give the message back" (seed: u64) {
 
 test "messaging: an old reference does not reach the actor that took the place" (seed: u64) {
     let l = lab_new()
-    let _ = provide { std.tasks.Tasks.Deterministic } {
+    let _ = provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
         play(l, .{ workers: 2, max_actors: 2 }, [.Spawn { name: 1, then: [.Halt] }]) { sys =>
             settle()
             let old = ref_of(l, 1)
@@ -80,7 +80,7 @@ test "messaging: an old reference does not reach the actor that took the place" 
 
 test "messaging: a failure discards the rest, once each and counted" (seed: u64) {
     let l = lab_new()
-    let out = provide { std.tasks.Tasks.Deterministic } {
+    let out = provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
         play(l, .{ workers: 2 }, [.Spawn { name: 1, then: [] }]) { sys =>
             settle()
             let kid = ref_of(l, 1)
@@ -100,7 +100,7 @@ test "messaging: a failure discards the rest, once each and counted" (seed: u64)
 
 test "messaging: the order of one sender is kept" (seed: u64) {
     let l = lab_new()
-    let _ = provide { std.tasks.Tasks.Deterministic } {
+    let _ = provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
         play(l, .{ workers: 3 }, [.Spawn { name: 9, then: [] }, .Spawn { name: 1, then: [] }, .Spawn { name: 2, then: [] }]) { sys =>
             settle()
             let to = ref_of(l, 9)

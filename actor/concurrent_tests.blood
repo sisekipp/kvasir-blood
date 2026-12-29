@@ -83,7 +83,7 @@ fn history(round: u64) -> Vec<verify.Call<Call>> needs { std.tasks.Tasks } {
 @timeout(ms: 30000)
 test "concurrent: tell, spawn, stop and shutdown fit some order" {
     for round in 0..3000 {
-        let calls = provide { std.tasks.Tasks = std.tasks.PoolTasks } { history(round) }
+        let calls = provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock = std.sys.Clock.Live } { history(round) }
         verify.spec<Calls, Plain, Call>(Calls { mailbox: 2 }).linearizable(calls, .{ name: "calls" })
     }
 }
@@ -101,7 +101,7 @@ test "concurrent: a wrong answer is noticed" {
 /// not stopped the root yet.
 @timeout(ms: 30000)
 test "concurrent: after any shutdown the root accepts nothing" {
-    let late: u64 = provide { std.tasks.Tasks = std.tasks.PoolTasks } { shut_often(5000) }
+    let late: u64 = provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock = std.sys.Clock.Live } { shut_often(5000) }
     assert late == 0
 }
 /// Counts the messages that were accepted after a shutdown.

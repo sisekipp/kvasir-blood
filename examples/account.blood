@@ -21,7 +21,7 @@ fn receive(mut a: Account, m: Msg) -> kvasir.actor.Next fails { Overdrawn } {
 }
 
 /// Opens an account, sends it `orders` and returns when it is closed or overdrawn.
-fn serve(orders: Vec<Msg>) -> kvasir.actor.Outcome<Overdrawn> needs { std.tasks.Tasks } {
+fn serve(orders: Vec<Msg>) -> kvasir.actor.Outcome<Overdrawn> needs { std.tasks.Tasks, std.sys.Clock } {
     kvasir.actor.run_beside<Account, Msg, Overdrawn>(Account { balance: 0 }, .{ workers: 2 },
         // What the actor does with each event.
         { (mut a: Account, move e: kvasir.actor.Event<Msg, Overdrawn>, _c: kvasir.actor.Context<Account, Msg, Overdrawn>) -> Result<kvasir.actor.Next, Overdrawn> =>
@@ -37,7 +37,7 @@ fn serve(orders: Vec<Msg>) -> kvasir.actor.Outcome<Overdrawn> needs { std.tasks.
         })
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio } {
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Clock } {
     let out = provide { std.tasks.PoolTasks } { serve([.Deposit(100), .Withdraw(30), .Withdraw(90)]) }
     std.sys.Stdio.eprintln("${out.exit}")
     0

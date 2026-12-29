@@ -48,7 +48,7 @@ fn receive(mut a: Account, m: Msg) -> kvasir.actor.Next fails { Overdrawn } {
 the root, has ended:
 
 ```rust
-fn serve(orders: Vec<Msg>) -> kvasir.actor.Outcome<Overdrawn> needs { std.tasks.Tasks } {
+fn serve(orders: Vec<Msg>) -> kvasir.actor.Outcome<Overdrawn> needs { std.tasks.Tasks, std.sys.Clock } {
     kvasir.actor.run_beside<Account, Msg, Overdrawn>(Account { balance: 0 }, .{ workers: 2 },
         // What the actor does with each event.
         { (mut a: Account, move e: kvasir.actor.Event<Msg, Overdrawn>, _c: kvasir.actor.Context<Account, Msg, Overdrawn>) -> Result<kvasir.actor.Next, Overdrawn> =>
