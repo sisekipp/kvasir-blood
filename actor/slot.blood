@@ -1,0 +1,215 @@
+namespace kvasir.actor
+
+/// Where an actor is in its life. The models in `models_tests.blood` describe the same phases.
+@derive(Copy, Eq)
+priv enum Phase {
+    /// No actor lives here.
+    Free,
+    /// Accepts and processes messages.
+    Running,
+    /// Told to stop; its mailbox and its children do not know yet.
+    Stopping,
+    /// Its mailbox is empty for good and its children are told to stop. It waits for them.
+    Closed,
+}
+
+/// What only actors with children need.
+priv struct Family<F> { kids: Vec<u32>, ended: Vec<Note<F>> }
+priv struct Note<F> { child: Id, exit: Exit<F> }
+
+/// The place of one actor. A worker takes `state` out while it runs the actor, and `scheduled`
+/// stays true from the moment the actor is put into a queue until it has nothing left to do, so
+/// at most one worker can run it.
+priv struct Slot<A, M, F> {
+    state: Option<A>,
+    mail: Mailbox<M>,
+    family: Option<Box<Family<F>>>,
+    failure: Option<Box<F>>,
+    gen: u32,
+    parent: u32,
+    phase: Phase,
+    started: bool,
+    scheduled: bool,
+    shutdown: bool,
+}
+
+/// No parent.
+priv const NOBODY: u32 = 0xFFFF_FFFFu32
+
+/// What the worker does next for an actor.
+priv enum Step<M, F> {
+    Handle(Event<M, F>),
+    /// The actor was told to stop: empty its mailbox and tell its children.
+    Close,
+    /// Its children have ended as well.
+    Finish,
+    /// Nothing to do. The state is back in its slot.
+    Rest,
+    /// The budget is used up. The state is back in its slot, and the actor stays scheduled.
+    Yield,
+}
+
+priv enum Verdict<F> { Go, Halt, Broke(F) }
+
+/// Decides under the slot's lock what comes next. `held` is the state if the worker already has it.
+priv fn slot_next<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(
+    mut s: Slot<A, M, F>, move held: Option<A>, move verdict: Verdict<F>, left: u64, shutting: bool,
+) -> (Step<M, F>, Option<A>) {
+    let mine = move held
+    if mine is .None { std.mem.swap(mut s.state, mut mine) }
+    match move verdict {
+        .Go => {}
+        .Halt => slot_stop(mut s, false)
+        .Broke(f) => {
+            slot_stop(mut s, false)
+            if s.failure is .None { s.failure = .Some(Box.new(move f)) }
+        }
+    }
+    if shutting { slot_stop(mut s, true) }
+    if !s.started {
+        s.started = true
+        return (.Handle(.Started), move mine)
+    }
+    if left == 0 {
+        std.mem.swap(mut s.state, mut mine)
+        return (.Yield, move mine)
+    }
+    if s.pop_note() is .Some(n) {
+        let Note { child, exit } = move n
+        return (.Handle(.ChildEnded { child, exit }), move mine)
+    }
+    match s.phase {
+        .Running => match move mail_pop(mut s.mail) {
+            .Some(m) => (.Handle(.Message(move m)), move mine)
+            .None => s.rest(move mine)
+        }
+        .Stopping => {
+            s.phase = .Closed
+            (.Close, move mine)
+        }
+        .Closed | .Free => {
+            let waiting = if s.family is .Some(f) { f.view().kids.len() > 0 } else { false }
+            if waiting { return s.rest(move mine) }
+            (.Finish, move mine)
+        }
+    }
+}
+
+/// Takes the messages and the children of a closed actor.
+priv fn slot_strip<A: ?Discard, M: ?Discard + std.Portable + std.Storable, F>(mut s: Slot<A, M, F>) -> (Mailbox<M>, Vec<u32>, bool) {
+    let mail = std.mem.replace(mut s.mail, mail_new())
+    let kids: Vec<u32> = if s.family is .Some(f) { f.view().kids.clone() } else { [] }
+    (move mail, kids, s.shutdown)
+}
+
+/// Why the actor ends.
+priv fn slot_exit<A: ?Discard, M: ?Discard, F: std.Portable + std.Storable>(mut s: Slot<A, M, F>) -> Exit<F> {
+    match std.mem.take(mut s.failure) {
+        .Some(f) => { let b = move f; .Failed(b.take()) }
+        .None => if s.shutdown { .Shutdown } else { .Stopped }
+    }
+}
+
+priv fn Slot.rest<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(
+    mut s: Slot<A, M, F>, move mine: Option<A>,
+) -> (Step<M, F>, Option<A>) {
+    let back = move mine
+    std.mem.swap(mut s.state, mut back)
+    s.scheduled = false
+    (.Rest, move back)
+}
+
+/// Marks a running actor as stopping. Afterwards nothing changes why it ends, except a failure.
+@inline
+priv fn slot_stop<A: ?Discard, M: ?Discard, F>(mut s: Slot<A, M, F>, shutdown: bool) {
+    if s.phase == Phase.Running {
+        s.phase = .Stopping
+        s.shutdown = shutdown
+    }
+}
+
+/// Whether the actor has to be put into a queue. True at most once until it rests again.
+@inline
+priv fn slot_schedule<A: ?Discard, M: ?Discard, F>(mut s: Slot<A, M, F>) -> bool {
+    let first = !s.scheduled
+    s.scheduled = true
+    first
+}
+
+/// Takes the news of one ended child, if there is any.
+@inline
+priv fn Slot.pop_note<A: ?Discard, M: ?Discard, F: std.Portable + std.Storable>(mut s: Slot<A, M, F>) -> Option<Note<F>> {
+    let fam = std.mem.take(mut s.family)
+    let .Some(f) = move fam else { return .None }
+    let all = f.view_of_mut()
+    let one = try all[0].ended.pop()
+    s.family = .Some(move f)
+    move one.ok()
+}
+
+/// Accepts a message, or gives it back. The flag says whether the actor has to be put into a queue.
+@inline
+priv fn slot_offer<A: ?Discard, M: ?Discard + std.Portable + std.Storable, F, P: ?Discard + std.Portable + std.Storable + Protocol<M>>(
+    mut s: Slot<A, M, F>, to: Ref<P>, move msg: P, limit: u64,
+) -> (Result<(), Refused<P>>, bool) {
+    if s.gen != to.to.gen || s.phase != Phase.Running { return (.Err(.Stopped { msg: move msg }), false) }
+    if s.mail.len.to_u64() >= limit { return (.Err(.Full { msg: move msg }), false) }
+    mail_push(mut s.mail, move Protocol.wrap(move msg))
+    (.Ok(()), slot_schedule(mut s))
+}
+
+/// Tells the actor `id` to stop if `parent` is its parent. The flag is the one of `slot_offer`.
+priv fn slot_stop_child<A: ?Discard, M: ?Discard, F>(mut s: Slot<A, M, F>, id: Id, parent: u32) -> (Result<(), NotAChild>, bool) {
+    if s.gen != id.gen || s.phase == Phase.Free { return (.Ok(()), false) }
+    if s.parent != parent { return (.Err(NotAChild {}), false) }
+    (.Ok(()), slot_halt(mut s, false))
+}
+
+/// Tells a running actor to stop. The flag is the one of `slot_offer`.
+priv fn slot_halt<A: ?Discard, M: ?Discard, F>(mut s: Slot<A, M, F>, shutdown: bool) -> bool {
+    if s.phase != Phase.Running { return false }
+    slot_stop(mut s, shutdown)
+    slot_schedule(mut s)
+}
+
+/// Adds the child in place `kid` unless the actor is stopping.
+priv fn slot_adopt<A: ?Discard, M: ?Discard, F: std.Portable + std.Storable>(
+    mut s: Slot<A, M, F>, kid: u32, rank: [std.sync.Atomic<u32>],
+) -> bool {
+    if s.phase != Phase.Running { return false }
+    let fam = std.mem.take(mut s.family)
+    let f = match move fam { .Some(f) => move f, .None => Box.new(Family<F> { kids: [], ended: [] }) }
+    let all = f.view_of_mut()
+    rank[kid.to_u64()].store(all[0].kids.len().to_u32(), .Relaxed)
+    all[0].kids.push(kid)
+    s.family = .Some(move f)
+    true
+}
+
+/// Removes the ended child `note.child` and keeps the news for the handler.
+priv fn slot_bereave<A: ?Discard, M: ?Discard, F: std.Portable + std.Storable>(
+    mut s: Slot<A, M, F>, move note: Note<F>, rank: [std.sync.Atomic<u32>],
+) -> bool {
+    let fam = std.mem.take(mut s.family)
+    let .Some(f) = move fam else { return false }
+    let all = f.view_of_mut()
+    let r = rank[note.child.slot.to_u64()].load(.Relaxed).to_u64()
+    let _ = try all[0].kids.swap_remove(r)
+    if r < all[0].kids.len() { rank[all[0].kids[r].to_u64()].store(r.to_u32(), .Relaxed) }
+    all[0].ended.push(move note)
+    s.family = .Some(move f)
+    slot_schedule(mut s)
+}
+
+/// Moves a new actor into a free place and answers its generation.
+priv fn slot_settle<A: ?Discard + std.Storable, M: ?Discard, F>(mut s: Slot<A, M, F>, parent: u32, move state: A) -> u32 {
+    let full: Option<A> = .Some(move state)
+    std.mem.swap(mut s.state, mut full)
+    gone(move full)
+    s.parent = parent
+    s.phase = .Running
+    s.started = false
+    s.shutdown = false
+    s.scheduled = true
+    s.gen
+}

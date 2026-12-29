@@ -1,0 +1,45 @@
+namespace kvasir.actor
+
+/// A small application for the tests: a tree whose nodes count, fail, stop and spawn on request.
+enum Do { Add(u64), Spawn(u64), Halt, Fail(u64) }
+struct Node { sum: u64 }
+
+impl Protocol<Do> for Do { fn wrap(move d: Self) -> Do { move d } }
+
+fn node_step(mut n: Node, move e: Event<Do, u64>, c: Context<Node, Do, u64>, total: std.sync.Atomic<u64>) -> Result<Next, u64> {
+    match move e {
+        .Started | .ChildEnded { .. } => .Ok(.Continue)
+        .Message(d) => match move d {
+            .Add(k) => { n.sum += k; let _ = total.fetch_add(k, .AcqRel); .Ok(.Continue) }
+            .Spawn(k) => {
+                for _ in 0..k {
+                    if move c.spawn<Node, Do, u64, Do>(Node { sum: 0 }) is .Ok(r) { let _ = c.tell(r, Do.Add(1)) }
+                }
+                .Ok(.Continue)
+            }
+            .Halt => .Ok(.Stop)
+            .Fail(k) => .Err(k)
+        }
+    }
+}
+
+test "children count" (seed: u64) {
+    let total = std.sync.Atomic.new(0u64)
+    let out: Outcome<u64> = provide { std.tasks.Tasks.Deterministic } {
+        run_beside<Node, Do, u64>(Node { sum: 0 }, .{ workers: 2 },
+            { (mut n: Node, move e: Event<Do, u64>, c: Context<Node, Do, u64>) -> Result<Next, u64> => node_step(mut n, move e, c, total) },
+            { (move _n: Node, _x: Exit<u64>) -> Result<(), u64> => .Ok(()) },
+            { move _m: Do => () },
+            { sys: System<Node, Do, u64> => drive_it(sys, total) })
+    }
+    assert total.load(.Acquire) == 8
+    assert out.exit == Exit.Stopped
+    assert out.discarded == 0
+}
+
+fn drive_it(sys: System<Node, Do, u64>, total: std.sync.Atomic<u64>) needs { std.tasks.Tasks } {
+    let r = sys.root<Node, Do, u64, Do>()
+    let _ = sys.tell(r, Do.Spawn(8))
+    while total.load(.Acquire) < 8 { let _ = try std.tasks.sleep(std.time.millis(1)) }
+    let _ = sys.tell(r, Do.Halt)
+}

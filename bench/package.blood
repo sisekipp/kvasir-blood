@@ -1,0 +1,6 @@
+Package {
+    name: "kvasir.bench"
+    entry: "kvasir.bench.main"
+    deps: [Dep { name: "kvasir.actor", source: .Path { path: "../actor" }, caps: [] }]
+    caps: [.Scheduler, .Stdio, .Env]
+}

@@ -1,0 +1,108 @@
+namespace kvasir.bench
+
+/// The workloads of the design of `actor-core`, on the real library.
+@derive(Copy) pub enum Job {
+    /// Pairs of actors that send each other a ball.
+    PingPong { pairs: u64, balls: u64 },
+    /// Many senders flood a single actor.
+    FanIn { senders: u64, each: u64 },
+    /// One actor starts children that stop at once.
+    Spawn { n: u64 },
+    /// Actors that only exist.
+    Idle { n: u64 },
+}
+
+enum Msg { Meet(kvasir.actor.Ref<Msg>), Ball(u64), Burst { to: kvasir.actor.Ref<Msg>, n: u64 }, Inc, Halt }
+
+struct Root { job: Job, open: u64, seen: u64 }
+
+/// 16 bytes, as in the comparison with Pekko.
+enum Actor {
+    Root(Box<Root>),
+    Player { mate: Option<kvasir.actor.Ref<Msg>> },
+}
+
+impl kvasir.actor.Protocol<Msg> for Msg { fn wrap(move m: Self) -> Msg { move m } }
+
+fn step(mut a: Actor, move e: kvasir.actor.Event<Msg, u64>, c: kvasir.actor.Context<Actor, Msg, u64>) -> Result<kvasir.actor.Next, u64> {
+    let next: kvasir.actor.Next = .Continue
+    match a {
+        .Root(r) => {
+            let Root { job, open, seen } = r.get()
+            let left = open
+            let got = seen
+            match move e {
+                .Started => { left = start(job, c) }
+                .ChildEnded { .. } => { if left > 0 { left -= 1; if left == 0 { next = .Stop } } }
+                .Message(m) => if m is .Inc { got += 1; if job is .FanIn { senders, each } && got == senders * each { next = .Stop } }
+            }
+            a = .Root(Box.new(Root { job, open: left, seen: got }))
+        }
+        .Player { mate } => match move e {
+            .Started | .ChildEnded { .. } => {}
+            .Message(m) => match m {
+                .Meet(r) => a = .Player { mate: .Some(r) }
+                .Ball(k) => if k == 0 { next = .Stop } else if mate is .Some(r) {
+                    let _ = c.tell(r, Msg.Ball(k - 1))
+                    if k == 1 { next = .Stop }
+                }
+                .Burst { to, n } => { for _ in 0..n { let _ = c.tell(to, Msg.Inc) } }
+                .Inc => {}
+                .Halt => next = .Stop
+            }
+        }
+    }
+    .Ok(next)
+}
+
+fn player(c: kvasir.actor.Context<Actor, Msg, u64>) -> Option<kvasir.actor.Ref<Msg>> {
+    let r: Result<kvasir.actor.Ref<Msg>, kvasir.actor.SpawnRefused<Actor>> = c.spawn(Actor.Player { mate: .None })
+    r.ok()
+}
+
+fn start(job: Job, c: kvasir.actor.Context<Actor, Msg, u64>) -> u64 {
+    match job {
+        .PingPong { pairs, balls } => {
+            for _ in 0..pairs {
+                if player(c) is .Some(a) { if player(c) is .Some(b) {
+                    let _ = c.tell(a, Msg.Meet(b))
+                    let _ = c.tell(b, Msg.Meet(a))
+                    let _ = c.tell(a, Msg.Ball(balls))
+                } }
+            }
+            pairs * 2
+        }
+        .FanIn { senders, each } => {
+            let me = c.self_ref<Actor, Msg, u64, Msg>()
+            for _ in 0..senders { if player(c) is .Some(a) { let _ = c.tell(a, Msg.Burst { to: me, n: each }) } }
+            0
+        }
+        .Spawn { n } => { for _ in 0..n { if player(c) is .Some(a) { let _ = c.tell(a, Msg.Halt) } }; n }
+        .Idle { .. } => 0
+    }
+}
+
+fn measure(name: str, job: Job, workers: u64, actors: u64, units: u64) needs { std.sys.Stdio, std.tasks.Tasks } {
+    let t0 = std.perf.now_ns()
+    let out: kvasir.actor.Outcome<u64> = kvasir.actor.run<Actor, Msg, u64>(Actor.Root(Box.new(Root { job, open: 0, seen: 0 })), kvasir.actor.Config { workers: kvasir.actor.Workers(workers), max_actors: kvasir.actor.MaxActors(actors + 1), mailbox: 100000000 },
+        { (mut a: Actor, move e: kvasir.actor.Event<Msg, u64>, c: kvasir.actor.Context<Actor, Msg, u64>) -> Result<kvasir.actor.Next, u64> => step(mut a, move e, c) },
+        { (move _a: Actor, _x: kvasir.actor.Exit<u64>) -> Result<(), u64> => .Ok(()) },
+        { move _m: Msg => () })
+    let ns = std.perf.now_ns() - t0
+    std.sys.Stdio.eprintln("$name workers=$workers ns/unit=${ns / units} million/s=${units.to_f64() * 1000.0 / ns.to_f64()} discarded=${out.discarded}")
+}
+
+/// Runs all workloads, or only the one whose name is the first argument, with 1, 2 and 4 workers.
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    let args = std.os.args()
+    let only: str = if args.len() > 0 { args[0].clone() } else { "" }
+    provide { std.tasks.PoolTasks } {
+        for w in [1u64, 2, 4] {
+            if only == "" || only == "pair" { measure("one pair", .PingPong { pairs: 1, balls: 3000000 }, w, 2, 3000000) }
+            if only == "" || only == "pairs" { measure("1,000 pairs", .PingPong { pairs: 1000, balls: 10000 }, w, 2000, 10000000) }
+            if only == "" || only == "flood" { measure("100 senders, one receiver", .FanIn { senders: 100, each: 20000 }, w, 100, 2000000) }
+            if only == "" || only == "spawn" { measure("spawn and stop", .Spawn { n: 1000000 }, w, 1000000, 1000000) }
+        }
+    }
+    0
+}

@@ -1,0 +1,68 @@
+namespace kvasir.actor
+
+/// Runs `root` and all actors below it, and returns when the root has ended.
+///
+/// - `handle` processes one event of an actor and may change its state. A failure ends the actor
+///   and everything below it.
+/// - `finish` receives the state of every ended actor, after all of its children have ended.
+/// - `discard` receives every accepted message that is no longer processed.
+///
+/// All three are called from several workers at once, but never twice at once for the same actor.
+pub fn run<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(
+    move root: A, config: Config,
+    handle: (mut A, move Event<M, F>, Context<A, M, F>) -> Result<Next, F>,
+    finish: (move A, Exit<F>) -> Result<(), F>,
+    discard: (move M) -> (),
+) -> Outcome<F> needs { std.tasks.Tasks } {
+    let sys = system_new<A, M, F>(move root, config)
+    crew(sys, handle, finish, discard)
+    wind_up(sys, handle, finish, discard)
+    system_close(move sys)
+}
+
+/// Like `run`, but calls `beside` in the caller's thread while the actors run. It can send messages
+/// to the root and shut the system down. Returns when `beside` is done and the root has ended.
+pub fn run_beside<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(
+    move root: A, config: Config,
+    handle: (mut A, move Event<M, F>, Context<A, M, F>) -> Result<Next, F>,
+    finish: (move A, Exit<F>) -> Result<(), F>,
+    discard: (move M) -> (),
+    beside: (System<A, M, F>) -> (),
+) -> Outcome<F> needs { std.tasks.Tasks } {
+    let sys = system_new<A, M, F>(move root, config)
+    scope {
+        let aside = fork { beside(sys) }
+        crew(sys, handle, finish, discard)
+        aside.join_ok()
+    }
+    wind_up(sys, handle, finish, discard)
+    system_close(move sys)
+}
+
+/// Runs all workers and waits for them.
+priv fn crew<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(
+    sys: System<A, M, F>,
+    handle: (mut A, move Event<M, F>, Context<A, M, F>) -> Result<Next, F>,
+    finish: (move A, Exit<F>) -> Result<(), F>,
+    discard: (move M) -> (),
+) needs { std.tasks.Tasks } {
+    scope { {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for me in 0..sys.config.workers { tasks.push_linear(fork { work(sys, me, handle, finish, discard) }) }
+        tasks.drain_with() { move t => t.join_ok() }
+    } }
+}
+
+/// Ends the actors that are left after a cancellation took the workers away.
+priv fn wind_up<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(
+    sys: System<A, M, F>,
+    handle: (mut A, move Event<M, F>, Context<A, M, F>) -> Result<Next, F>,
+    finish: (move A, Exit<F>) -> Result<(), F>,
+    discard: (move M) -> (),
+) {
+    let hunt = hunt_new(0)
+    while !sys.over.load(.Acquire) {
+        sys.shutdown()
+        if anywhere(sys.ready, mut hunt) is .Some(i) { take_turn(sys, 0, i, handle, finish, discard) }
+    }
+}

@@ -1,0 +1,210 @@
+namespace kvasir.actor
+
+/// Hands scheduled actors, known by their places, to a fixed number of workers.
+///
+/// Each worker has a queue of its own, because one shared queue gets slower with every worker. The
+/// last queue takes what comes from outside. A worker without work takes half of another's queue,
+/// and sleeps if there is nothing to take.
+///
+/// Waking a thread costs more than running a short turn, so a push wakes at most one worker, and
+/// none in two cases:
+/// - Somebody is already searching. Whoever finds something wakes the next one if there is more.
+/// - The queue was empty before. Then the pushing worker runs that actor next. Should it be held up,
+///   the watch finds it: one sleeping worker that looks around every millisecond while others run.
+priv struct Scheduler {
+    queues: Vec<std.sync.CachePadded<Mutex<std.VecDeque<u32>>>>,
+    workers: u64,
+    /// Sleeping workers, or those about to sleep, that nobody has sent a token.
+    idle: std.sync.CachePadded<std.sync.Atomic<u64>>,
+    /// Workers that look for work, and those woken to do so.
+    searching: std.sync.CachePadded<std.sync.Atomic<u64>>,
+    /// Whether a sleeping worker keeps watch.
+    watch: std.sync.Atomic<bool>,
+    /// One token wakes one worker.
+    tokens: std.sync.Channel<u8>,
+}
+
+/// What a worker remembers between two actors.
+priv struct Hunt { me: u64, turn: u64, searching: bool, loot: Vec<u32> }
+
+/// How often the watch looks around.
+priv const WATCH_NS: u64 = 1_000_000
+
+priv fn scheduler_new(workers: u64) -> Scheduler {
+    let queues: Vec<std.sync.CachePadded<Mutex<std.VecDeque<u32>>>> = Vec.new_linear()
+    for _ in 0..=workers { queues.push_linear(std.sync.CachePadded.new(Mutex.new(std.VecDeque.new<u32>()))) }
+    Scheduler {
+        queues, workers,
+        idle: std.sync.CachePadded.new(std.sync.Atomic.new(0u64)),
+        searching: std.sync.CachePadded.new(std.sync.Atomic.new(0u64)),
+        watch: std.sync.Atomic.new(false), tokens: std.sync.Channel.new<u8>(0),
+    }
+}
+
+priv fn scheduler_close(move s: Scheduler) {
+    let Scheduler { queues, tokens, .. } = move s
+    queues.drain_with() { move q => { let _ = q.into_inner().into_inner() } }
+    tokens.release()
+}
+
+priv fn hunt_new(me: u64) -> Hunt { Hunt { me, turn: me, searching: false, loot: [] } }
+
+/// Adds an actor to queue `at`, the pushing worker's own one or `workers` for anybody else.
+@inline
+priv fn push_actor(s: Scheduler, at: u64, i: u32) {
+    let q = s.queues.view_linear()
+    let len = q[at].value.with { mut d => d.push_back(i); d.len() }
+    if s.idle.value.load(.SeqCst) > 0 { push_wakes(s, at == s.workers || len > 1) }
+}
+
+@inline(never)
+priv fn push_wakes(s: Scheduler, more: bool) {
+    if s.searching.value.load(.SeqCst) > 0 { return }
+    if more || !s.watch.load(.SeqCst) { wake_one(s) }
+}
+
+/// Sends a token to a sleeping worker, which counts as searching from now on.
+priv fn wake_one(s: Scheduler) {
+    if claim(s.idle.value) {
+        let _ = s.searching.value.fetch_add(1, .SeqCst)
+        let _ = s.tokens.try_send(0)
+    }
+}
+
+/// Takes one sleeping worker off the count.
+priv fn claim(idle: std.sync.Atomic<u64>) -> bool {
+    let seen = idle.load(.SeqCst)
+    while seen > 0 {
+        let (now, ok) = idle.compare_exchange(seen, seen - 1, .SeqCst, .SeqCst)
+        if ok { return true }
+        seen = now
+    }
+    false
+}
+
+/// Waits for an actor to run. `None` means that the scheduler was closed or the surrounding scope
+/// was cancelled, and that no actor was ready.
+priv fn next_actor(s: Scheduler, mut h: Hunt) -> Option<u32> {
+    h.turn = h.turn.wrapping_add(1)
+    if near(s, h.me, h.turn) is .Some(i) { return .Some(found(s, mut h, i)) }
+    if !h.searching {
+        h.searching = true
+        let _ = s.searching.value.fetch_add(1, .SeqCst)
+    }
+    loop {
+        if steal(s, h.me, mut h.loot) is .Some(i) { return .Some(found(s, mut h, i)) }
+        stop_search(s, mut h)
+        // First count as idle, then look once more. A push does it the other way round: first add
+        // the actor, then look for idle workers. So at least one of the two sees the other.
+        let _ = s.idle.value.fetch_add(1, .SeqCst)
+        if anywhere(s, mut h) is .Some(i) {
+            get_up(s, mut h)
+            return .Some(found(s, mut h, i))
+        }
+        match sleep(s, mut h) {
+            .Token => { h.searching = true }
+            .Found(i) => { return .Some(found(s, mut h, i)) }
+            .Closed => { let _ = claim(s.idle.value); return .None }
+        }
+        if near(s, h.me, 0) is .Some(i) { return .Some(found(s, mut h, i)) }
+    }
+}
+
+@derive(Copy) priv enum Woken { Token, Found(u32), Closed }
+
+/// Sleeps until there is a token. While other workers run, one of the sleepers keeps watch.
+priv fn sleep(s: Scheduler, mut h: Hunt) -> Woken {
+    loop {
+        if s.idle.value.load(.SeqCst) >= s.workers || s.watch.swap(true, .SeqCst) {
+            let t = try s.tokens.recv()
+            return if t.is_ok() { .Token } else { .Closed }
+        }
+        let t = s.tokens.recv_timeout(WATCH_NS)
+        match t {
+            .Ok(_) => { hand_over_watch(s); return .Token }
+            .Err(e) => if e is .Closed { s.watch.store(false, .SeqCst); return .Closed }
+        }
+        if anywhere(s, mut h) is .Some(i) {
+            get_up(s, mut h)
+            hand_over_watch(s)
+            return .Found(i)
+        }
+        // Everybody may be asleep now. Then the watch ends, and the loop checks that again after
+        // it has said so, because a worker may have been woken in between.
+        s.watch.store(false, .SeqCst)
+    }
+}
+
+/// The watch has something else to do. Another sleeper looks around and takes it over.
+priv fn hand_over_watch(s: Scheduler) {
+    s.watch.store(false, .SeqCst)
+    wake_one(s)
+}
+
+/// Ends the sleep of a worker that has found an actor itself: takes back its count, or the token
+/// that somebody has sent for it. It must not wait for that token, because another sleeper may take
+/// it, and then the actor it has found would never run.
+priv fn get_up(s: Scheduler, mut h: Hunt) {
+    while true {
+        if claim(s.idle.value) { return }
+        if s.tokens.try_recv() is .Ok(_) { h.searching = true; return }
+    }
+}
+
+priv fn stop_search(s: Scheduler, mut h: Hunt) {
+    if h.searching {
+        h.searching = false
+        let _ = s.searching.value.fetch_sub(1, .SeqCst)
+    }
+}
+
+/// Ends the search. Pushes may have relied on it, so if there is more work, somebody else goes on.
+@inline
+priv fn found(s: Scheduler, mut h: Hunt, i: u32) -> u32 {
+    if h.searching {
+        stop_search(s, mut h)
+        if s.idle.value.load(.SeqCst) > 0 && any_left(s) { wake_one(s) }
+    }
+    i
+}
+
+priv fn any_left(s: Scheduler) -> bool {
+    let q = s.queues.view_linear()
+    for k in 0..=s.workers { if q[k].value.with({ mut d => d.len() }) > 0 { return true } }
+    false
+}
+
+/// The oldest actor in the own queue, or one from outside. Every 61st time the other way round, so
+/// that neither of them waits forever.
+@inline
+priv fn near(s: Scheduler, me: u64, turn: u64) -> Option<u32> {
+    let q = s.queues.view_linear()
+    if turn % 61 == 0 {
+        if q[s.workers].value.with({ mut d => d.pop_front() }) is .Some(i) { return .Some(i) }
+    }
+    if q[me].value.with({ mut d => d.pop_front() }) is .Some(i) { return .Some(i) }
+    if turn % 61 == 0 { return .None }
+    q[s.workers].value.with({ mut d => d.pop_front() })
+}
+
+/// Half of the first queue of another worker that has something.
+priv fn steal(s: Scheduler, me: u64, mut loot: Vec<u32>) -> Option<u32> {
+    let q = s.queues.view_linear()
+    for k in 1..s.workers {
+        q[(me + k) % s.workers].value.with { mut d =>
+            for _ in 0..(d.len() + 1) / 2 { if d.pop_front() is .Some(i) { loot.push(i) } }
+        }
+        if loot.len() > 0 {
+            let first = loot[0]
+            if loot.len() > 1 { q[me].value.with { mut d => for j in 1..loot.len() { d.push_back(loot[j]) } } }
+            loot.clear()
+            return .Some(first)
+        }
+    }
+    .None
+}
+
+priv fn anywhere(s: Scheduler, mut h: Hunt) -> Option<u32> {
+    if near(s, h.me, 0) is .Some(i) { return .Some(i) }
+    steal(s, h.me, mut h.loot)
+}

@@ -1,0 +1,89 @@
+namespace kvasir.actor
+
+/// How many workers run actors. Each one occupies a thread.
+pub type Workers = u64 where self >= 1 && self <= 254
+/// How many actors can be alive at the same time.
+pub type MaxActors = u64 where self >= 1 && self <= 100000000
+/// How many messages can wait for one actor.
+pub type MailboxSize = u64 where self >= 1 && self <= 1073741824
+/// How many messages an actor may process before it is another actor's turn.
+pub type Budget = u64 where self >= 1 && self <= 1048576
+
+/// The limits of a system. A value outside its range is refused by `blood check`, or traps before
+/// any actor starts if it is only known at run time.
+@derive(Copy)
+pub struct Config {
+    pub workers: Workers = 4,
+    pub max_actors: MaxActors = 1024,
+    pub mailbox: MailboxSize = 1024,
+    pub budget: Budget = 16,
+}
+
+/// Names one actor of a system. The place of an ended actor is used again, but never under the
+/// same `Id`.
+@derive(Copy, Eq, Hash, Show)
+pub struct Id { priv slot: u32, priv gen: u32 }
+
+/// Messages of type `Self` that the application's message type `M` can carry. An application
+/// implements it once for each kind of actor; `wrap` usually just names a variant.
+pub trait Protocol<M: ?Discard> { fn wrap(move p: Self) -> M; }
+
+/// An address that takes messages of type `P` and nothing else. It can be copied freely, also
+/// into messages, and does not keep its actor alive. It belongs to the system that made it.
+@derive(Copy, Eq, Hash, Show)
+pub struct Ref<P> { priv to: Id }
+
+/// The actor behind `r`, to compare with `Event.ChildEnded` or to pass to `Context.stop`.
+pub fn Ref.id<P: ?Discard>(r: Ref<P>) -> Id { r.to }
+
+/// What an actor does after an event.
+@derive(Copy, Eq, Show)
+pub enum Next { Continue, Stop }
+
+/// Why an actor ended.
+@derive(Eq, Show)
+pub enum Exit<F> {
+    /// It stopped itself, or its parent stopped it.
+    Stopped,
+    /// `handle` or `finish` returned this failure.
+    Failed(F),
+    /// The whole system was shut down.
+    Shutdown,
+}
+
+/// What an actor is told. `Started` comes first and exactly once.
+pub enum Event<M, F> {
+    Started,
+    Message(M),
+    /// A child has ended. This also arrives while the actor itself is stopping, so no failure of a
+    /// child goes unnoticed. The order in which several children are reported is not fixed.
+    ChildEnded { child: Id, exit: Exit<F> },
+}
+
+/// A message that was not accepted, returned to its sender.
+pub enum Refused<P> {
+    /// The mailbox has reached its limit.
+    Full { msg: P },
+    /// The actor is stopping or has ended.
+    Stopped { msg: P },
+}
+
+/// A child that was not started, with the state it would have had.
+pub enum SpawnRefused<A> {
+    /// The system has `max_actors` live actors.
+    LimitReached { state: A },
+    /// The actor that asked is stopping.
+    Stopping { state: A },
+}
+
+/// `Context.stop` was called for a live actor that is not a child of the caller.
+@derive(Copy, Eq, Show)
+pub struct NotAChild {}
+
+/// How a run ended.
+pub struct Outcome<F> {
+    /// Why the root actor ended.
+    pub exit: Exit<F>,
+    /// How many accepted messages went to `discard`.
+    pub discarded: u64,
+}
