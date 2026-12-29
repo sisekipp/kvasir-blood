@@ -1,0 +1,376 @@
+/// Every scenario of `openspec/specs/actor-rehearsal`, with the application of the lab.
+namespace kvasir.actor
+
+fn log_of(l: Lab) -> Vec<Seen> { l.log.with { mut v => v.clone() } }
+fn sent(r: Rehearsal<LabApp, Node, Do, u64>, to: Ref<Do>, d: Do) -> bool { r.me().tell(to, d.clone()).is_ok() }
+
+test "rehearsal: nothing happens by itself, and a turn is one event" {
+    let l = lab_new()
+    let r = rehearse(l, .{ max_actors: 8 })
+    let a = join_in(r, l, node(1))
+    let b = join_in(r, l, node(2))
+    assert sent(r, a, .Note(10)) && sent(r, a, .Note(11)) && sent(r, b, .Note(20))
+    assert log_of(l).len() == 0
+    assert r.ready() == [a.id(), b.id()]
+    assert r.turn(b.id()) && r.turn(b.id())
+    assert log_of(l) == [Seen.Started(2), .Note(2, 20)]
+    assert !r.turn(b.id())
+    assert r.turn(a.id()) && r.turn(a.id())
+    assert log_of(l) == [Seen.Started(2), .Note(2, 20), .Started(1), .Note(1, 10)]
+    assert r.ready() == [a.id()]
+    r.close()
+    assert seen(l, .Dropped(11))
+    let _ = lab_close(move l)
+}
+
+test "rehearsal: settling ends when all is quiet" {
+    let l = lab_new()
+    let r = rehearse(l, .{ max_actors: 8 })
+    let a = join_in(r, l, node(1))
+    let b = join_in(r, l, node(2))
+    let c = join_in(r, l, node(3))
+    assert sent(r, a, .Meet(b)) && sent(r, b, .Meet(c))
+    assert sent(r, a, .ToFriend(.All([.Note(1), .ToFriend(.Note(2))])))
+    assert !r.settle_within(2)
+    r.settle()
+    assert r.ready().len() == 0
+    assert seen(l, .Note(2, 1)) && seen(l, .Note(3, 2))
+    assert r.next() is .None
+    r.close()
+    let _ = lab_close(move l)
+}
+
+test "rehearsal: a failure restarts, and a full mailbox refuses" {
+    let l = lab_new()
+    let r = rehearse(l, .{ max_actors: 8, mailbox: 2 })
+    let a = join_in(r, l, node(1))
+    assert sent(r, a, .Fail(30)) && sent(r, a, .Note(1))
+    let back = r.me().tell(a, Do.Note(2))
+    assert back is .Err(.Full { msg: .Note(2) })
+    r.settle()
+    assert log_of(l) == [Seen.Started(1), .Renewed(1), .Started(1), .Note(1, 1)]
+    assert r.restarts() == 1
+    r.close()
+    let _ = lab_close(move l)
+}
+
+test "rehearsal: the test is an actor" {
+    let l = lab_new()
+    let r = rehearse(l, .{ max_actors: 8 })
+    let a = join_in(r, l, node(1))
+    let asked = r.ask(a, std.time.millis(10), { move reply: Reply<Do> => Do.Query { k: 7, how: .Now, reply: move reply } })
+    let .Ok(id) = asked else { assert false; r.close(); return }
+    assert r.next() is .None
+    r.settle()
+    match r.next() { .Some(.Answered { ask, msg: .Is(7) }) => { assert ask == id }, _ => { assert false } }
+    // Certainly nothing.
+    assert sent(r, a, .Note(1))
+    r.settle()
+    assert r.next() is .None
+    // It is told how its child ended, and what it watches.
+    assert sent(r, a, .Spawn { name: 2, then: [] })
+    r.settle()
+    r.me().watch(ref_of(l, 2).id())
+    assert sent(r, a, .StopKid(2))
+    r.settle()
+    match r.next() { .Some(.WatchedEnded { id }) => { assert id == ref_of(l, 2).id() }, _ => { assert false } }
+    assert sent(r, a, .Fail(9))
+    r.settle()
+    match r.next() { .Some(.ChildEnded { child, exit }) => { assert child == a.id() && exit == Exit.Failed(9) }, _ => { assert false } }
+    assert !sent(r, a, .Note(2))
+    r.close()
+    let _ = lab_close(move l)
+}
+
+test "rehearsal: the test answers, and is not told more than asked" {
+    let l = lab_new()
+    let r = rehearse(l, .{ max_actors: 8 })
+    let a = join_in(r, l, node(1))
+    l.ids.with { mut v => v.push((0, r.me().self_ref())) }
+    assert sent(r, a, .Ask { name: 0, k: 5, ms: 100, how: .Never })
+    r.settle()
+    match r.next() { .Some(.Message(.Query { reply, .. })) => { assert r.me().answer(move reply, Do.Is(5)).is_ok() }, _ => { assert false } }
+    r.settle()
+    assert seen(l, .Answered { by: 1, k: 5, at: 0 })
+    assert r.next() is .None
+    r.close()
+    let _ = lab_close(move l)
+}
+
+test "rehearsal: several parts" {
+    let l = lab_new()
+    let r = rehearse(l, .{ max_actors: 8 })
+    let a = join_in(r, l, node(1))
+    let p = r.part()
+    let mine: Ref<Do> = p.self_ref()
+    assert sent(r, a, .Meet(mine)) && sent(r, a, .ToFriend(.Note(1)))
+    r.settle()
+    assert r.next() is .None
+    assert r.next_of(p) is .Some(.Message(.Note(1)))
+    assert r.next_of(p) is .None
+    // It asks for itself.
+    assert r.ask_as(p, a, std.time.millis(1), { move reply: Reply<Do> => Do.Query { k: 1, how: .Now, reply: move reply } }).is_ok()
+    r.settle()
+    assert r.next() is .None
+    assert r.next_of(p) is .Some(.Answered { msg: .Is(1), .. })
+    // Its children end before it, and whoever watches it is told.
+    let kid: Result<Ref<Do>, SpawnRefused<Node>> = p.spawn(node(5))
+    let .Ok(k) = kid else { assert false; r.close(); return }
+    l.ids.with { mut v => v.push((5, k)); v.push((6, mine)) }
+    assert sent(r, a, .Watch(6)) && sent(r, mine, .Note(3))
+    r.settle()
+    r.leave(p)
+    assert !sent(r, mine, .Note(4))
+    r.settle()
+    assert seen(l, .Finished(5, .Stopped)) && seen(l, .Lost(1, 6)) && seen(l, .Dropped(3))
+    match r.next() { .Some(.ChildEnded { child, exit }) => { assert child == p.id() && exit == Exit.Stopped }, _ => { assert false } }
+    assert r.next_of(p) is .None
+    // The place can be used again, and the old part hears nothing of it.
+    let q = r.part()
+    assert q.id() != p.id()
+    let _ = r.me().tell(q.self_ref<Node, Do, u64, Do>(), Do.Note(8))
+    assert r.next_of(p) is .None
+    assert r.next_of(q) is .Some(.Message(.Note(8)))
+    r.close()
+    let _ = lab_close(move l)
+}
+
+test "rehearsal: a time limit, to the nanosecond" {
+    let l = lab_new()
+    let r = rehearse(l, .{ max_actors: 8 })
+    let a = join_in(r, l, node(1))
+    let b = join_in(r, l, node(2))
+    let _ = b
+    assert sent(r, a, .Ask { name: 2, k: 5, ms: 100, how: .Never })
+    r.advance(std.time.Duration { ns: 99_999_999 })
+    assert times(log_of(l), .Unanswered { by: 1, k: 5, at: 100 }) == 0
+    r.advance(std.time.Duration { ns: 1 })
+    assert seen(l, .Unanswered { by: 1, k: 5, at: 100 })
+    assert r.now() == 100_000_000
+    // The test as the asker.
+    assert r.ask(b, std.time.millis(5), { move reply: Reply<Do> => Do.Query { k: 7, how: .Never, reply: move reply } }).is_ok()
+    r.advance(std.time.millis(4))
+    assert r.next() is .None
+    r.advance(std.time.millis(1))
+    assert r.next() is .Some(.Unanswered { .. })
+    assert !r.tick()
+    r.close()
+    let _ = lab_close(move l)
+}
+
+test "rehearsal: ten restarts in a second, each at its own time" {
+    let l = lab_new()
+    let r = rehearse(l, .{ max_actors: 8 })
+    // Fails at each start, with a delay of 100 ms.
+    let a = join_in(r, l, Node { weak: 99, ..node(1) })
+    let _ = a
+    r.settle()
+    assert times(log_of(l), .Started(1)) == 1
+    r.advance(std.time.seconds(1))
+    // 100, 200 and 400 ms, and then it gives up.
+    assert times(log_of(l), .Started(1)) == 4
+    assert r.now() == 1_000_000_000
+    let steady = Rehearsal.open<Weak, u64, Do, u64>(Weak {}, .{ max_actors: 2 })
+    let _w: Ref<Do> = steady.start(0u64)
+    steady.advance(std.time.seconds(1))
+    assert steady.restarts() == 10
+    steady.close()
+    r.close()
+    let _ = lab_close(move l)
+}
+/// Fails whenever it starts, and starts again 100 ms later.
+struct Weak {}
+impl App<u64, Do, u64> for Weak {
+    fn handle(_app: Self, _now: u64, mut _a: u64, move _e: Event<Do, u64>, _c: Context<u64, Do, u64>) -> Result<Next, u64> { .Err(1) }
+    fn decide(_app: Self, _a: u64, _f: u64, _p: Past) -> Directive { .Restart { after: std.time.millis(100) } }
+    fn renew(_app: Self, move a: u64) -> u64 { a }
+    fn finish(_app: Self, move _a: u64, _x: Exit<u64>) -> Result<(), u64> { .Ok(()) }
+    fn discard(_app: Self, move _m: Do) {}
+}
+
+test "rehearsal: a shutdown from within ends everybody, and the test is told" {
+    let l = lab_new()
+    let r = rehearse(l, .{ max_actors: 8 })
+    let a = join_in(r, l, node(1))
+    let p = r.part()
+    assert sent(r, a, .Spawn { name: 2, then: [] }) && sent(r, a, .Shutdown)
+    r.settle()
+    assert seen(l, .Finished(2, .Shutdown)) && seen(l, .Finished(1, .Shutdown))
+    assert r.next() is .Some(.ChildEnded { exit: .Shutdown, .. })
+    assert r.next() is .Some(.ChildEnded { exit: .Shutdown, .. })
+    assert r.next() is .None && r.next_of(p) is .None
+    r.close()
+    let _ = lab_close(move l)
+}
+
+/// Plays a random tree until nothing is left to do, `advance` included, and answers what is wrong.
+fn rehearse_tree(mut t: std.Tape, mut told: Told) -> Option<str> {
+    let next = (1000u64, 0u8)
+    let script = draw_steps(mut t, mut next, 0, [])
+    let (a, m) = (3 + t.pick(4), 1 + t.pick(4))
+    let later = t.pick(3)
+    let l = lab_new()
+    let r = rehearse(l, .{ max_actors: MaxActors(a), mailbox: MailboxSize(m) })
+    let top = join_in(r, l, node(0))
+    for d in script { log_refusal(l, 0, r.me().tell(top, d.clone())) }
+    // Sometimes the end comes in the middle.
+    if later > 0 { r.settle_by(mut t) } else { for _ in 0..t.pick(30) { let all = r.ready(); if all.len() > 0 { let _ = r.turn(all[t.pick(all.len())]) } } }
+    if later > 1 {
+        for _ in 0..t.pick(12) { let _ = r.tick(); if t.pick(3) > 0 { r.settle_by(mut t) } }
+        r.settle()
+        see(l, .Calm(r.now() / 1000000))
+    }
+    let restarts = r.restarts()
+    r.close()
+    let Lab { log: x, ids, starts, .. } = move l
+    let _ = starts.into_inner()
+    let _ = ids.into_inner()
+    let log = x.into_inner()
+    // Nothing starts again during the shutdown, and what was discarded is counted by the log itself.
+    judge(log, Outcome<u64> { exit: .Shutdown, discarded: log.count { s => s is .Dropped(_) }, restarts }, mut told, 0)
+}
+
+test "rehearsal: random trees keep every promise in every order" (seed: u64, mut t: std.Tape) {
+    let told = Told {}
+    let bad = rehearse_tree(mut t, mut told)
+    let _ = seed
+    assert bad.unwrap_or("fine") == "fine"
+}
+
+test "rehearsal: the same choices give the same course" {
+    for seed: u64 in 0..40 {
+        let logs: Vec<Vec<Seen>> = []
+        for _ in 0..2 {
+            let t = std.tape.fresh(seed)
+            let l = lab_new()
+            let r = rehearse(l, .{ max_actors: 8 })
+            for n: u8 in 1..5 { let a = join_in(r, l, node(n)); for k: u64 in 0..4 { let _ = sent(r, a, .Note(k)) } }
+            r.settle_by(mut t)
+            logs.push(log_of(l))
+            r.close()
+            let _ = lab_close(move l)
+        }
+        assert logs[0] == logs[1]
+    }
+}
+
+/// What each actor has seen, in its own order.
+fn view_of(log: Vec<Seen>, n: u8) -> Vec<Seen> { log.filter { s => match s { .Started(x) | .Note(x, _) | .Ended(x, _) | .Finished(x, _) | .Renewed(x) => x == n, _ => false } } }
+
+test "rehearsal: each actor sees the same as in a real run" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    // Each actor gets messages from one sender only, so that its own order is fixed.
+    let script: Vec<Do> = []
+    for n: u8 in 1..4 {
+        let then: Vec<Do> = []
+        for k: u64 in 0..1 + t.pick(6) { then.push(match t.pick(6) { 0 => .Fail(30), 1 => .Fail(40), 2 => .Fail(20), 3 => if t.pick(3) == 0 { .Fail(1) } else { .Note(50) }, _ => .Note(100 + k) }) }
+        script.push(.Spawn { name: n, then })
+    }
+    let real = lab_new()
+    open(real, 1)
+    let _ = provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } { play_on(real, .{ workers: 1, max_actors: 9 }, script, three()) { sys => wait_ms(2000); sys.shutdown() } }
+    let l = lab_new()
+    let r = rehearse(l, .{ max_actors: 9 })
+    let top = join_in(r, l, node(0))
+    for d in script { let _ = sent(r, top, d) }
+    r.settle_by(mut t)
+    r.advance(std.time.seconds(2))
+    r.close()
+    let (a, b) = (lab_close(move real), lab_close(move l))
+    for n: u8 in 1..4 { assert view_of(a, n) == view_of(b, n) }
+}
+
+/// The application of `linear_tests.blood`.
+@derive(Copy) struct Works { l: view Ledger }
+impl App<Conn, Work, u64> for Works {
+    fn handle(app: Self, _now: u64, mut a: Conn, move e: Event<Work, u64>, c: Context<Conn, Work, u64>) -> Result<Next, u64> { handle_work(mut a, move e, c, app.l) }
+    fn renew(_app: Self, move a: Conn) -> Conn { move a }
+    fn finish(app: Self, move a: Conn, _x: Exit<u64>) -> Result<(), u64> { a.close(app.l); .Ok(()) }
+    fn discard(app: Self, move w: Work) { settle_work(move w, app.l) }
+}
+test "rehearsal: every state and message is given back, wherever it ends" {
+    for turns: u64 in 0..40 {
+        let l = Ledger { closed: std.sync.Atomic.new(0u64), jobs: std.sync.Atomic.new(0u64), refused: std.sync.Atomic.new(0u64) }
+        let r = Rehearsal.open<Works, Conn, Work, u64>(Works { l }, .{ max_actors: 6, mailbox: 30 })
+        let a: Ref<Work> = r.start(Conn { id: 1 })
+        let p = r.part()
+        take_back(move r.me().tell(a, Work.Hire), l)
+        // Also what the test never takes.
+        take_back(move r.me().tell(p.self_ref<Conn, Work, u64, Work>(), Work.Do(Job { id: 1 })), l)
+        take_back(move r.me().tell(r.me().self_ref<Conn, Work, u64, Work>(), Work.Do(Job { id: 2 })), l)
+        for _ in 0..turns { let all = r.ready(); if all.len() > 0 { let _ = r.turn(all[turns % all.len()]) } }
+        r.close()
+        let done = l.jobs.load(.Acquire)
+        // Three children with eight jobs each, if the first actor got to it.
+        assert done == 2 || done == 26
+        assert l.closed.load(.Acquire) == 1 || l.closed.load(.Acquire) == 4
+    }
+}
+
+test "rehearsal: random trees reach the rare situations" {
+    let rt = verify.ReachTracker.new()
+    verify.property(.{ name: "rehearsed", trials: 330 }) { mut t =>
+        let told = Told {}
+        let bad = rehearse_tree(mut t, mut told)
+        let _ = rt.sometimes("a mailbox was full", told.full)
+        let _ = rt.sometimes("an actor failed during a stop", told.failed_while_stopping)
+        let _ = rt.sometimes("a restart and a discarded message in one tree", told.restarted && told.dropped)
+        let _ = rt.sometimes("an actor was stopped while it waited", told.stopped_while_waiting)
+        let _ = rt.sometimes("a watcher was told", told.lost)
+        let _ = rt.sometimes("a question was answered", told.answered)
+        let _ = rt.sometimes("a question was not answered in time", told.unanswered)
+        let _ = rt.sometimes("a restart dropped an open question", told.forgotten)
+        let _ = rt.sometimes("an accepted answer was discarded", told.unread)
+        bad is .None
+    }
+    rt.assert_all()
+}
+
+/// The same as above for `--fuzz`, which only takes tests with fibers. The fork makes it one.
+test "rehearsal: random trees, for fuzzing" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let told = Told {}
+    let bad = provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        scope { let one = fork { () }; one.join_ok() }
+        rehearse_tree(mut t, mut told)
+    }
+    assert bad.unwrap_or("fine") == "fine"
+}
+
+test "rehearsal: a mistake that needs a certain order is found and made smaller" {
+    let proof = verify.check(.{ name: "order", trials: 200 }) { mut t =>
+        let l = lab_new()
+        let r = rehearse(l, .{ max_actors: 8 })
+        for n: u8 in 1..5 { let a = join_in(r, l, node(n)); let _ = sent(r, a, .Note(n.to_u64())) }
+        r.settle_by(mut t)
+        let log = log_of(l)
+        r.close()
+        let _ = l.log.with { mut v => v.clear() }
+        lab_drop(move l)
+        !before(log, .Note(4, 4), .Started(1))
+    }
+    verify.assert_all_break([verify.breaks("the last one is done before the first one starts", proof, .{})])
+}
+fn lab_drop(move l: Lab) { let Lab { log, ids, starts, .. } = move l; let _ = log.into_inner(); let _ = ids.into_inner(); let _ = starts.into_inner() }
+
+/// Found by fuzzing: a child that ended while its parent waited to start again was forgotten.
+test "rehearsal: a stop during a restart still tells the old state of every child" {
+    let l = lab_new()
+    let r = rehearse(l, .{ max_actors: 8 })
+    let a = join_in(r, l, node(1))
+    assert sent(r, a, .Spawn { name: 2, then: [] }) && sent(r, a, .Spawn { name: 3, then: [] })
+    r.settle()
+    assert sent(r, a, .Fail(30))
+    let _ = r.turn(a.id())
+    // One child ends, and the parent has a turn while it waits for the other one.
+    let kid = ref_of(l, 2).id()
+    while r.turn(kid) {}
+    assert seen(l, .Finished(2, .Stopped))
+    let _ = r.turn(a.id())
+    let _ = r.me().stop(a.id())
+    r.settle()
+    assert !seen(l, .Renewed(1))
+    assert times(log_of(l), .Ended(2, .Stopped)) == 1 && times(log_of(l), .Ended(3, .Stopped)) == 1
+    r.close()
+    let _ = lab_close(move l)
+}

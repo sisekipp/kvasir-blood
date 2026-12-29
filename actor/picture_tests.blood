@@ -1,0 +1,329 @@
+/// The picture of a rehearsal has to contain everything that influences what happens next. Two ways
+/// to check that: pairs of systems that differ in one thing only, and small scenes that are played
+/// in every order with and without treating equal pictures as the same.
+namespace kvasir.actor
+
+@derive(Eq, Hash, Show)
+enum Line {
+    Note(u8),
+    /// Starts a child and sends it these messages.
+    Hire { who: u8, then: Vec<Line> },
+    Dismiss,
+    /// Watches this actor, or no longer.
+    Look(Ref<Line>), Unlook(Ref<Line>),
+    Ask { to: Ref<Line>, ms: u8 },
+    /// A question, the request to answer the oldest one, and the answer.
+    Query(Reply<Line>), Give, Told,
+    Fail(u8), Halt,
+    /// Sends this on.
+    Pass { to: Ref<Line>, what: Vec<Line> },
+}
+impl Protocol<Line> for Line { fn wrap(move p: Self) -> Line { p } }
+
+/// The actor writes down what it is told. A new state begins with an empty list.
+@derive(Eq, Hash, Show)
+struct Diary { who: u8, heard: Vec<u8>, kid: Option<Ref<Line>>, held: Vec<Reply<Line>> }
+fn diary(who: u8) -> Diary { Diary { who, heard: [], kid: .None, held: [] } }
+
+fn write_down(mut d: Diary, e: Event<Line, u8>, c: Context<Diary, Line, u8>) -> Result<Next, u8> needs { std.sys.Clock } {
+    match e {
+        .Started => {}
+        .ChildEnded { exit, .. } => { d.kid = .None; d.heard.push(match exit { .Failed(f) => 100 + f, .Stopped => 98, .Shutdown => 99 }) }
+        .WatchedEnded { .. } => d.heard.push(120)
+        .Answered { .. } => d.heard.push(130)
+        .Unanswered { .. } => d.heard.push(140)
+        .Message(m) => match m {
+            .Note(k) => d.heard.push(k)
+            .Hire { who, then } => {
+                let got: Result<Ref<Line>, SpawnRefused<Diary>> = c.spawn(diary(who))
+                match got { .Ok(r) => { d.kid = .Some(r); for m in then { let _ = c.tell(r, m.clone()) } }, .Err(_) => d.heard.push(90) }
+            }
+            .Dismiss => if d.kid is .Some(k) { let _ = c.stop(k.id()) }
+            .Look(r) => c.watch(r.id())
+            .Unlook(r) => c.unwatch(r.id())
+            .Ask { to, ms } => if c.ask(to, std.time.millis(ms.to_i64()), { move reply: Reply<Line> => Line.Query(reply) }).is_err() { d.heard.push(91) }
+            .Query(reply) => d.held.push(reply.clone())
+            .Give => if d.held.len() > 0 { let r = try d.held.remove(0); if r is .Ok(x) { if c.answer(x, Line.Told).is_err() { d.heard.push(150) } } }
+            .Told => {}
+            .Fail(f) => { return .Err(f) }
+            .Halt => { return .Ok(.Stop) }
+            .Pass { to, what } => for m in what { if c.tell(to, m.clone()).is_err() { d.heard.push(92) } }
+        }
+    }
+    .Ok(.Continue)
+}
+/// Failures from 10 on lead to a restart, those from 20 on after 5 ms.
+@derive(Copy) struct Diaries {}
+impl App<Diary, Line, u8> for Diaries {
+    fn handle(_app: Self, now: u64, mut d: Diary, move e: Event<Line, u8>, c: Context<Diary, Line, u8>) -> Result<Next, u8> { provide { RehearsalClock(now) } { write_down(mut d, e, c) } }
+    fn decide(_app: Self, _d: Diary, f: u8, p: Past) -> Directive { if f < 10 || p.failures > 3 { .Stop } else { .Restart { after: std.time.millis(if f < 20 { 0 } else { 5 }) } } }
+    fn renew(_app: Self, move d: Diary) -> Diary { diary(d.who) }
+    fn finish(_app: Self, move _d: Diary, _x: Exit<u8>) -> Result<(), u8> { .Ok(()) }
+    fn discard(_app: Self, move _m: Line) {}
+}
+
+/// What a picture could forget. The last three are several things at once.
+@derive(Copy, Eq, Show) enum Blind { Nothing, Ended, Gone, Of, By, Why, Failures, Calm, Left, Kids, Armed, Missed, Told, Open, Limits, Last, Free, Gen, Down, Shutting, Todo, Phase, Mail, Watches, Asks, Trouble }
+
+fn without(p: Picture<Diary, Line, u8>, b: Blind) -> Picture<Diary, Line, u8> {
+    let q = p.clone()
+    match b { .Free => q.free.clear(), .Shutting => q.shutting = false, _ => {} }
+    for i in 0..q.seats.len() {
+        match b {
+            .Ended => q.seats[i].ended.clear()
+            .Gone => q.seats[i].watches.gone.clear()
+            .Of => q.seats[i].watches.of.clear()
+            .By => q.seats[i].watches.by.clear()
+            .Watches => q.seats[i].watches = Watches { by: [], of: [], gone: [] }
+            .Asks => q.seats[i].asks = .None
+            .Trouble => q.seats[i].trouble = .None
+            .Kids => q.seats[i].kids.clear()
+            .Down => q.seats[i].shutdown = false
+            .Todo => q.seats[i].mood.todo = 0
+            .Phase => q.seats[i].mood.phase = 1
+            .Mail => q.seats[i].mail.clear()
+            .Gen => q.seats[i].id = Id { slot: q.seats[i].id.slot, gen: 0 }
+            .Why | .Failures | .Calm | .Left => if q.seats[i].trouble is .Some(t) {
+                let n = t.clone()
+                match b { .Why => n.why = .None, .Failures => n.failures = 0, .Calm => n.calm = 0, _ => n.left = 0 }
+                q.seats[i].trouble = .Some(n)
+            }
+            .Armed | .Missed | .Told | .Open | .Limits | .Last => if q.seats[i].asks is .Some(k) {
+                let n = k.clone()
+                match b { .Armed => n.armed = 0, .Missed => n.missed.clear(), .Told => n.told.clear(), .Open => { n.places.clear(); n.free.clear() }, .Limits => n.limits.clear(), _ => n.last = 0 }
+                q.seats[i].asks = .Some(n)
+            }
+            _ => {}
+        }
+    }
+    q
+}
+
+/// The pictures after `one` and after `two`, each played with three actors, 1 to 3.
+fn both(one: (Rehearsal<Diaries, Diary, Line, u8>, Vec<Ref<Line>>) -> (), two: (Rehearsal<Diaries, Diary, Line, u8>, Vec<Ref<Line>>) -> ()) -> (Picture<Diary, Line, u8>, Picture<Diary, Line, u8>) { (look_after(one), look_after(two)) }
+fn look_after(play: (Rehearsal<Diaries, Diary, Line, u8>, Vec<Ref<Line>>) -> ()) -> Picture<Diary, Line, u8> {
+    let r = Rehearsal.open<Diaries, Diary, Line, u8>(Diaries {}, .{ max_actors: 7, mailbox: 8 })
+    let all: Vec<Ref<Line>> = []
+    for n: u8 in 1..4 { all.push(r.start(diary(n))) }
+    r.settle()
+    play(r, all)
+    let p = r.picture()
+    r.close()
+    p
+}
+fn write(r: Rehearsal<Diaries, Diary, Line, u8>, to: Ref<Line>, all: Vec<Line>) { for m in all { let _ = r.me().tell(to, m.clone()) } }
+/// Gives `n` turns to this actor.
+fn turns(r: Rehearsal<Diaries, Diary, Line, u8>, who: Ref<Line>, n: u64) { for _ in 0..n { let _ = r.turn(who.id()) } }
+
+/// The two differ, and only in `b`.
+fn only(p: (Picture<Diary, Line, u8>, Picture<Diary, Line, u8>), b: Blind) -> bool { p.0 != p.1 && p.0.hash() != p.1.hash() && without(p.0, b) == without(p.1, b) }
+
+test "picture: equal histories look the same" {
+    let p = both({ r, a => write(r, a[0], [.Note(1)]); write(r, a[1], [.Note(2)]); r.settle() }, { r, a => write(r, a[1], [.Note(2)]); r.settle(); write(r, a[0], [.Note(1)]); r.settle() })
+    assert p.0 == p.1
+    assert p.0.hash() == p.1.hash()
+}
+test "picture: news of a child" {
+    // The reason that the parent has not been told yet.
+    let p = both(
+        { r, a => write(r, a[0], [.Hire { who: 9, then: [.Fail(1)] }]); turns(r, a[0], 1); let k = r.ready(); let _ = r.turn(k[0]); let _ = r.turn(k[0]); let _ = r.turn(k[0]) },
+        { r, a => write(r, a[0], [.Hire { who: 9, then: [.Fail(2)] }]); turns(r, a[0], 1); let k = r.ready(); let _ = r.turn(k[0]); let _ = r.turn(k[0]); let _ = r.turn(k[0]) })
+    assert only(p, .Ended)
+}
+test "picture: watching" {
+    let p = both({ r, a => write(r, a[0], [.Look(a[1]), .Unlook(a[1]), .Look(a[2])]); r.settle() }, { r, a => write(r, a[0], [.Look(a[1]), .Look(a[2])]); r.settle() })
+    assert p.0 != p.1
+    assert without(without(p.0, .Of), .By) == without(without(p.1, .Of), .By)
+    assert without(p.0, .Of) != without(p.1, .Of) && without(p.0, .By) != without(p.1, .By)
+    // Told that both have ended, in one order or the other.
+    let q = both(
+        { r, a => write(r, a[0], [.Look(a[1]), .Look(a[2])]); r.settle(); write(r, a[1], [.Halt]); write(r, a[2], [.Halt]); turns(r, a[1], 2); turns(r, a[2], 2) },
+        { r, a => write(r, a[0], [.Look(a[1]), .Look(a[2])]); r.settle(); write(r, a[1], [.Halt]); write(r, a[2], [.Halt]); turns(r, a[2], 2); turns(r, a[1], 2) })
+    assert without(q.0, .Gone) != q.0
+    assert q.0 != q.1
+}
+test "picture: why an actor ends, and how often it has failed" {
+    // It waits for its child, so the reason is all that is left of the failure.
+    let p = both(
+        { r, a => write(r, a[0], [.Hire { who: 9, then: [] }, .Fail(1)]); turns(r, a[0], 3) },
+        { r, a => write(r, a[0], [.Hire { who: 9, then: [] }, .Fail(2)]); turns(r, a[0], 3) })
+    assert only(p, .Why)
+    let q = both({ r, a => write(r, a[0], [.Fail(10)]); r.settle() }, { r, a => write(r, a[0], [.Fail(10), .Fail(10)]); r.settle() })
+    assert only(q, .Failures)
+    let t = both({ r, a => write(r, a[0], [.Fail(10)]); r.settle() }, { r, a => write(r, a[0], [.Fail(10)]); r.settle(); r.advance(std.time.millis(1)) })
+    assert only(t, .Calm)
+    // After ten seconds nobody counts any more.
+    let old = both({ r, a => write(r, a[0], [.Fail(10)]); r.settle(); r.advance(std.time.seconds(10)) }, { r, a => write(r, a[0], [.Fail(10)]); r.settle(); r.advance(std.time.seconds(11)) })
+    assert old.0 == old.1
+}
+test "picture: deadlines" {
+    let p = both({ r, a => write(r, a[0], [.Fail(20)]); r.settle() }, { r, a => write(r, a[0], [.Fail(20)]); r.settle(); r.advance(std.time.millis(1)) })
+    assert p.0 != p.1
+    assert without(without(p.0, .Left), .Calm) == without(without(p.1, .Left), .Calm)
+    // The time itself does not matter, only what is left.
+    let q = both({ r, a => write(r, a[0], [.Ask { to: a[1], ms: 9 }]); r.settle() }, { r, a => r.advance(std.time.seconds(5)); write(r, a[0], [.Ask { to: a[1], ms: 9 }]); r.settle() })
+    assert q.0 == q.1
+    let t = both({ r, a => write(r, a[0], [.Ask { to: a[1], ms: 9 }]); r.settle() }, { r, a => write(r, a[0], [.Ask { to: a[1], ms: 8 }]); r.settle() })
+    assert t.0 != t.1
+    assert t.0.waits() && !t.0.busy() && !t.0.settled()
+}
+test "picture: questions and answers" {
+    // The answer was sent or not in time, and the asker does not know yet.
+    let p = both(
+        { r, a => write(r, a[0], [.Ask { to: a[1], ms: 9 }]); r.settle(); let _ = r.tick() },
+        { r, a => write(r, a[0], [.Ask { to: a[1], ms: 9 }]); r.settle() })
+    assert without(p.0, .Missed) != p.0
+    assert p.0 != p.1 && p.0.busy() && !p.1.busy()
+    // Which of two messages is the answer.
+    let q = both(
+        { r, a => write(r, a[0], [.Ask { to: a[1], ms: 9 }]); r.settle(); write(r, a[0], [.Told]); write(r, a[1], [.Give]); turns(r, a[1], 1) },
+        { r, a => write(r, a[0], [.Ask { to: a[1], ms: 9 }]); r.settle(); write(r, a[1], [.Give]); turns(r, a[1], 1); write(r, a[0], [.Told]) })
+    assert only(q, .Told)
+}
+test "picture: places, their next actors and a shutdown" {
+    // Two children ended in one order or the other, so the next one gets another place.
+    let p = both(
+        { r, a => write(r, a[0], [.Halt]); r.settle(); write(r, a[1], [.Halt]); r.settle(); while r.next() is .Some(_) {} },
+        { r, a => write(r, a[1], [.Halt]); r.settle(); write(r, a[0], [.Halt]); r.settle(); while r.next() is .Some(_) {} })
+    assert p.0 != p.1
+    assert without(without(p.0, .Free), .Kids) == without(without(p.1, .Free), .Kids)
+    let q = both({ _r, _a => }, { r, _a => let x: Ref<Line> = r.start(diary(7)); r.settle(); write(r, x, [.Halt]); r.settle(); while r.next() is .Some(_) {} })
+    assert without(q.0, .Gen) == without(q.1, .Gen) && q.0 != q.1
+    let s = both({ _r, _a => }, { r, _a => r.me().shutdown() })
+    assert s.0 != s.1
+}
+
+/// A scene for every order.
+@derive(Copy, Eq, Show) enum Set { Watching, Asking, Failing, Hiring, Restarting,
+    /// Two messages reach the same actor in one order or the other. One of them makes it fail.
+    LookOrFail, AskOrFail, FailOrFail }
+fn set_up(s: Set) -> Rehearsal<Diaries, Diary, Line, u8> {
+    let r = Rehearsal.open<Diaries, Diary, Line, u8>(Diaries {}, .{ max_actors: 5, mailbox: 4 })
+    let a: Ref<Line> = r.start(diary(1))
+    let b: Ref<Line> = r.start(diary(2))
+    match s {
+        // The watcher may ask too late, and may take it back.
+        .Watching => { write(r, a, [.Look(b), .Note(1), .Unlook(b)]); write(r, b, [.Halt]) }
+        .Asking => { write(r, a, [.Ask { to: b, ms: 5 }, .Pass { to: b, what: [.Give] }, .Note(1)]) }
+        .Failing => { write(r, a, [.Hire { who: 3, then: [] }, .Fail(1)]); write(r, b, [.Pass { to: a, what: [.Note(1)] }]) }
+        .LookOrFail => { let c: Ref<Line> = r.start(diary(4)); write(r, a, [.Pass { to: b, what: [.Look(c), .Pass { to: c, what: [.Halt] }] }]); write(r, c, [.Pass { to: b, what: [.Fail(10)] }]) }
+        .AskOrFail => { let c: Ref<Line> = r.start(diary(4)); write(r, b, [.Pass { to: a, what: [.Ask { to: c, ms: 5 }] }]); write(r, a, [.Pass { to: a, what: [.Fail(10)] }]) }
+        .FailOrFail => { let c: Ref<Line> = r.start(diary(4)); write(r, a, [.Hire { who: 3, then: [] }]); r.settle(); write(r, b, [.Pass { to: a, what: [.Fail(1)] }]); write(r, c, [.Pass { to: a, what: [.Fail(2)] }]) }
+        .Hiring => { write(r, a, [.Hire { who: 3, then: [.Fail(1)] }, .Dismiss, .Note(1)]); write(r, b, [.Look(Ref<Line> { to: Id { slot: 3, gen: 1 } })]) }
+        .Restarting => { write(r, a, [.Ask { to: b, ms: 5 }, .Pass { to: b, what: [.Give] }, .Fail(20), .Note(1)]) }
+    }
+    r
+}
+
+@derive(Copy, Eq, Hash, Show) enum Go { On(Id), Time }
+fn moves(p: Picture<Diary, Line, u8>) -> Vec<Go> { let out: Vec<Go> = []; for i in p.busy_ids() { out.push(.On(i)) }; if p.waits() { out.push(.Time) }; out }
+fn go_through(s: Set, way: Vec<Go>) -> Picture<Diary, Line, u8> {
+    let r = set_up(s)
+    for g in way { let _ = match g { .On(i) => r.turn(i), .Time => r.tick() } }
+    let p = r.picture()
+    r.close()
+    p
+}
+
+/// All ends of a scene. Two situations count as the same if they look the same to somebody who is
+/// blind for `b`. With `every`, no two of them do.
+fn ends_of(s: Set, b: Blind, every: bool) -> (std.Set<Picture<Diary, Line, u8>>, u64) {
+    let ends = std.Set.new<Picture<Diary, Line, u8>>()
+    let known = std.Set.new<Picture<Diary, Line, u8>>()
+    let todo: std.VecDeque<Vec<Go>> = std.VecDeque.new()
+    todo.push_back([])
+    let n: u64 = 0
+    while todo.pop_front() is .Some(way) {
+        let p = go_through(s, way)
+        if !every && !known.insert(without(p, b)) { continue }
+        n += 1
+        let next = moves(p)
+        if next.len() == 0 { let _ = ends.insert(p) }
+        for g in next { let w = way.clone(); w.push(g); todo.push_back(w) }
+    }
+    (ends, n)
+}
+
+test "picture: treating equal pictures as the same loses no end" {
+    for s: Set in [Set.Watching, .Asking, .Failing, .Hiring, .Restarting] {
+        let (all, n) = ends_of(s, .Nothing, true)
+        let (some, k) = ends_of(s, .Nothing, false)
+        assert all == some
+        assert k < n
+    }
+}
+test "picture: a picture that forgets something is noticed" {
+    let pairs: [(Blind, Set); 6] = [(.Ended, .Hiring), (.Why, .FailOrFail), (.Mail, .LookOrFail), (.Todo, .Watching), (.Watches, .LookOrFail), (.Asks, .AskOrFail)]
+    let checks: Vec<verify.BreakVerdict> = []
+    for (b, s) in pairs {
+        let (all, _) = ends_of(s, .Nothing, false)
+        let (some, n) = ends_of(s, b, false)
+        checks.push(verify.breaks("blind for $b", agree(all == some, n), .{}))
+        let (more, _) = ends_of(s, .Nothing, true)
+        assert more == all
+    }
+    verify.assert_all_break(checks)
+}
+fn agree(ok: bool, states: u64) -> verify.Proof<Go> {
+    if ok { return .Proved { stats: .Graph { states, edges: 0, depth: 0, folded: 0, sccs: 0, fair: 0 } } }
+    .Violated { id: verify.FailureId.invariant("picture", .Custom("an end was lost")), detail: "", witness: .Trace { steps: [] }, secondary: [] }
+}
+
+/// What has to hold in every situation, whatever the scene is.
+fn sound(p: Picture<Diary, Line, u8>) -> Option<str> {
+    let all = p.seats.len()
+    let live: u64 = 0
+    for i in 0..all {
+        let s = p.seats[i]
+        let free = s.mood.phase == 0
+        if p.free.contains(i.to_u32()) != free { return .Some("a place is free and taken, or neither") }
+        if free { continue }
+        live += 1
+        // Each child knows its parent, and the parent knows it.
+        for k in s.kids { if p.seats[k.to_u64()].parent != i.to_u32() { return .Some("a strange child") } }
+        if i > 0 && !p.seats[s.parent.to_u64()].kids.contains(i.to_u32()) { return .Some("a lost child") }
+        for w in s.watches.of { let x = p.seats[w.slot.to_u64()]; if x.id != w || !x.watches.by.contains(s.id) { return .Some("a watch without an end") } }
+        // Nobody has something to do without being called up. The test itself is never called up.
+        if i > 0 && !s.ready && s.mood.phase == 1 && (s.mail.len() > 0 || s.ended.len() > 0 || s.watches.gone.len() > 0) { return .Some("an actor was forgotten") }
+        if s.asks is .Some(k) {
+            let open: u64 = 0
+            for x in k.places { if x.0 > 0 { open += 1 } }
+            if i > 0 && !s.ready && k.missed.len() + k.told.len() > 0 { return .Some("an outcome was forgotten") }
+            if s.mood.phase == 1 && open > 0 && k.armed == NEVER { return .Some("a question without a deadline") }
+            if s.mood.phase != 1 && s.mood.phase < 4 { continue }
+            if s.mood.phase != 1 && open > 0 { return .Some("a question that nobody remembers") }
+        }
+    }
+    if live + p.free.len() != all { return .Some("a place is lost") }
+    if p.settled() { for s in p.seats { if s.mood.phase > 1 && s.id != ROOT { return .Some("an actor neither runs nor ends") } } }
+    .None
+}
+fn heard_by(p: Picture<Diary, Line, u8>, who: u8, what: u8) -> u64 {
+    let n: u64 = 0
+    for d in p.states() { if d.who == who { for k in d.heard { if k == what { n += 1 } } } }
+    n
+}
+
+test "every order: Kvasir's own promises" {
+    for s: Set in [Set.Watching, .Asking, .Failing, .Hiring, .Restarting, .LookOrFail, .AskOrFail, .FailOrFail] {
+        let known = std.Set.new<Picture<Diary, Line, u8>>()
+        let todo: std.VecDeque<Vec<Go>> = std.VecDeque.new()
+        todo.push_back([])
+        let (answers, limits, renewed) = (0u64, 0u64, 0u64)
+        while todo.pop_front() is .Some(way) {
+            let p = go_through(s, way)
+            if !known.insert(p.clone()) { continue }
+            let wrong = sound(p)
+            assert wrong.unwrap_or("fine") == "fine"
+            for g in moves(p) { let w = way.clone(); w.push(g); todo.push_back(w) }
+            // Told at most once, about a question as well as about an end.
+            let (a, u) = (heard_by(p, 1, 130), heard_by(p, 1, 140))
+            assert a + u <= 1 && heard_by(p, 2, 120) <= 1 && heard_by(p, 1, 120) <= 1
+            if s == Set.Asking && p.settled() { assert a + u == 1; answers += a; limits += u }
+            // The question of the old state has no outcome for the new one.
+            if s == Set.Restarting && p.seats[1].mood.phase == 1 && p.seats[1].trouble is .Some(_) { assert a + u == 0; renewed += 1 }
+        }
+        if s == Set.Asking { assert answers > 0 && limits > 0 }
+        if s == Set.Restarting { assert renewed > 0 }
+    }
+}

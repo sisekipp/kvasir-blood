@@ -1,0 +1,17 @@
+// refused: linear_not_consumed
+// A rehearsal has to be ended, on every way out.
+namespace kvasir.bench
+
+struct Quiet {}
+impl kvasir.actor.App<u64, u64, u64> for Quiet {
+    fn handle(_app: Self, _now: u64, mut _a: u64, move _e: kvasir.actor.Event<u64, u64>, _c: kvasir.actor.Context<u64, u64, u64>) -> Result<kvasir.actor.Next, u64> { .Ok(.Continue) }
+    fn renew(_app: Self, move a: u64) -> u64 { a }
+    fn finish(_app: Self, move _a: u64, _x: kvasir.actor.Exit<u64>) -> Result<(), u64> { .Ok(()) }
+    fn discard(_app: Self, move _m: u64) {}
+}
+pub fn main() -> u8 {
+    let r = kvasir.actor.Rehearsal.open<Quiet, u64, u64, u64>(Quiet {}, .{ max_actors: 2 })
+    if r.now() > 0 { return 1 }
+    r.close()
+    0
+}

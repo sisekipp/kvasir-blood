@@ -25,6 +25,8 @@ Blood is good at: ownership, effects and structured concurrency.
 - **No actor is left behind.** A system returns when its last actor has stopped, and children always stop before their parent.
 - **Failures are typed, and you decide what follows.** Stop the actor, go on, or start it again at once or after a delay. Its
   address and its waiting messages stay.
+- **Your actors can be checked in every order.** A test plays a small scene in all orders that are possible, and shows a
+  shortest way to a mistake. [An example](actor/README.md#every-order).
 - **The rules are checked by a machine.** Kvasir's protocols are explored completely with Blood's own
   [`verify`](https://github.com/anomalyco/blood/tree/HEAD/pkg/verify), before and after they are written.
 
@@ -66,7 +68,7 @@ blood run kvasir.examples.account.main
 | [`actor-core`](openspec/changes/archive/2026-12-29-actor-core/proposal.md) | [Spawn, tell, mailboxes, life cycle](actor/README.md) | Works |
 | [`supervision`](openspec/changes/archive/2026-12-29-supervision/proposal.md) | [Restart, delays](actor/README.md#supervision), [watching other actors](actor/README.md#watching) | Works |
 | [`ask-pattern`](openspec/changes/archive/2026-12-29-ask-pattern/proposal.md) | [Questions with a time limit](actor/README.md#asking) | Works |
-| [`testkit`](openspec/changes/testkit/proposal.md) | Tests that run your actors by hand, or in every possible order | Planned |
+| [`testkit`](openspec/changes/testkit/proposal.md) | [Tests that run your actors by hand, or in every order](actor/README.md#testing) | Works |
 | **Óðrerir** | Streams, persistence | Later |
 | **Boðn** | Remoting, cluster, sharding | Later |
 
@@ -96,8 +98,10 @@ The designs of [the core](openspec/changes/archive/2026-12-29-actor-core/design.
 Blood's [`verify`](https://github.com/anomalyco/blood/tree/HEAD/pkg/verify) explores every reachable state of four models,
 up to 403,187 of them: the life cycle, the scheduler, watching and asking. It checks the code against the first one in 82,085
 steps, and against the last one in 62,931.
+It also plays eight small scenes with real actors in every order, to check the promises above.
 Calls from several threads at once have to fit some order. Random trees of actors run on many seeds, on real threads and under
-fuzzing. In the core this found four mistakes that ordinary tests had missed, and one more in asking. They are described in the designs.
+fuzzing. In the core this found four mistakes that ordinary tests had missed, and one more in asking. The testkit found one in
+restarts. They are described in the designs.
 
 ## What it will not do
 

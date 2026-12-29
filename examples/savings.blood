@@ -1,0 +1,63 @@
+/// Several tellers pay into one account. The obvious way to do it loses money in some orders, and
+/// `savings_tests.blood` shows how a test finds that.
+namespace kvasir.examples.savings
+
+@derive(Copy, Eq, Hash, Show)
+enum Msg {
+    /// A teller asks for the balance and gets it.
+    Read(kvasir.actor.Ref<Msg>), Balance(u64),
+    /// The account has this balance now, or this much more.
+    Write(u64), Add(u64),
+}
+impl kvasir.actor.Protocol<Msg> for Msg { fn wrap(move m: Self) -> Msg { m } }
+
+@derive(Copy, Eq, Hash, Show)
+enum Actor {
+    Account { balance: u64 },
+    /// Pays in `cents`. A careful one leaves the adding to the account.
+    Teller { account: kvasir.actor.Ref<Msg>, cents: u64, careful: bool },
+    /// Starts the others and stays until the end.
+    Branch { tellers: u64 },
+}
+
+fn handle(mut a: Actor, e: kvasir.actor.Event<Msg, u64>, c: kvasir.actor.Context<Actor, Msg, u64>) -> Result<kvasir.actor.Next, u64> {
+    match a {
+        .Account { balance } => match e {
+            .Message(.Read(teller)) => { let _ = c.tell(teller, Msg.Balance(balance)) }
+            .Message(.Write(n)) => a = .Account { balance: n }
+            .Message(.Add(n)) => a = .Account { balance: balance + n }
+            _ => {}
+        }
+        .Teller { account, cents, careful } => match e {
+            .Started => { let _ = c.tell(account, if careful { Msg.Add(cents) } else { Msg.Read(c.self_ref()) }) }
+            .Message(.Balance(n)) => { let _ = c.tell(account, Msg.Write(n + cents)) }
+            _ => {}
+        }
+        .Branch { tellers } => if e is .Started {
+            let got: Result<kvasir.actor.Ref<Msg>, kvasir.actor.SpawnRefused<Actor>> = c.spawn(Actor.Account { balance: 0 })
+            let .Ok(account) = got else { return .Err(1) }
+            for _ in 0..tellers {
+                let one: Result<kvasir.actor.Ref<Msg>, kvasir.actor.SpawnRefused<Actor>> = c.spawn(Actor.Teller { account, cents: 100, careful: true })
+                if one.is_err() { return .Err(1) }
+            }
+        }
+    }
+    .Ok(.Continue)
+}
+
+/// Lets the tellers work for a moment and answers with the balance at the end.
+fn save(tellers: u64) -> u64 needs { std.tasks.Tasks, std.sys.Clock } {
+    let last = std.sync.Atomic.new(0u64)
+    let _ = kvasir.actor.run_beside<Actor, Msg, u64>(Actor.Branch { tellers }, .{ workers: 2 },
+        { (mut a: Actor, move e: kvasir.actor.Event<Msg, u64>, c: kvasir.actor.Context<Actor, Msg, u64>) -> Result<kvasir.actor.Next, u64> => handle(mut a, e, c) },
+        { (move a: Actor, _x: kvasir.actor.Exit<u64>) -> Result<(), u64> => if a is .Account { balance } { last.store(balance, .Release) }; .Ok(()) },
+        { move _m: Msg => () },
+        { sys: kvasir.actor.System<Actor, Msg, u64> => let _ = try std.tasks.sleep(std.time.millis(50)); sys.shutdown() })
+    last.load(.Acquire)
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Clock } {
+    let cents = provide { std.tasks.PoolTasks } { save(3) }
+    std.sys.Stdio.eprintln("saved $cents cents")
+    0
+}

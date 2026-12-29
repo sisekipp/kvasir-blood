@@ -26,8 +26,13 @@ pub struct Config {
 
 /// Names one actor of a system. The place of an ended actor is used again, but never under the
 /// same `Id`.
-@derive(Copy, Eq, Hash, Show)
+@derive(Copy, Eq, Hash)
 pub struct Id { priv slot: u32, priv gen: u32 }
+
+/// `actor 3` is the first one in place 3, and `actor 3.2` the second one there.
+impl std.Show for Id {
+    fn show(id: Self, mut out: str) { out.push(if id.gen == 1 { "actor ${id.slot}" } else { "actor ${id.slot}.${id.gen}" }) }
+}
 
 /// Messages of type `Self` that the application's message type `M` can carry. An application
 /// implements it once for each kind of actor; `wrap` usually just names a variant.
@@ -35,8 +40,9 @@ pub trait Protocol<M: ?Discard> { fn wrap(move p: Self) -> M; }
 
 /// An address that takes messages of type `P` and nothing else. It can be copied freely, also
 /// into messages, and does not keep its actor alive. It belongs to the system that made it.
-@derive(Copy, Eq, Hash, Show)
+@derive(Copy, Eq, Hash)
 pub struct Ref<P> { priv to: Id }
+impl<P> std.Show for Ref<P> { fn show(r: Self, mut out: str) { r.to.show(mut out) } }
 
 /// The actor behind `r`, to compare with `Event.ChildEnded` or to pass to `Context.stop`.
 pub fn Ref.id<P: ?Discard>(r: Ref<P>) -> Id { r.to }
@@ -46,7 +52,7 @@ pub fn Ref.id<P: ?Discard>(r: Ref<P>) -> Id { r.to }
 pub enum Next { Continue, Stop }
 
 /// Why an actor ended.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Hash, Show)
 pub enum Exit<F> {
     /// It stopped itself, or its parent stopped it.
     Stopped,
@@ -121,7 +127,7 @@ pub struct AskId { priv number: u64 }
 
 /// The right to answer one question with an `R`. It can be put into a message, so that another
 /// actor answers. Only the first answer counts, and only in time.
-@derive(Eq, Show)
+@derive(Eq, Hash, Show)
 pub struct Reply<R> { priv to: Id, priv number: u64, priv place: u32 }
 
 /// A question that was not accepted, returned to its asker.

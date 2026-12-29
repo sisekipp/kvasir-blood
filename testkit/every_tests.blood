@@ -1,0 +1,137 @@
+/// Every scenario of `openspec/specs/actor-exploration`.
+namespace kvasir.testkit
+
+/// Several tellers each add 1 to an account: in one message, or by reading and writing back.
+@derive(Eq, Hash, Show) enum Bk { Read(kvasir.actor.Ref<Bk>), Is(u64), Write(u64), Add(u64), Go }
+impl kvasir.actor.Protocol<Bk> for Bk { fn wrap(move m: Self) -> Bk { m } }
+@derive(Eq, Hash, Show) enum Who { Account { cents: u64 }, Teller { to: kvasir.actor.Ref<Bk>, left: u64 } }
+@derive(Copy) struct Bank { safe: bool, tellers: u64, rounds: u64 }
+
+fn serve(mut a: Who, m: Bk, c: kvasir.actor.Context<Who, Bk, u64>, safe: bool) {
+    match a {
+        .Account { cents } => match m {
+            .Read(r) => { let _ = c.tell(r, Bk.Is(cents)) }
+            .Write(n) => a = .Account { cents: n }
+            .Add(n) => a = .Account { cents: cents + n }
+            .Is(_) | .Go => {}
+        }
+        .Teller { to, left } => {
+            let account = to
+            let rest = left
+            match m {
+                .Go => if rest > 0 {
+                    a = .Teller { to: account, left: rest - 1 }
+                    if safe { let _ = c.tell(account, Bk.Add(1)); let _ = c.tell(c.self_ref<Who, Bk, u64, Bk>(), Bk.Go) } else { let _ = c.tell(account, Bk.Read(c.self_ref())) }
+                }
+                .Is(n) => { let _ = c.tell(account, Bk.Write(n + 1)); let _ = c.tell(c.self_ref<Who, Bk, u64, Bk>(), Bk.Go) }
+                .Read(_) | .Write(_) | .Add(_) => {}
+            }
+        }
+    }
+}
+impl kvasir.actor.App<Who, Bk, u64> for Bank {
+    fn handle(b: Self, _now: u64, mut a: Who, move e: kvasir.actor.Event<Bk, u64>, c: kvasir.actor.Context<Who, Bk, u64>) -> Result<kvasir.actor.Next, u64> {
+        match e { .Message(m) => serve(mut a, m, c, b.safe), .Started => serve(mut a, .Go, c, b.safe), _ => {} }
+        .Ok(.Continue)
+    }
+    fn renew(_b: Self, move a: Who) -> Who { a }
+    fn finish(_b: Self, move _a: Who, _x: kvasir.actor.Exit<u64>) -> Result<(), u64> { .Ok(()) }
+    fn discard(_b: Self, move _m: Bk) {}
+}
+impl Scene<Bank, Who, Bk, u64> for Bank {
+    fn app(b: Self) -> Bank { b }
+    fn config(_b: Self) -> kvasir.actor.Config { .{ workers: 1, max_actors: 16, budget: 1 } }
+    fn begin(b: Self, r: kvasir.actor.Rehearsal<Bank, Who, Bk, u64>) {
+        let acc: kvasir.actor.Ref<Bk> = r.start(Who.Account { cents: 0 })
+        for _ in 0..b.tellers { let _t: kvasir.actor.Ref<Bk> = r.start(Who.Teller { to: acc, left: b.rounds }) }
+    }
+    fn check(b: Self, now: kvasir.actor.Picture<Who, Bk, u64>, mut broken: Vec<str>) {
+        if now.settled() && now.states()[0] is .Account { cents } { if cents != b.tellers * b.rounds { broken.push("a payment is lost") } }
+    }
+}
+
+fn bank(b: Bank, name: str) -> Findings<Bank, Bank, Who, Bk, u64> { every_order<Bank, Bank, Who, Bk, u64>(b, .{ name: name.clone() }) }
+
+test "every order: tellers that add are right" {
+    let f = bank(Bank { safe: true, tellers: 3, rounds: 2 }, "add")
+    f.assert_proved()
+    assert f.steps.len() == 0 && f.course.len() == 0
+    assert f.situations() == 368
+}
+
+test "every order: tellers that read and write back lose a payment" {
+    let b = Bank { safe: false, tellers: 2, rounds: 1 }
+    let f = bank(b, "read and write")
+    verify.assert_all_break([verify.breaks("read, then write", f.proof, .{})])
+    // A shortest way: nobody does anything needless.
+    assert f.course.len() == 11
+    assert f.course[2] == "actor 1, Who.Account { cents: 0 }, handles Bk.Read { 0: actor 2 }"
+    assert f.course[9] == "actor 1, Who.Account { cents: 1 }, handles Bk.Write { 0: 1 }"
+    // Played again, it ends in the same loss.
+    let r = replay<Bank, Bank, Who, Bk, u64>(b, f.steps)
+    let now = r.picture()
+    assert now.settled()
+    assert now.states()[0] == Who.Account { cents: 1 }
+    r.close()
+    // Without its last step nothing is wrong yet.
+    let less = f.steps.clone()
+    let _ = less.pop()?
+    let q = replay<Bank, Bank, Who, Bk, u64>(b, less)
+    assert !q.picture().settled()
+    q.close()
+}
+
+test "every order: a scene that is too large is not proved" {
+    let b = Bank { safe: true, tellers: 3, rounds: 2 }
+    let f = every_order<Bank, Bank, Who, Bk, u64>(b, .{ name: "short", max_states: .Some(20) })
+    assert f.proof is .Bounded { .. }
+}
+
+/// An actor that asks another one, which answers.
+@derive(Eq, Hash, Show) enum Note { Price(kvasir.actor.Reply<Note>), Cents(u64) }
+impl kvasir.actor.Protocol<Note> for Note { fn wrap(move n: Self) -> Note { n } }
+@derive(Eq, Hash, Show) enum Side { Buyer { of: kvasir.actor.Ref<Note>, got: Option<Option<u64>> }, Seller }
+@derive(Copy) struct Deal {}
+impl kvasir.actor.App<Side, Note, u64> for Deal {
+    fn handle(_app: Self, now: u64, mut s: Side, move e: kvasir.actor.Event<Note, u64>, c: kvasir.actor.Context<Side, Note, u64>) -> Result<kvasir.actor.Next, u64> {
+        match s {
+            .Buyer { of, got } => {
+                let was = got
+                let to = of
+                match move e {
+                    .Started => { provide { kvasir.actor.RehearsalClock(now) } { let _ = c.ask(to, std.time.millis(5), { move reply: kvasir.actor.Reply<Note> => Note.Price(move reply) }) } }
+                    .Answered { msg: .Cents(n), .. } => { if was is .Some(_) { return .Err(1) }; s = .Buyer { of: to, got: .Some(.Some(n)) } }
+                    .Unanswered { .. } => { if was is .Some(_) { return .Err(1) }; s = .Buyer { of: to, got: .Some(.None) } }
+                    _ => {}
+                }
+            }
+            .Seller => if move e is .Message(.Price(reply)) { let _ = c.answer(move reply, Note.Cents(3)) }
+        }
+        .Ok(.Continue)
+    }
+    fn renew(_app: Self, move s: Side) -> Side { move s }
+    fn finish(_app: Self, move _s: Side, _x: kvasir.actor.Exit<u64>) -> Result<(), u64> { .Ok(()) }
+    fn discard(_app: Self, move _n: Note) {}
+}
+impl Scene<Deal, Side, Note, u64> for Deal {
+    fn app(_d: Self) -> Deal { Deal {} }
+    fn config(_d: Self) -> kvasir.actor.Config { .{ max_actors: 3, mailbox: 2 } }
+    fn begin(_d: Self, r: kvasir.actor.Rehearsal<Deal, Side, Note, u64>) {
+        let of: kvasir.actor.Ref<Note> = r.start(Side.Seller)
+        let _b: kvasir.actor.Ref<Note> = r.start(Side.Buyer { of, got: .None })
+    }
+    fn check(_d: Self, now: kvasir.actor.Picture<Side, Note, u64>, mut broken: Vec<str>) {
+        let all = now.states()
+        if all.len() != 2 { broken.push("the buyer was told twice"); return }
+        if now.settled() && all[1] is .Buyer { got: .None, .. } { broken.push("no outcome") }
+    }
+}
+fn outcome(p: kvasir.actor.Picture<Side, Note, u64>) -> Option<Option<u64>> { let all = p.states(); if all.len() == 2 && all[1] is .Buyer { got, .. } { got } else { .None } }
+
+test "every order: a question ends in both ways, and always in one" {
+    let f = every_order<Deal, Deal, Side, Note, u64>(Deal {}, .{ name: "deal" })
+    f.assert_proved()
+    assert f.reaches { p => outcome(p) == .Some(.Some(3)) }
+    assert f.reaches { p => outcome(p) == .Some(.None) }
+    assert !f.reaches({ p => outcome(p) == .Some(.Some(4)) })
+}

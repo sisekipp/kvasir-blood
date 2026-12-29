@@ -228,13 +228,15 @@ priv fn slot_again<A: ?Discard, M: ?Discard, F: std.Portable + std.Storable>(mut
     true
 }
 
-/// Forgets the news about ended children and answers whether some are still alive.
+/// Whether some children are still alive. If not, it forgets the news about those that have ended,
+/// because the new state does not know them. Not earlier: if the actor is told to stop in the
+/// meantime, its old state goes on and has to hear of all of them.
 priv fn slot_orphaned<A: ?Discard, M: ?Discard, F: std.Portable + std.Storable>(mut s: Slot<A, M, F>) -> bool {
     let fam = std.mem.take(mut s.family)
     let .Some(f) = move fam else { return false }
     let all = f.view_of_mut()
-    all[0].ended.clear()
     let some = all[0].kids.len() > 0
+    if !some { all[0].ended.clear() }
     s.family = .Some(move f)
     some
 }
