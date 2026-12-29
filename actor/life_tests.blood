@@ -254,5 +254,6 @@ test "system: a blocked handler does not hold up others while a worker is free" 
             sys.shutdown()
         }
     }
-    let _ = lab_close(move l)
+    let log = lab_close(move l)
+    assert times(log, .Note(2, 1)) == 1
 }

@@ -1,0 +1,14 @@
+// refused: linear_not_consumed
+// `finish` owns the state of an actor that has ended, and must release a linear one.
+namespace kvasir.bench
+
+linear struct Ticket { n: u64 }
+impl kvasir.actor.Protocol<Ticket> for Ticket { fn wrap(move p: Self) -> Ticket { move p } }
+pub fn main() -> u8 needs { std.sys.Env } {
+    let _ = provide { std.tasks.PoolTasks } { kvasir.actor.run<Ticket, u64, u64>(Ticket { n: 1 }, .{},
+        { (mut _a: Ticket, move _e: kvasir.actor.Event<u64, u64>, _c: kvasir.actor.Context<Ticket, u64, u64>) -> Result<kvasir.actor.Next, u64> => .Ok(.Stop) },
+        { (move _a: Ticket, _x: kvasir.actor.Exit<u64>) -> Result<(), u64> => .Ok(()) },
+        { move _m: u64 => () })
+    }
+    0
+}

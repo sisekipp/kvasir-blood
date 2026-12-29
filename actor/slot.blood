@@ -192,7 +192,8 @@ priv fn slot_bereave<A: ?Discard, M: ?Discard, F: std.Portable + std.Storable>(
     let .Some(f) = move fam else { return false }
     let all = f.view_of_mut()
     let r = rank[note.child.slot.to_u64()].load(.Relaxed).to_u64()
-    let _ = try all[0].kids.swap_remove(r)
+    // `rank` always knows where the child is, so there is nothing to do if it is not there.
+    let _ = (try all[0].kids.swap_remove(r)).is_ok()
     if r < all[0].kids.len() { rank[all[0].kids[r].to_u64()].store(r.to_u32(), .Relaxed) }
     all[0].ended.push(move note)
     s.family = .Some(move f)

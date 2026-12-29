@@ -1,7 +1,7 @@
 /// The system on real threads.
 namespace kvasir.actor
 
-struct Count { sum: u64 }
+@derive(Copy) struct Count { sum: u64 }
 
 fn count_app(sys_config: Config, total: std.sync.Atomic<u64>, beside: (System<Count, u64, u64>) -> ()) -> Outcome<u64> needs { std.tasks.Tasks } {
     run_beside<Count, u64, u64>(Count { sum: 0 }, sys_config,
@@ -32,7 +32,7 @@ test "threads: a thousand messages from four threads are counted exactly" {
     }
 }
 
-enum Idle { Ask, Fill(u64), Pong }
+@derive(Copy) enum Idle { Ask, Fill(u64), Pong }
 impl Protocol<Idle> for Idle { fn wrap(move p: Self) -> Idle { move p } }
 struct Many { kids: Vec<Ref<Idle>>, boss: Option<Ref<Idle>>, heard: u64 }
 

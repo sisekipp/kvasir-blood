@@ -1,0 +1,92 @@
+/// Two kinds of actors in one system. A shop opens a cart for every customer. A cart that fails does
+/// not disturb the others, and the shop learns about it.
+namespace kvasir.examples.shop
+
+enum ShopMsg { Visit { customer: u64, items: Vec<u64> }, Paid(u64) }
+enum CartMsg { Add(u64), Pay }
+
+/// All messages and all states of the application. Large and rare ones belong in a `Box`, because
+/// every place in the system is as large as the largest variant.
+enum Msg { Shop(ShopMsg), Cart(CartMsg) }
+enum Actor {
+    Shop { earned: u64, open: u64, lost: u64 },
+    Cart { shop: kvasir.actor.Ref<ShopMsg>, total: u64 },
+}
+@derive(Copy, Eq, Show) enum Failure { UnknownItem(u64) }
+
+impl kvasir.actor.Protocol<Msg> for ShopMsg { fn wrap(move m: Self) -> Msg { .Shop(move m) } }
+impl kvasir.actor.Protocol<Msg> for CartMsg { fn wrap(move m: Self) -> Msg { .Cart(move m) } }
+
+fn price(item: u64) -> u64 fails { Failure } {
+    let prices = [5u64, 20, 100]
+    // `prices[item]` would end the whole process for an item that does not exist.
+    if item >= prices.len() { fail Failure.UnknownItem(item) }
+    prices[item]
+}
+
+fn handle(mut a: Actor, move e: kvasir.actor.Event<Msg, Failure>, c: kvasir.actor.Context<Actor, Msg, Failure>) -> Result<kvasir.actor.Next, Failure> {
+    match a {
+        .Shop { earned, open, lost } => match move e {
+            .Started => {}
+            .Message(m) => match move m {
+                .Shop(s) => match move s {
+                    .Visit { customer: _, items } => if visit(c, items) { a = .Shop { earned, open: open + 1, lost } }
+                    .Paid(n) => a = .Shop { earned: earned + n, open, lost }
+                }
+                .Cart(_) => {}
+            }
+            // Every cart ends here, whether it was paid or failed.
+            .ChildEnded { exit, .. } => {
+                let bad: u64 = if exit is .Failed(_) { 1 } else { 0 }
+                a = .Shop { earned, open: open - 1, lost: lost + bad }
+            }
+        }
+        .Cart { shop, total } => if move e is .Message(m) { if move m is .Cart(cart) {
+            match cart {
+                .Add(item) => match try price(item) {
+                    .Ok(n) => a = .Cart { shop, total: total + n }
+                    .Err(f) => { return .Err(f) }
+                }
+                .Pay => { let _ = c.tell(shop, ShopMsg.Paid(total)); return .Ok(.Stop) }
+            }
+        } }
+    }
+    .Ok(.Continue)
+}
+
+/// Opens a cart and fills it. The cart only accepts a `CartMsg`: a `ShopMsg` would not compile.
+fn visit(c: kvasir.actor.Context<Actor, Msg, Failure>, items: Vec<u64>) -> bool {
+    let opened: Result<kvasir.actor.Ref<CartMsg>, kvasir.actor.SpawnRefused<Actor>> = c.spawn(Actor.Cart { shop: c.self_ref(), total: 0 })
+    let .Ok(cart) = opened else { return false }
+    for i in items { let _ = c.tell(cart, CartMsg.Add(i)) }
+    let _ = c.tell(cart, CartMsg.Pay)
+    true
+}
+
+@derive(Copy, Eq, Show) struct Day { earned: u64, lost: u64 }
+
+/// Lets the customers in, and closes the shop after `open`.
+fn trade(customers: Vec<Vec<u64>>, open: std.time.Duration) -> Day needs { std.tasks.Tasks } {
+    let day = std.sync.Mutex.new(Day { earned: 0, lost: 0 })
+    let _ = kvasir.actor.run_beside<Actor, Msg, Failure>(Actor.Shop { earned: 0, open: 0, lost: 0 }, .{},
+        { (mut a: Actor, move e: kvasir.actor.Event<Msg, Failure>, c: kvasir.actor.Context<Actor, Msg, Failure>) -> Result<kvasir.actor.Next, Failure> => handle(mut a, move e, c) },
+        // The state of the shop is the result of the day, so `finish` puts it where the caller sees it.
+        { (move a: Actor, _x: kvasir.actor.Exit<Failure>) -> Result<(), Failure> => {
+            if a is .Shop { earned, lost, .. } { day.with { mut d => d = Day { earned, lost } } }
+            .Ok(())
+        } },
+        { move _m: Msg => () },
+        { sys: kvasir.actor.System<Actor, Msg, Failure> =>
+            let shop: kvasir.actor.Ref<ShopMsg> = sys.root()
+            for i in 0..customers.len() { let _ = sys.tell(shop, ShopMsg.Visit { customer: i, items: customers[i].clone() }) }
+            let _ = try std.tasks.sleep(open)
+            sys.shutdown()
+        })
+    day.into_inner()
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let day = provide { std.tasks.PoolTasks } { trade([[0, 1], [2], [1, 9]], std.time.millis(50)) }
+    std.sys.Stdio.eprintln("earned ${day.earned}, lost ${day.lost}")
+    0
+}

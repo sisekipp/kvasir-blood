@@ -27,7 +27,7 @@ fn handle_work(mut _c: Conn, move e: Event<Work, u64>, c: Context<Conn, Work, u6
                             if k == 1 { take_back(move c.tell(r, Work.Quit), l) }
                             for j in 5u64..8 { take_back(move c.tell(r, Work.Do(Job { id: j })), l) }
                         }
-                        .Err(e) => match move e { .LimitReached { state } | .Stopping { state } => { let _ = l.refused.fetch_add(1, .AcqRel); state.close(l) } }
+                        .Err(no) => match move no { .LimitReached { state } | .Stopping { state } => { let _ = l.refused.fetch_add(1, .AcqRel); state.close(l) } }
                     }
                 }
                 .Ok(.Continue)

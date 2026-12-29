@@ -1,0 +1,50 @@
+/// Actors next to other work, with a time limit for everything.
+namespace kvasir.examples.beside
+
+enum Msg { Line(str), StopAt(u64) }
+impl kvasir.actor.Protocol<Msg> for Msg { fn wrap(move m: Self) -> Msg { move m } }
+
+/// Counts the characters of `lines` in an actor while this thread goes on. Ends early after
+/// `limit`; also then the actor finishes properly, and `finish` still gets its state.
+fn count(lines: Vec<str>, limit: std.time.Duration) -> u64 needs { std.tasks.Tasks } {
+    let total = std.sync.Atomic.new(0u64)
+    let _ = try { with_timeout(limit) {
+        let _ = kvasir.actor.run_beside<u64, Msg, u64>(0u64, .{ workers: 2 },
+            { (mut n: u64, move e: kvasir.actor.Event<Msg, u64>, _c: kvasir.actor.Context<u64, Msg, u64>) -> Result<kvasir.actor.Next, u64> =>
+                match move e {
+                    .Message(m) => match move m {
+                        .Line(s) => { n += s.len(); .Ok(.Continue) }
+                        .StopAt(want) => if n >= want { .Ok(.Stop) } else { .Ok(.Continue) }
+                    }
+                    _ => .Ok(.Continue)
+                } },
+            { (move n: u64, _x: kvasir.actor.Exit<u64>) -> Result<(), u64> => { total.store(n, .Release); .Ok(()) } },
+            { move _m: Msg => () },
+            { sys: kvasir.actor.System<u64, Msg, u64> =>
+                let counter: kvasir.actor.Ref<Msg> = sys.root()
+                for s in lines { send(sys, counter, .Line(s.clone())) }
+                send(sys, counter, .StopAt(10))
+            })
+    } }
+    total.load(.Acquire)
+}
+
+/// `tell` never waits. When the mailbox is full the message comes back, and the sender decides what
+/// to do with it. This one tries again, which is fine outside of actors but would hold up a worker
+/// inside of one.
+fn send(sys: kvasir.actor.System<u64, Msg, u64>, to: kvasir.actor.Ref<Msg>, move m: Msg) needs { std.tasks.Tasks } {
+    let next: Msg = move m
+    while true {
+        match move sys.tell(to, move next) {
+            .Ok(_) | .Err(.Stopped { .. }) => { return }
+            .Err(.Full { msg }) => next = move msg
+        }
+        if (try std.tasks.sleep(std.time.millis(1))).is_err() { return }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let n = provide { std.tasks.PoolTasks } { count(["one", "two", "three"], std.time.millis(500)) }
+    std.sys.Stdio.eprintln("$n characters")
+    0
+}

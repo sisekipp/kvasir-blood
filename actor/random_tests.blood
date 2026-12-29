@@ -29,7 +29,7 @@ fn draw_step(mut t: std.Tape, mut next: (u64, u8), depth: u64, mut kids: Vec<u8>
     .Note(next.0)
 }
 
-@derive(Show) struct Told { full: bool, failed_while_stopping: bool, reused: bool, dropped: bool, limit: bool }
+@derive(Copy, Show) struct Told { full: bool, failed_while_stopping: bool, reused: bool, dropped: bool, limit: bool }
 
 /// Runs one random tree and answers what is wrong with its log, if anything.
 fn run_tree(mut t: std.Tape, mut told: Told) -> Option<str> needs { std.tasks.Tasks } {

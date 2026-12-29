@@ -14,7 +14,7 @@ fn read(a: std.sync.Atomic<u64>) -> u8 { a.load(.Acquire).to_u8() }
 
 /// The system lives outside of what `verify` holds, because it must not be dropped.
 struct Bench { sys: Mutex<Vec<System<Link, Cmd, u64>>>, tally: Tally }
-struct Real { bench: view Bench }
+@derive(Copy) struct Real { bench: view Bench }
 
 fn bench_new() -> Bench {
     Bench { sys: Mutex.new(first_system()), tally: Tally { told: zero(), done: zero(), dropped: zero(), born: [zero(), zero(), zero()], heard: [zero(), zero(), zero()] } }

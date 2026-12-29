@@ -1,0 +1,23 @@
+/// The diagram in `actor/README.md` comes from the phases of the model, which the code follows step
+/// by step. `checks/docs.py` compares the lines below with the document.
+namespace kvasir.actor
+
+test "the diagram shows the phases of the model" {
+    let lines = [
+        "stateDiagram-v2",
+        "    state Free",
+        "    state Running",
+        "    state Stopping",
+        "    state Closed",
+        "    state Restarting",
+        "    [*] --> Free",
+        "    Free --> Running : spawn",
+        "    Running --> Stopping : stop or failure",
+        "    Stopping --> Closed : discard messages, stop children",
+        "    Closed --> Free : all children ended, finish",
+        "    Restarting --> Running : restart, planned for supervision",
+    ]
+    let want: str = ""
+    for l in lines { want.push("$l\n") }
+    assert verify.render_enum_statechart<Life>("") == want
+}

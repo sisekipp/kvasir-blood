@@ -1,0 +1,32 @@
+/// The examples of the documentation do what it says.
+namespace kvasir.examples.account
+
+test "overdrawing ends the actor with the missing amount" (seed: u64) {
+    let _ = seed
+    let out = provide { std.tasks.Tasks.Deterministic } { serve([.Deposit(100), .Withdraw(30), .Withdraw(90), .Deposit(1)]) }
+    assert out.exit == kvasir.actor.Exit.Failed(Overdrawn { missing: 20 })
+}
+test "closing it is a normal end" (seed: u64) {
+    let _ = seed
+    let out = provide { std.tasks.Tasks.Deterministic } { serve([.Deposit(1), .Close]) }
+    assert out.exit == kvasir.actor.Exit.Stopped
+}
+
+namespace kvasir.examples.shop
+
+test "a failing cart does not disturb the others" (seed: u64) {
+    let _ = seed
+    let day = provide { std.tasks.Tasks.Deterministic } { trade([[0, 1], [2], [1, 9]], std.time.millis(50)) }
+    assert day == Day { earned: 125, lost: 1 }
+}
+
+namespace kvasir.examples.beside
+
+test "it stops when it has everything" (seed: u64) {
+    let _ = seed
+    assert provide { std.tasks.Tasks.Deterministic } { count(["one", "two", "three"], std.time.millis(500)) } == 11
+}
+test "the time limit ends it, and the count so far is kept" (seed: u64) {
+    let _ = seed
+    assert provide { std.tasks.Tasks.Deterministic } { count(["one"], std.time.millis(500)) } == 3
+}
