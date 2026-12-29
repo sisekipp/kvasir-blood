@@ -1,10 +1,11 @@
 # kvasir.actor
 
 Actors for [Blood](https://github.com/anomalyco/blood): each one owns a state, takes one message at a time, and ends before
-its parent does. This is the guide. [The design](../openspec/changes/archive/2026-12-29-actor-core/design.md) explains why it is built this way.
+its parent does. This is the guide. The designs of [the core](../openspec/changes/archive/2026-12-29-actor-core/design.md) and of
+[supervision](../openspec/changes/supervision/design.md) explain why it is built this way.
 
 [An actor](#an-actor) · [Several kinds](#several-kinds-of-actors) · [Sending](#sending) · [Life cycle](#life-cycle) ·
-[Failures](#failures-and-traps) · [Beside other work](#beside-other-work) · [Limits](#limits) · [Testing](#testing)
+[Failures](#failures-and-traps) · [Supervision](#supervision) · [Watching](#watching) · [Beside other work](#beside-other-work) · [Limits](#limits) · [Testing](#testing)
 
 ## Add it
 
@@ -168,20 +169,20 @@ stateDiagram-v2
 ```
 
 [`verify`](https://github.com/anomalyco/blood/tree/HEAD/pkg/verify) has checked these phases in every reachable state for a
-chain of three actors, and the code against them step by step. `Restarting` is not there yet; it comes with `supervision`.
+chain of three actors, and the code against them step by step.
 
-1. `.Started` is the first event of every actor, before any message.
-2. An actor ends when it returns `.Stop` or a failure, when its parent calls `c.stop(child.id())`, or when the system shuts
+1. `.Started` is the first event of every actor, before any message. After a restart it comes once more.
+2. An actor ends when it returns `.Stop`, when it fails and is not [supervised](#supervision), when its parent calls `c.stop(child.id())`, or when the system shuts
    down. It always finishes the message it is working on. The rest of its mailbox goes to `discard`.
 3. Its children end first, and theirs before them.
-4. `finish` gets its state and the reason. This happens exactly once, so it is the place to close what the actor owned.
+4. `finish` gets its last state and the reason. This happens exactly once, so it is the place to close what the actor owned.
 5. Its parent gets `.ChildEnded`, even with a full mailbox.
 
 An actor can only stop its own children. Stopping one that has already ended does nothing.
 
 ## Failures and traps
 
-A **typed failure** ends one actor and everything below it. Its siblings go on, and its parent learns the reason from
+A **typed failure** ends one actor and everything below it, unless you [decide otherwise](#supervision). Its siblings go on, and its parent learns the reason from
 `.ChildEnded`. If the root fails, `run` returns the reason.
 
 A **trap** is something else. An index out of bounds, an overflow, a division by zero or a broken `requires` ends the
@@ -201,6 +202,105 @@ fn price(item: u64) -> u64 fails { Failure } {
 
 [`checks/ends`](../checks/ends) has the same mistake both ways as two small programs.
 
+## Supervision
+
+With `run` and `run_beside` a failed actor ends. `run_supervised` takes two more closures, so that your application decides:
+
+```rust
+        { (a: Actor, _f: Failure, past: kvasir.actor.Past) -> kvasir.actor.Directive => decide(a, past) },
+        { (move a: Actor) -> Actor => renew(move a) },
+```
+
+**`decide`** looks at the state, the failure and how often the actor has failed lately, and answers with a `Directive`:
+
+| Answer | What happens |
+|---|---|
+| `.Stop` | The actor ends, and its parent learns the reason |
+| `.Restart { after }` | Its children end, `renew` exchanges its state, and after the delay it gets `.Started` again |
+| `.Resume` | It goes on with its next message, with the state as the handler left it |
+
+Each kind of actor can have its own rule. Here a link to a server is worth another try, and nothing else is:
+
+```rust
+fn decide(a: Actor, past: kvasir.actor.Past) -> kvasir.actor.Directive {
+    match a {
+        .Link { .. } => kvasir.actor.Backoff.new(std.time.millis(100), std.time.seconds(5), 5).next(past)
+        .Hub { .. } => .Stop
+    }
+}
+```
+
+`Backoff` waits longer after every failure and gives up after a number of failures in a row. An actor that has run for
+`Config.calm` without a failure starts counting from the beginning.
+
+**`renew`** owns the old state and returns the new one. If the old one has a connection, this is the place to close it, and the
+compiler refuses a program that forgets it:
+
+```rust
+fn renew(move a: Actor) -> Actor needs { Net } {
+    match move a {
+        .Link { conn } => { hang_up(move conn); .Link { conn: .None } }
+        .Hub { link } => .Hub { link }
+    }
+}
+```
+
+`renew` cannot fail. Opening the next connection can, so it belongs into the handler of `.Started`. If that fails, the actor has
+failed once more, and `decide` is asked again.
+
+What you can rely on:
+
+- **Address and mailbox stay.** Every `Ref` still works. Messages that wait are processed after the restart, in their order. Only
+  the message that failed is gone.
+- **The children are gone first.** All of them have ended before `renew` is called, and the new state hears nothing of them.
+- **Waiting costs no thread.** The actor accepts messages meanwhile, until its mailbox is full.
+- **Stopping wins.** An actor that is told to stop is not started again, and does not wait for its delay. `decide` is not asked
+  if it fails while it is stopping.
+
+> [!CAUTION]
+> Use `.Resume` only if the handler checks before it changes anything. Otherwise the actor goes on with a state that is half
+> changed. And prefer `Backoff` to `.Restart { after: 0 }`, which can fail forever.
+
+### Passing a failure on
+
+A parent that cannot go on without its child fails as well. Then `decide` is asked for the parent:
+
+```rust
+            // The link has given up, and without it the hub is useless. So it fails as well, and
+            // `decide` is asked once more, now for the hub.
+            .ChildEnded { exit: .Failed(_), .. } => { return .Err(.NoLink) }
+```
+
+The whole program is [`examples/link.blood`](../examples/link.blood). It loses its connection, finds the server unreachable
+twice, and then sends the lines that have waited:
+
+```sh
+$ blood run kvasir.examples.link.main
+1 ms: open 1
+1 ms: line 0
+51 ms: line 1
+101 ms: lost
+101 ms: close 1
+202 ms: unreachable
+402 ms: unreachable
+802 ms: open 4
+802 ms: line 3
+802 ms: line 4
+1252 ms: close 4
+3 restarts
+```
+
+## Watching
+
+An actor hears about its own children without asking. `c.watch(id)` asks for news about any other actor. When that one has
+ended, the watcher gets `.WatchedEnded { id }`, exactly once and even with a full mailbox. If it had already ended, the news
+comes at once.
+
+It does not say why the actor has ended. Only the parent learns that. A restart is not an end, so nobody hears of it.
+
+`c.unwatch(id)` takes it back, and afterwards no news arrives about this actor. An actor that is restarted no longer watches
+anybody. If it should, let it ask again when it gets `.Started`.
+
 ## Beside other work
 
 The last closure of `run_beside` runs in the calling thread. There you can send, wait for something else, or call
@@ -218,6 +318,7 @@ message, and every state reaches `finish` before the cancelled work ends.
 | `max_actors` | 1,024 | Living at the same time. The places are reserved at the start |
 | `mailbox` | 1,024 | Messages that wait for one actor |
 | `budget` | 16 | Messages an actor may process before it is somebody else's turn |
+| `calm` | 10 s | After this time without a failure, an actor's failures are counted from the beginning |
 
 `blood check` refuses a value that makes no sense, such as zero workers.
 
@@ -226,7 +327,7 @@ system stands still. Do slow work beside the actors, and send the result.
 
 ## Testing
 
-The three closures have only the effects that you give them, so a test can replace every service. It has to be a
+The closures have only the effects that you give them, so a test can replace every service. It has to be a
 `shareable service`, because handlers run on several threads. With `Tasks.Deterministic`, each seed is another order of
 events, and a failure can be repeated exactly:
 
@@ -237,6 +338,9 @@ test "closing it is a normal end" (seed: u64) {
     assert out.exit == kvasir.actor.Exit.Stopped
 }
 ```
+
+Delays cost no time in a test. Add `std.tasks.SimClock`, and a pause of an hour is over at once, at exactly the right moment.
+[`examples/examples_tests.blood`](../examples/examples_tests.blood) checks every line of the output above that way.
 
 > [!NOTE]
 > Do not call `dbg` in such a test. It moves the test out of Blood's virtual machine, where tasks do not take turns, and

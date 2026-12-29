@@ -21,7 +21,8 @@ Blood is good at: ownership, effects and structured concurrency.
 - **Actors can own things.** A connection or an open file can be part of an actor or a message, and Blood's compiler refuses
   a program that forgets to release it.
 - **No actor is left behind.** A system returns when its last actor has stopped, and children always stop before their parent.
-- **Failures are typed.** One actor fails and the others go on.
+- **Failures are typed, and you decide what follows.** Stop the actor, go on, or start it again at once or after a delay. Its
+  address and its waiting messages stay.
 - **The rules are checked by a machine.** Kvasir's protocols are explored completely with Blood's own
   [`verify`](https://github.com/anomalyco/blood/tree/HEAD/pkg/verify), before and after they are written.
 
@@ -61,7 +62,7 @@ blood run kvasir.examples.account.main
 |---|---|---|
 | **Són** | | |
 | [`actor-core`](openspec/changes/archive/2026-12-29-actor-core/proposal.md) | [Spawn, tell, mailboxes, life cycle](actor/README.md) | Works |
-| [`supervision`](openspec/changes/supervision/proposal.md) | Restart, delays, watching other actors | Proposed |
+| [`supervision`](openspec/changes/supervision/proposal.md) | [Restart, delays](actor/README.md#supervision), [watching other actors](actor/README.md#watching) | Works |
 | `ask-pattern` | Questions with a time limit | Planned |
 | `testkit` | Deterministic tests for your actors | Planned |
 | **Óðrerir** | Streams, persistence | Later |
@@ -75,16 +76,21 @@ Measured on 4 virtual Xeon cores at 2.1 GHz with Blood 0.0.26 and Java 21. Throu
 ping-pong. Memory is for a million idle actors with 16 bytes of state each.
 
 **What the chart leaves out.** After its first message an actor takes about 300 bytes, against 844 in Pekko. When a hundred
-actors flood a single one, four workers are slower than one: 3.8 against 9.5 million messages per second. The same is true for
-an actor that starts very many children. [The design](openspec/changes/archive/2026-12-29-actor-core/design.md) has all numbers, and
-[`bench`](bench/main.blood) the program.
+actors flood a single one, four workers are slower than one: 4.1 against 9 million messages per second. The same is true for
+an actor that starts very many children.
+
+**Restarts.** One worker manages 2.7 million restarts per second. When 100,000 delays end at the same moment, all of these actors
+are running again after about 0.2 seconds. Supervision costs nothing measurable as long as nobody fails.
+
+The designs of [the core](openspec/changes/archive/2026-12-29-actor-core/design.md) and of
+[supervision](openspec/changes/supervision/design.md#9-performance) have all numbers, and [`bench`](bench/main.blood) is the program.
 
 ## How it is tested
 
-Blood's [`verify`](https://github.com/anomalyco/blood/tree/HEAD/pkg/verify) explores every reachable state of three models, the
-life cycle, the delivery of messages and the scheduler, and checks the code against the first one in 34,216 steps. Calls from several threads at once
-have to fit some order. Random trees of actors run on many seeds, on real threads and under fuzzing. This found four mistakes
-that ordinary tests had missed. They are described in the design.
+Blood's [`verify`](https://github.com/anomalyco/blood/tree/HEAD/pkg/verify) explores every reachable state of three models,
+up to 403,187 of them: the life cycle, the scheduler and watching. It checks the code against the first one in 82,085 steps.
+Calls from several threads at once have to fit some order. Random trees of actors run on many seeds, on real threads and under
+fuzzing. In the core this found four mistakes that ordinary tests had missed. They are described in its design.
 
 ## What it will not do
 
