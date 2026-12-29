@@ -45,6 +45,26 @@ The programs did not cover the implementation of subtree stops, child notificati
 
 *Different from Pekko:* a Pekko `ActorSystem` runs in the background until it is terminated. Here `run` blocks, and a caller that wants to do something else forks it in a scope of its own.
 
+### 1a. Each worker has its own queue of ready actors
+
+When a handler wakes another actor, that actor goes to the end of the running worker's own queue. A shared queue takes messages from outside, the overflow of long local queues, and work for workers that are waiting. Every 61st turn a worker looks at the shared queue first, so that nothing starves there.
+
+Measured on 4 virtual Xeon cores at 2.1 GHz with `--opt 3`; two further runs of the 4-worker cases differed by at most 15%:
+
+| Messages per second | 1 worker | 4 workers |
+| --- | --- | --- |
+| Task and channel per actor, 100 pairs playing ping-pong | - | 0.7 million (whole pool) |
+| Workers with one shared queue, 1,000 pairs | 6.4 million | 1.4 million |
+| Workers with one queue each and fixed actors, 1,000 pairs | 6.3 million | 4.0 million |
+| **Workers with a local queue first, 1,000 pairs** | **11.5 million** | **25 million** |
+| Local queue first, 100 actors flooding a single one | 31 million | 9 million |
+
+A single shared queue gets slower with every worker, so this is part of the design from the start and not a later optimisation. The last row is the known weak spot: one very busy actor does not get faster with more workers, because all senders meet at its lock. An idle actor with a small state takes 72 bytes.
+
+The measured programs had no mailbox limit, no generations and no hierarchy, so the real implementation will be slower. Proposed targets on the same machine, checked with `blood bench`: at least 5 million messages per second with one worker and 15 million with four in the 1,000-pair case, and at most 256 bytes per idle actor with a small state.
+
+*Alternative: work stealing between local queues.* It needs a lock-free deque, or a lock per queue. Handing work over when another worker waits comes first; stealing follows only if benchmarks show idle workers.
+
 ### 2. One actor type and one message type per system, with typed references on top
 
 A system is generic over the application's state type `A`, message type `M` and failure type `F`. With several kinds of actors, `A` and `M` are enums. A `Ref<P, M>` accepts only the protocol `P` of its actor and carries a non-capturing function that wraps `P` into `M`:
@@ -52,6 +72,8 @@ A system is generic over the application's state type `A`, message type `M` and 
 ```blood
 enum Msg { Cart(CartMsg), Payment(PaymentMsg) }
 ```
+
+The enum costs little. With one worker, 16 more message kinds made no measurable difference (84 ns per message), and growing the largest message from 16 to 256 bytes cost about 10 to 15% (92 to 100 ns). Memory matters more: every slot is as large as the largest state, so rare large states and messages belong in a `Box`. The documentation says so.
 
 *Alternative: one system per actor type.* Fully typed, but actors of different kinds could not share a hierarchy. *Alternative: erase types with `Unsafe`.* Rejected, because it gives up the checks that make Blood attractive here.
 
@@ -91,6 +113,19 @@ Messages and states must be `Portable` and `Storable`, but may be `linear` (`?Di
 2. When the last child has ended, the state goes to `finish`, its slot is freed and its parent gets `ChildEnded`.
 
 A failure takes the same path with a different `Exit`. Shutdown is a stop of the root. When the surrounding scope is cancelled, waiting workers wake up and the thread that called `run` completes the stop protocol before returning, since cancelled channels can no longer schedule it.
+
+### 6a. Prepared for supervision
+
+A failed actor goes through one decision point after its children have ended and before its slot is freed. In this change the decision is always "stop". `supervision` adds "restart", which replaces the state and keeps the slot, the generation and the mailbox, so existing references stay valid as in Pekko.
+
+This was measured too: 1 million restarts in 2 million messages lost no message. With one worker they cost about 3% throughput, with four about half when every second message failed, and nothing measurable when one in 1,000 failed.
+
+| Kind of error | Who notices | What can continue |
+| --- | --- | --- |
+| Typed failure (`fails`) | Kvasir | Restart in place, other actors are not affected |
+| Trap: index, overflow, division by zero, broken contract | Nobody inside the process | A second process can start the program again. This took about 1 ms for a tiny program, and all state in memory is lost |
+
+A trap can often be turned into a typed failure: `get_cloned` instead of `v[i]`, `checked_div` instead of `/`. A test confirmed both. The documentation shows this for data from outside. A watcher process needs the right to start processes, so it would be a separate package and is left to `supervision`.
 
 ### 7. A fixed table with generations
 
@@ -139,6 +174,7 @@ Left out: `Unsafe` and FFI, because nothing here needs them. A `@derive` that ge
 ## Risks / Trade-offs
 
 - [A handler that blocks occupies a worker, and enough of them stall the system] → The documentation says so. The number of workers is configurable, and slow work belongs in the caller's own tasks, which report back through a reference.
+- [A handler that blocks also holds up the actors in its worker's local queue] → Hand local work over when other workers wait, and cover this case with a test.
 - [A trap in any handler ends the process, so Kvasir cannot offer Erlang-style "let it crash" for defects] → The specs state it, and `supervision` will only cover typed failures. Handlers should use checked operations on untrusted input.
 - [The application-wide enums become unwieldy] → Accepted for now. To be reviewed with the first real example, before the API is called stable.
 - [Linear types make signatures and small examples heavier] → The documentation starts with ordinary messages and shows linear ones second.

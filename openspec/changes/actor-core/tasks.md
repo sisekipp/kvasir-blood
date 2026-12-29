@@ -8,10 +8,11 @@
 ## 2. Protocol models
 
 - [ ] 2.1 Model the lifecycle (spawn, stop, fail, two-phase stop with three generations) and verify by exhaustive exploration that children end before parents and that every parent is notified exactly once
-- [ ] 2.2 Model mailbox and scheduling with two senders and two workers, and verify order per sender, one message at a time and no lost wake-up
-- [ ] 2.3 Verify as liveness properties that a stop request always leads to the end of the run, and that an accepted message is processed or discarded, if every handler returns
-- [ ] 2.4 Plant at least one mistake per property (lost wake-up, slot reuse without a new generation, parent ends first) and verify with `assert_all_break` that the models catch each one
-- [ ] 2.5 Derive the lifecycle's state diagram with `verify.Statechart` and verify that the documentation matches it
+- [ ] 2.2 Add the decision point for failures to the lifecycle model, including a restart that keeps the mailbox, and verify that no queued message is lost or processed twice
+- [ ] 2.3 Model mailbox and scheduling with two senders and two workers, and verify order per sender, one message at a time and no lost wake-up
+- [ ] 2.4 Verify as liveness properties that a stop request always leads to the end of the run, and that an accepted message is processed or discarded, if every handler returns
+- [ ] 2.5 Plant at least one mistake per property (lost wake-up, slot reuse without a new generation, parent ends first) and verify with `assert_all_break` that the models catch each one
+- [ ] 2.6 Derive the lifecycle's state diagram with `verify.Statechart` and verify that the documentation matches it
 
 ## 3. References and mailboxes
 
@@ -24,9 +25,11 @@
 ## 4. Running actors
 
 - [ ] 4.1 Implement `run` with refined limits, the worker loop and the closures `handle`, `finish` and `discard`, and verify with seeded deterministic tests that one actor processes its messages in order and one at a time, and that a limit of zero is refused by `blood check`
-- [ ] 4.2 Implement the message budget and verify with one worker that a busy actor does not starve another
-- [ ] 4.3 Verify that a handler's effects come from the caller, by replacing a service in a test
-- [ ] 4.4 Document how to define actors, messages and the handler, with a runnable example
+- [ ] 4.2 Implement the local queues with overflow and handover, and verify that no ready actor is lost and that a blocking handler does not hold up others while a worker is free
+- [ ] 4.3 Implement the message budget and verify with one worker that a busy actor does not starve another
+- [ ] 4.4 Add benchmarks for ping-pong, flooding, spawning and idle memory, and verify the targets in `design.md`
+- [ ] 4.5 Verify that a handler's effects come from the caller, by replacing a service in a test
+- [ ] 4.6 Document how to define actors, messages and the handler, with a runnable example and the advice to box large states and messages
 
 ## 5. Lifecycle
 
@@ -35,7 +38,7 @@
 - [ ] 5.3 Implement typed failures and `ChildEnded`, and verify that siblings go on, that the reason arrives with a full mailbox, and that a failure in `finish` still ends the actor
 - [ ] 5.4 Verify with a `linear` state and `linear` messages that each one reaches `finish` or `discard` exactly once on stop, failure and shutdown
 - [ ] 5.5 Implement the run's result, and verify the exit of the root and the number of discarded messages
-- [ ] 5.6 Document the lifecycle, including that a trap ends the process, and verify that exit with a small program
+- [ ] 5.6 Document the lifecycle, including that a trap ends the process and how to turn likely traps into typed failures, and verify both with small programs
 
 ## 6. Shutdown
 
@@ -49,6 +52,6 @@
 - [ ] 7.2 Record concurrent `tell`, `spawn` and stop calls on real threads and verify the histories with `Spec.linearizable`
 - [ ] 7.3 Run random actor trees and message sequences with `verify.property`, and verify with `ReachTracker` that full mailboxes, failures during a stop and slot reuse all occur
 - [ ] 7.4 Verify that a seed sweep, a 60-second `--fuzz` run and the `--tsan`, `--asan` and `--release` runs pass, and keep the replay token of every failure found as a regression test
-- [ ] 7.5 Run 10,000 idle actors on four real workers, verify that each still answers and that nothing stays on the heap, and record time and memory with `blood bench` and `blood profile`
+- [ ] 7.5 Run 10,000 idle actors on four real workers, verify that each still answers and that nothing stays on the heap, and verify that the targets in `design.md` still hold with limits, generations and hierarchy in place
 - [ ] 7.6 Compare the tests with every scenario in the three specs and verify that none is missing
 - [ ] 7.7 Verify that `blood check`, `blood lint` and `blood test` pass for the whole package

@@ -19,7 +19,7 @@ The concepts come from Apache Pekko: [actors](https://github.com/apache/pekko/bl
 **Out of scope**
 
 - Request and reply with a timeout (`ask-pattern`)
-- Restart and escalation, and watching actors other than one's own children (`supervision`)
+- Restart and escalation, and watching actors other than one's own children (`supervision`, planned as the next change; the design already prepares for it)
 - A public test toolkit (`testkit`); this change only contains its own tests
 - Timers, message stashing, priority mailboxes, routers and actor discovery
 - Persistence, remoting, cluster and streams
