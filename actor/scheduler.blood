@@ -121,12 +121,12 @@ priv fn sleep(s: Scheduler, mut h: Hunt) -> Woken {
         }
         let t = s.tokens.recv_timeout(WATCH_NS)
         match t {
-            .Ok(_) => { hand_over_watch(s); return .Token }
+            .Ok(_) => { s.watch.store(false, .SeqCst); return .Token }
             .Err(e) => if e is .Closed { s.watch.store(false, .SeqCst); return .Closed }
         }
         if anywhere(s, mut h) is .Some(i) {
             get_up(s, mut h)
-            hand_over_watch(s)
+            s.watch.store(false, .SeqCst)
             return .Found(i)
         }
         // Everybody may be asleep now. Then the watch ends, and the loop checks that again after
@@ -135,20 +135,18 @@ priv fn sleep(s: Scheduler, mut h: Hunt) -> Woken {
     }
 }
 
-/// The watch has something else to do. Another sleeper looks around and takes it over.
-priv fn hand_over_watch(s: Scheduler) {
-    s.watch.store(false, .SeqCst)
-    wake_one(s)
-}
-
 /// Ends the sleep of a worker that has found an actor itself: takes back its count, or the token
 /// that somebody has sent for it. It must not wait for that token, because another sleeper may take
 /// it, and then the actor it has found would never run.
+///
+/// Afterwards it counts as searching, so that `found` wakes somebody if there is more. A push may
+/// have left that to this worker's last search.
 priv fn get_up(s: Scheduler, mut h: Hunt) {
     while true {
-        if claim(s.idle.value) { return }
-        if s.tokens.try_recv() is .Ok(_) { h.searching = true; return }
+        if claim(s.idle.value) { let _ = s.searching.value.fetch_add(1, .SeqCst); break }
+        if s.tokens.try_recv() is .Ok(_) { break }
     }
+    h.searching = true
 }
 
 priv fn stop_search(s: Scheduler, mut h: Hunt) {

@@ -1,0 +1,117 @@
+/// The scenarios of `specs/actor-messaging`, under the deterministic scheduler. Every test runs
+/// with several seeds, and each seed is another interleaving.
+namespace kvasir.actor
+
+test "messaging: a reference in a message can be used" (seed: u64) {
+    let l = lab_new()
+    let out = provide { std.tasks.Tasks.Deterministic } {
+        play(l, .{ workers: 2 }, [.Spawn { name: 1, then: [] }, .Spawn { name: 2, then: [] }]) { sys =>
+            settle()
+            // 2 learns about 1 only through this message.
+            let _ = sys.tell(ref_of(l, 2), Do.Meet(ref_of(l, 1)))
+            let _ = sys.tell(ref_of(l, 2), Do.ToFriend(.Note(7)))
+            settle()
+            sys.shutdown()
+        }
+    }
+    assert out.exit == Exit.Shutdown
+    assert times(lab_close(move l), .Note(1, 7)) == 1
+}
+
+test "messaging: a send does not wait for a busy recipient" (seed: u64) {
+    let l = lab_new()
+    let _ = provide { std.tasks.Tasks.Deterministic } {
+        play(l, .{ workers: 2 }, [.Spawn { name: 1, then: [.Wait(1), .Note(1)] }, .Kid { name: 1, msg: .Note(2) }, .Note(3)]) { sys =>
+            settle()
+            // The root has sent and gone on while its child still waits.
+            expect(l, seen(l, .Note(0, 3)) && !seen(l, .Note(1, 1)))
+            open(l, 1)
+            settle()
+            sys.shutdown()
+        }
+    }
+    assert before(lab_close(move l), .Note(1, 1), .Note(1, 2))
+}
+
+test "messaging: full and stopped give the message back" (seed: u64) {
+    let l = lab_new()
+    let out = provide { std.tasks.Tasks.Deterministic } {
+        play(l, .{ workers: 2, mailbox: 2 }, [.Spawn { name: 1, then: [] }]) { sys =>
+            settle()
+            let kid = ref_of(l, 1)
+            let _ = sys.tell(kid, Do.Wait(1))
+            settle()
+            for k in 1u64..5 { log_refusal(l, 1, sys.tell(kid, Do.Note(k))) }
+            open(l, 1)
+            settle()
+            let _ = sys.tell(kid, Do.Halt)
+            settle()
+            log_refusal(l, 1, sys.tell(kid, Do.Note(9)))
+            sys.shutdown()
+        }
+    }
+    let log = lab_close(move l)
+    assert before(log, .Note(1, 1), .Note(1, 2))
+    assert times(log, .Full(1, 3)) == 1 && times(log, .Full(1, 4)) == 1
+    assert times(log, .Note(1, 3)) == 0 && times(log, .Note(1, 4)) == 0
+    assert times(log, .Stopped(1, 9)) == 1
+    assert out.discarded == 0
+}
+
+test "messaging: an old reference does not reach the actor that took the place" (seed: u64) {
+    let l = lab_new()
+    let _ = provide { std.tasks.Tasks.Deterministic } {
+        play(l, .{ workers: 2, max_actors: 2 }, [.Spawn { name: 1, then: [.Halt] }]) { sys =>
+            settle()
+            let old = ref_of(l, 1)
+            let root: Ref<Do> = sys.root()
+            let _ = sys.tell(root, Do.Spawn { name: 2, then: [] })
+            settle()
+            let new = ref_of(l, 2)
+            expect(l, old.to.slot == new.to.slot && old != new)
+            log_refusal(l, 1, sys.tell(old, Do.Note(5)))
+            settle()
+            sys.shutdown()
+        }
+    }
+    let log = lab_close(move l)
+    assert times(log, .Stopped(1, 5)) == 1 && times(log, .Note(2, 5)) == 0
+}
+
+test "messaging: a failure discards the rest, once each and counted" (seed: u64) {
+    let l = lab_new()
+    let out = provide { std.tasks.Tasks.Deterministic } {
+        play(l, .{ workers: 2 }, [.Spawn { name: 1, then: [] }]) { sys =>
+            settle()
+            let kid = ref_of(l, 1)
+            let _ = sys.tell(kid, Do.Wait(1))
+            for d in [Do.Fail(8), Do.Note(1), Do.Note(2)] { let _ = sys.tell(kid, d.clone()) }
+            open(l, 1)
+            settle()
+            sys.shutdown()
+        }
+    }
+    let log = lab_close(move l)
+    assert before(log, .Dropped(1), .Dropped(2))
+    assert times(log, .Note(1, 1)) == 0 && times(log, .Note(1, 2)) == 0
+    assert times(log, .Ended(1, .Failed(8))) == 1
+    assert out.discarded == 2
+}
+
+test "messaging: the order of one sender is kept" (seed: u64) {
+    let l = lab_new()
+    let _ = provide { std.tasks.Tasks.Deterministic } {
+        play(l, .{ workers: 3 }, [.Spawn { name: 9, then: [] }, .Spawn { name: 1, then: [] }, .Spawn { name: 2, then: [] }]) { sys =>
+            settle()
+            let to = ref_of(l, 9)
+            for (who, base) in [(1u8, 0u64), (2u8, 3u64)] {
+                let _ = sys.tell(ref_of(l, who), Do.Meet(to))
+                for k in 1u64..4 { let _ = sys.tell(ref_of(l, who), Do.ToFriend(.Note(base + k))) }
+            }
+            settle()
+            sys.shutdown()
+        }
+    }
+    let log = lab_close(move l)
+    for k in [1u64, 2, 4, 5] { assert before(log, .Note(9, k), .Note(9, k + 1)) }
+}

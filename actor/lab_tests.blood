@@ -1,0 +1,129 @@
+/// A small application for the tests. Its actors do what a message tells them, and everything that
+/// happens is written to a log.
+namespace kvasir.actor
+
+enum Do {
+    Note(u64),
+    /// Several steps in one message.
+    All(Vec<Do>),
+    /// Starts a child and sends it these messages at once.
+    Spawn { name: u8, then: Vec<Do> },
+    /// Sends a message to the child with this name.
+    Kid { name: u8, msg: Do },
+    StopKid(u8),
+    /// Tries to stop any actor.
+    StopId(Id),
+    /// Remembers an address, sends to it.
+    Meet(Ref<Do>),
+    ToFriend(Do),
+    /// Gives the friend the address of a child.
+    Introduce(u8),
+    Halt,
+    Fail(u64),
+    Shutdown,
+    /// Waits until the gate of the lab is at least this high.
+    Wait(u64),
+    /// Like `Spawn`, but the child's `finish` fails.
+    SpawnBroken { name: u8 },
+}
+impl Protocol<Do> for Do { fn wrap(move d: Self) -> Do { move d } }
+
+struct Node { name: u8, kids: Vec<(u8, Ref<Do>)>, friend: Option<Ref<Do>>, broken: bool }
+fn node(name: u8) -> Node { Node { name, kids: [], friend: .None, broken: false } }
+
+@derive(Copy, Eq, Show)
+enum Seen {
+    Started(u8), Note(u8, u64), Ended(u8, Exit<u64>), Finished(u8, Exit<u64>), Dropped(u64),
+    Full(u8, u64), Stopped(u8, u64), Limit(u8), Stopping(u8), Stranger(u8),
+}
+
+struct Lab { log: Mutex<Vec<Seen>>, gate: std.sync.Atomic<u64>, ids: Mutex<Vec<(u8, Ref<Do>)>>, wrong: std.sync.Atomic<u64> }
+fn lab_new() -> Lab { Lab { log: Mutex.new([]), gate: std.sync.Atomic.new(0u64), ids: Mutex.new([]), wrong: std.sync.Atomic.new(0u64) } }
+/// The log, if everything that `expect` was told was true.
+fn lab_close(move l: Lab) -> Vec<Seen> needs { std.test.Asserts } {
+    assert l.wrong.load(.Acquire) == 0
+    let Lab { log, ids, .. } = move l
+    let _ = ids.into_inner()
+    log.into_inner()
+}
+fn see(l: Lab, s: Seen) { l.log.with { mut v => v.push(s) } }
+fn seen(l: Lab, s: Seen) -> bool { l.log.with { mut v => v.contains(s) } }
+/// `assert` for code beside the actors, where the test's own service is not available.
+fn expect(l: Lab, ok: bool) { if !ok { let _ = l.wrong.fetch_add(1, .AcqRel) } }
+fn open(l: Lab, to: u64) { l.gate.store(to, .Release) }
+/// The address of the last actor that was started under this name.
+fn ref_of(l: Lab, name: u8) -> Ref<Do> {
+    let got = l.ids.with { mut v => let r: Option<Ref<Do>> = .None; for (n, x) in v { if n == name { r = .Some(x) } }; r }
+    let .Some(r) = got else { return Ref<Do> { to: Id { slot: 0, gen: 0 } } }
+    r
+}
+
+fn payload(d: Do) -> u64 { match d { .Note(k) | .Fail(k) | .Wait(k) => k, _ => 0 } }
+fn log_refusal(l: Lab, name: u8, r: Result<(), Refused<Do>>) {
+    match r { .Ok(_) => {}, .Err(e) => match e { .Full { msg } => see(l, .Full(name, payload(msg))), .Stopped { msg } => see(l, .Stopped(name, payload(msg))) } }
+}
+
+fn perform(mut n: Node, d: Do, c: Context<Node, Do, u64>, l: Lab) -> Result<Next, u64> needs { std.tasks.Tasks } {
+    match d {
+        .Note(k) => see(l, .Note(n.name, k))
+        .All(steps) => for s in steps {
+            match perform(mut n, s, c, l) { .Ok(x) => if x == Next.Stop { return .Ok(.Stop) }, .Err(f) => { return .Err(f) } }
+        }
+        .Spawn { name, then } => start_kid(mut n, node(name), then, c, l)
+        .SpawnBroken { name } => start_kid(mut n, Node { broken: true, ..node(name) }, [], c, l)
+        .Kid { name, msg } => for (k, r) in n.kids { if k == name { log_refusal(l, name, c.tell(r, msg.clone())) } }
+        .StopKid(name) => for (k, r) in n.kids { if k == name && c.stop(r.id()).is_err() { see(l, .Stranger(name)) } }
+        .StopId(id) => if c.stop(id).is_err() { see(l, .Stranger(n.name)) }
+        .Meet(r) => n.friend = .Some(r)
+        .ToFriend(msg) => if n.friend is .Some(r) { log_refusal(l, n.name, c.tell(r, msg.clone())) }
+        .Introduce(name) => if n.friend is .Some(f) { for (k, r) in n.kids { if k == name { log_refusal(l, name, c.tell(f, Do.Meet(r))) } } }
+        .Halt => { return .Ok(.Stop) }
+        .Fail(k) => { return .Err(k) }
+        .Shutdown => c.shutdown()
+        .Wait(k) => while l.gate.load(.Acquire) < k { if (try std.tasks.sleep(std.time.millis(1))).is_err() { break } }
+    }
+    .Ok(.Continue)
+}
+
+fn start_kid(mut n: Node, kid: Node, then: Vec<Do>, c: Context<Node, Do, u64>, l: Lab) {
+    let name = kid.name
+    let got: Result<Ref<Do>, SpawnRefused<Node>> = c.spawn(kid.clone())
+    match got {
+        .Ok(r) => {
+            n.kids.push((name, r))
+            l.ids.with { mut v => v.push((name, r)) }
+            for m in then { log_refusal(l, name, c.tell(r, m.clone())) }
+        }
+        .Err(e) => match e { .LimitReached { state } => see(l, .Limit(state.name)), .Stopping { state } => see(l, .Stopping(state.name)) }
+    }
+}
+
+/// Runs a system whose root, number 0, gets `script`. `beside` runs next to it.
+fn play(l: Lab, config: Config, script: Vec<Do>, beside: (System<Node, Do, u64>) -> ()) -> Outcome<u64> needs { std.tasks.Tasks } {
+    run_beside<Node, Do, u64>(node(0), config,
+        { (mut n: Node, move e: Event<Do, u64>, c: Context<Node, Do, u64>) -> Result<Next, u64> =>
+            match move e {
+                .Started => { see(l, .Started(n.name)); .Ok(.Continue) }
+                .Message(d) => perform(mut n, d, c, l)
+                .ChildEnded { child, exit } => {
+                    for (k, r) in n.kids { if r.id() == child { see(l, .Ended(k, exit)) } }
+                    n.kids.retain { x => x.1.id() != child }
+                    .Ok(.Continue)
+                }
+            } },
+        { (move n: Node, x: Exit<u64>) -> Result<(), u64> => see(l, .Finished(n.name, x)); if n.broken { .Err(99) } else { .Ok(()) } },
+        { move d: Do => see(l, .Dropped(payload(d))) },
+        { sys: System<Node, Do, u64> =>
+            let root: Ref<Do> = sys.root()
+            for d in script { log_refusal(l, 0, sys.tell(root, d.clone())) }
+            beside(sys)
+        })
+}
+
+/// Lets everything else happen first. The clock of the deterministic scheduler only moves when all
+/// tasks wait.
+fn settle() needs { std.tasks.Tasks } { let _ = try std.tasks.sleep(std.time.millis(50)) }
+
+fn index_of(log: Vec<Seen>, s: Seen) -> u64 { for i in 0..log.len() { if log[i] == s { return i } }; 1000000 }
+fn times(log: Vec<Seen>, s: Seen) -> u64 { let n: u64 = 0; for x in log { if x == s { n += 1 } }; n }
+fn before(log: Vec<Seen>, a: Seen, b: Seen) -> bool { times(log, a) == 1 && times(log, b) == 1 && index_of(log, a) < index_of(log, b) }

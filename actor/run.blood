@@ -15,7 +15,7 @@ pub fn run<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable
     discard: (move M) -> (),
 ) -> Outcome<F> needs { std.tasks.Tasks } {
     let sys = system_new<A, M, F>(move root, config)
-    crew(sys, handle, finish, discard)
+    crew(sys, 0, handle, finish, discard, { _sys: System<A, M, F> => () })
     wind_up(sys, handle, finish, discard)
     system_close(move sys)
 }
@@ -30,27 +30,28 @@ pub fn run_beside<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.P
     beside: (System<A, M, F>) -> (),
 ) -> Outcome<F> needs { std.tasks.Tasks } {
     let sys = system_new<A, M, F>(move root, config)
-    scope {
-        let aside = fork { beside(sys) }
-        crew(sys, handle, finish, discard)
-        aside.join_ok()
-    }
+    crew(sys, 0, handle, finish, discard, beside)
     wind_up(sys, handle, finish, discard)
     system_close(move sys)
 }
 
-/// Runs all workers and waits for them.
+/// Starts the workers from `me` on, calls `beside` in the caller's thread and waits for all of them.
+///
+/// This is a recursion with one scope for each worker, because Blood 0.0.26 refuses to call a
+/// closure after a loop that forks.
 priv fn crew<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(
-    sys: System<A, M, F>,
+    sys: System<A, M, F>, me: u64,
     handle: (mut A, move Event<M, F>, Context<A, M, F>) -> Result<Next, F>,
     finish: (move A, Exit<F>) -> Result<(), F>,
     discard: (move M) -> (),
+    beside: (System<A, M, F>) -> (),
 ) needs { std.tasks.Tasks } {
-    scope { {
-        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
-        for me in 0..sys.config.workers { tasks.push_linear(fork { work(sys, me, handle, finish, discard) }) }
-        tasks.drain_with() { move t => t.join_ok() }
-    } }
+    if me == sys.config.workers { return beside(sys) }
+    scope {
+        let worker = fork { work(sys, me, handle, finish, discard) }
+        crew(sys, me + 1, handle, finish, discard, beside)
+        worker.join_ok()
+    }
 }
 
 /// Ends the actors that are left after a cancellation took the workers away.

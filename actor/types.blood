@@ -41,7 +41,7 @@ pub fn Ref.id<P: ?Discard>(r: Ref<P>) -> Id { r.to }
 pub enum Next { Continue, Stop }
 
 /// Why an actor ended.
-@derive(Eq, Show)
+@derive(Copy, Eq, Show)
 pub enum Exit<F> {
     /// It stopped itself, or its parent stopped it.
     Stopped,

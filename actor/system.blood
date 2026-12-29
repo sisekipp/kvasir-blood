@@ -77,8 +77,9 @@ priv fn work<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portab
         if std.tasks.scope_cancelled() { sys.shutdown() }
         match next_actor(sys.ready, mut hunt) {
             .Some(i) => take_turn(sys, me, i, handle, finish, discard)
-            // Without a shutdown the scope was cancelled just now, and there is one more round.
-            .None => if sys.shutting.load(.Acquire) { return }
+            // The root has ended, or the scope was cancelled. After the first time there is one more
+            // round, for the actors that the shutdown has woken.
+            .None => { if sys.shutting.load(.Acquire) { return }; sys.shutdown() }
         }
     }
 }
