@@ -68,7 +68,8 @@ blood run kvasir.examples.account.main
 | [`actor-core`](openspec/changes/archive/2026-12-29-actor-core/proposal.md) | [Spawn, tell, mailboxes, life cycle](actor/README.md) | Works |
 | [`supervision`](openspec/changes/archive/2026-12-29-supervision/proposal.md) | [Restart, delays](actor/README.md#supervision), [watching other actors](actor/README.md#watching) | Works |
 | [`ask-pattern`](openspec/changes/archive/2026-12-29-ask-pattern/proposal.md) | [Questions with a time limit](actor/README.md#asking) | Works |
-| [`testkit`](openspec/changes/testkit/proposal.md) | [Tests that run your actors by hand, or in every order](actor/README.md#testing) | Works |
+| [`testkit`](openspec/changes/archive/2026-12-29-testkit/proposal.md) | [Tests that run your actors by hand, or in every order](actor/README.md#testing) | Works |
+| [`timers`](openspec/changes/timers/proposal.md) | An actor can wake itself up, once or regularly | Planned |
 | **Óðrerir** | Streams, persistence | Later |
 | **Boðn** | Remoting, cluster, sharding | Later |
 
@@ -126,7 +127,7 @@ Every change starts as a plan, with [OpenSpec](https://github.com/Fission-AI/Ope
 ```sh
 npm install -g @fission-ai/openspec
 openspec list                                   # the changes in progress
-openspec show testkit                           # one of them
+openspec show timers                            # one of them
 openspec validate --all --strict
 ```
 
