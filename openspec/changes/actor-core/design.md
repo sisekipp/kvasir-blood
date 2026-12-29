@@ -59,9 +59,19 @@ Measured on 4 virtual Xeon cores at 2.1 GHz with `--opt 3`; two further runs of 
 | **Workers with a local queue first, 1,000 pairs** | **11.5 million** | **25 million** |
 | Local queue first, 100 actors flooding a single one | 31 million | 9 million |
 
-A single shared queue gets slower with every worker, so this is part of the design from the start and not a later optimisation. The last row is the known weak spot: one very busy actor does not get faster with more workers, because all senders meet at its lock. An idle actor with a small state takes 72 bytes.
+A single shared queue gets slower with every worker, so this is part of the design from the start and not a later optimisation. The last row is the known weak spot: one very busy actor does not get faster with more workers, because all senders meet at its lock.
 
-The measured programs had no mailbox limit, no generations and no hierarchy, so the real implementation will be slower. Proposed targets on the same machine, checked with `blood bench`: at least 5 million messages per second with one worker and 15 million with four in the 1,000-pair case, and at most 256 bytes per idle actor with a small state.
+Memory per actor, for 1 million actors with 16 bytes of state on the same machine. The Kvasir prototype's slot already has the planned fields for generation, parent, children and notifications:
+
+| | Idle | After its first message |
+| --- | --- | --- |
+| Kvasir prototype, resident memory | 151 bytes (120-byte slot) | 216 bytes |
+| Pekko 2.1.0, live heap | 742 bytes | 844 bytes |
+| Akka 2.8.8, live heap | 750 bytes | 852 bytes |
+
+Akka was only run for comparison. The Pekko and Akka rows are for class-based typed actors on Java 21 with compressed pointers; the Java heap needs extra room for the garbage collector on top. With 10 million actors the prototype took 123 bytes each when idle and 219 after a message. The growth after the first message is memory the allocator keeps.
+
+The measured programs had no mailbox limit and did not use generations or a hierarchy, so the real implementation will be slower. Proposed targets on the same machine, checked with `blood bench`: at least 5 million messages per second with one worker and 15 million with four in the 1,000-pair case, and at most 200 bytes per idle actor with 16 bytes of state.
 
 *Alternative: work stealing between local queues.* It needs a lock-free deque, or a lock per queue. Handing work over when another worker waits comes first; stealing follows only if benchmarks show idle workers.
 
