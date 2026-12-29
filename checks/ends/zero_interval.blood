@@ -1,0 +1,13 @@
+// exits: 101
+// A timer that rings again and again needs an interval. The program would end before it rings.
+namespace kvasir.bench
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Clock } {
+    let every = std.time.millis(std.os.args().len().to_i64())
+    let _ = provide { std.tasks.PoolTasks } { kvasir.actor.run<u64, u64, u64>(0u64, .{},
+        { (mut _a: u64, move _e: kvasir.actor.Event<u64, u64>, c: kvasir.actor.Context<u64, u64, u64>) -> Result<kvasir.actor.Next, u64> => { let _ = c.set_ticks(1, every); .Ok(.Stop) } },
+        { (move _a: u64, _x: kvasir.actor.Exit<u64>) -> Result<(), u64> => .Ok(()) },
+        { move _m: u64 => () })
+    }
+    0
+}

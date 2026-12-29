@@ -37,7 +37,9 @@ pub struct Seat<A, M, F> {
 /// The sets are sorted, because their own order says nothing.
 @derive(Eq, Hash, Show) priv struct Watches { by: Vec<Id>, of: Vec<Id>, gone: Vec<Id> }
 /// Times are what is left until then.
-@derive(Eq, Hash, Show) priv struct Questions { places: Vec<(u64, u64)>, free: Vec<u32>, limits: Vec<(u64, u64)>, told: Vec<(u64, u64)>, missed: Vec<u64>, armed: u64, last: u64 }
+@derive(Eq, Hash, Show) priv struct Questions { places: Vec<(u64, u64)>, free: Vec<u32>, limits: Vec<(u64, u64)>, told: Vec<(u64, u64)>, missed: Vec<u64>, armed: u64, last: u64,
+    /// Number, what is left and interval of each timer, and those that have rung.
+    timers: Vec<(u64, u64, u64)>, rung: Vec<u64>, yields: bool }
 /// `calm` is the time since the last failure or start, as far as it counts.
 @derive(Eq, Hash, Show) priv struct Record<F> { why: Option<F>, failures: u64, calm: u64, after: u64, left: u64 }
 
@@ -93,7 +95,7 @@ pub fn Seat.upcoming<A, M: std.Show, F: std.Show>(s: Seat<A, M, F>) -> str {
     }
     if s.ended.len() > 0 { let x = s.ended[s.ended.len() - 1]; return "ChildEnded(${x.0}, ${x.1})" }
     if s.watches.gone.len() > 0 { return "WatchedEnded(${s.watches.gone[s.watches.gone.len() - 1]})" }
-    if s.asks is .Some(k) { if k.missed.len() > 0 { return "Unanswered" } }
+    if s.asks is .Some(k) { if k.missed.len() > 0 { return "Unanswered" }; if k.rung.len() > 0 && !(k.yields && s.mail.len() > 0) { return "Timer(${k.rung[0]})" } }
     if s.mail.len() == 0 { return "nothing" }
     if s.asks is .Some(k) { if k.told.len() > 0 { if k.told[0].1 == 0 { return "Answered(${s.mail[0]})" } } }
     "${s.mail[0]}"
@@ -138,14 +140,19 @@ priv fn seat_of<A: std.Portable + std.Storable + std.Clone, M: std.Portable + st
 }
 
 priv fn questions_of(k: Asks, now: u64) -> Questions {
-    let q = Questions { places: [], free: k.free.clone(), limits: [], told: [], missed: [], armed: left_until(k.armed, now), last: k.last }
+    let q = Questions { places: [], free: k.free.clone(), limits: [], told: [], missed: [], armed: left_until(k.armed, now), last: k.last, timers: [], rung: [], yields: k.timers.yields }
     for o in k.places { q.places.push((o.number, if o.number == 0 { 0 } else { left_until(o.due, now) })) }
-    for l in k.limits.clone().into_vec() { q.limits.push((left_until(l.value.due, now), l.value.number)) }
+    // Those of timers are in `timers`.
+    for l in k.limits.clone().into_vec() { if l.value.place != TIMER { q.limits.push((left_until(l.value.due, now), l.value.number)) } }
     q.limits.sort_by { (a: (u64, u64), b: (u64, u64)) -> std.Ordering => a.1.cmp(b.1) }
     let told = k.told.clone()
     while told.pop_front() is .Some(x) { q.told.push((x.number, x.ahead - k.taken)) }
     let missed = k.missed.clone()
     while missed.pop_front() is .Some(n) { q.missed.push(n) }
+    for key in k.timers.set.keys() { if k.timers.set.lookup(key) is .Some(t) { q.timers.push((key, left_until(t.due, now), t.every)) } }
+    q.timers.sort_by { (a: (u64, u64, u64), b: (u64, u64, u64)) -> std.Ordering => a.0.cmp(b.0) }
+    let rung = k.timers.rung.clone()
+    while rung.pop_front() is .Some(key) { q.rung.push(key) }
     q
 }
 priv fn record_of<F: std.Portable + std.Clone>(t: Trouble<F>, now: u64, calm: u64) -> Record<F> {

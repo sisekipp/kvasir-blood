@@ -1,0 +1,299 @@
+/// Timers, step by step in a rehearsal and in whole systems.
+namespace kvasir.actor
+
+fn once(key: u64, ms: u64) -> Do { .Timer { key, ms } }
+fn again(key: u64, ms: u64) -> Do { .Ticks { key, ms } }
+/// When the timer `key` of actor `by` rang, in milliseconds.
+fn rings(log: Vec<Seen>, by: u8, key: u64) -> Vec<u64> { let out: Vec<u64> = []; for s in log { if s is .Rang { by: b, key: k, at } && b == by && k == key { out.push(at) } }; out }
+fn rings_in(l: Lab, by: u8, key: u64) -> Vec<u64> { rings(log_of(l), by, key) }
+
+test "timers: once, to the nanosecond, each at its own time" {
+    let l = lab_new()
+    let r = rehearse(l, .{ max_actors: 4 })
+    let a = join_in(r, l, node(1))
+    assert sent(r, a, once(1, 30)) && sent(r, a, once(2, 10))
+    r.advance(std.time.Duration { ns: 29_999_999 })
+    assert rings_in(l, 1, 1).len() == 0 && rings_in(l, 1, 2) == [10u64]
+    r.advance(std.time.Duration { ns: 1 })
+    assert rings_in(l, 1, 1) == [30u64]
+    // There is nothing left to wait for.
+    assert !r.tick()
+    r.close()
+    let _ = lab_close(move l)
+}
+
+test "timers: a full mailbox does not matter" {
+    let l = lab_new()
+    let r = rehearse(l, .{ max_actors: 4, mailbox: 2 })
+    let a = join_in(r, l, node(1))
+    assert sent(r, a, once(1, 5))
+    r.settle()
+    assert sent(r, a, .Note(1)) && sent(r, a, .Note(2)) && !sent(r, a, .Note(3))
+    let _ = r.tick()
+    r.settle()
+    assert rings_in(l, 1, 1) == [5u64] && seen(l, .Note(1, 1)) && seen(l, .Note(1, 2))
+    r.close()
+    let _ = lab_close(move l)
+}
+
+test "timers: a session that is set again with every message ends when none comes" {
+    let l = lab_new()
+    let r = rehearse(l, .{ max_actors: 4 })
+    let a = join_in(r, l, node(1))
+    for _ in 0..5 { assert sent(r, a, once(1, 600_000)); r.advance(std.time.millis(540_000)) }
+    assert rings_in(l, 1, 1).len() == 0
+    r.advance(std.time.seconds(3600))
+    assert rings_in(l, 1, 1) == [4 * 540_000 + 600_000u64]
+    r.close()
+    let _ = lab_close(move l)
+}
+
+test "timers: a cancelled or replaced timer is not heard of, even at the last moment" {
+    let l = lab_new()
+    let r = rehearse(l, .{ max_actors: 4 })
+    let a = join_in(r, l, node(1))
+    // The first timer is told, and then it is the message's turn, while the second one has rung.
+    for what in [Do.Cancel(2), once(2, 10)] {
+        assert sent(r, a, once(1, 5)) && sent(r, a, once(2, 5))
+        r.settle()
+        let _ = r.tick()
+        assert sent(r, a, what)
+        r.settle()
+        assert rings_in(l, 1, 2).len() == 0
+    }
+    assert times(log_of(l), .Cancelled(1, 2, true)) == 1
+    // The first one was told, so there is nothing to cancel.
+    assert sent(r, a, .Cancel(1)) && sent(r, a, .Cancel(7))
+    r.settle()
+    assert seen(l, .Cancelled(1, 1, false)) && seen(l, .Cancelled(1, 7, false))
+    // The one that was set again rings at its new time.
+    r.advance(std.time.millis(50))
+    assert rings_in(l, 1, 2) == [20u64]
+    r.close()
+    let _ = lab_close(move l)
+}
+
+test "timers: a repeated one does not drift and is told once after a pause" {
+    let l = lab_new()
+    let r = rehearse(l, .{ max_actors: 4 })
+    let a = join_in(r, l, node(1))
+    assert sent(r, a, again(1, 10))
+    r.settle()
+    // The second actor's timer lets the time pass while the first one does not get a turn.
+    let b = join_in(r, l, node(2))
+    assert sent(r, b, once(1, 13)) && sent(r, b, once(2, 55))
+    while r.ready().len() > 0 { let _ = r.turn(b.id()) }
+    let _ = r.tick()
+    let _ = r.tick()
+    assert r.now() == 13_000_000
+    r.settle()
+    assert rings_in(l, 1, 1) == [13u64]
+    while r.now() < 55_000_000 { let _ = r.tick() }
+    r.settle()
+    assert rings_in(l, 1, 1) == [13u64, 55]
+    r.advance(std.time.millis(20))
+    assert rings_in(l, 1, 1) == [13u64, 55, 60, 70]
+    assert sent(r, a, .Cancel(1))
+    r.advance(std.time.millis(100))
+    assert rings_in(l, 1, 1).len() == 4 && !r.tick()
+    r.close()
+    let _ = lab_close(move l)
+}
+
+test "timers: messages are reached, however fast a timer is" {
+    let l = lab_new()
+    let r = rehearse(l, .{ max_actors: 4 })
+    let a = join_in(r, l, node(1))
+    assert sent(r, a, again(1, 1))
+    r.settle()
+    let _ = r.tick()
+    for k: u64 in 1..4 { assert sent(r, a, .Note(k)) }
+    // The next time comes before each turn.
+    for _ in 0..6 { let _ = r.turn(a.id()); let _ = r.tick() }
+    for k: u64 in 1..4 { assert seen(l, .Note(1, k)) }
+    assert rings_in(l, 1, 1).len() == 3
+    r.close()
+    let _ = lab_close(move l)
+}
+
+test "timers: a restart ends them, going on does not" {
+    let l = lab_new()
+    let r = rehearse(l, .{ max_actors: 4 })
+    let a = join_in(r, l, node(1))
+    assert sent(r, a, once(1, 200)) && sent(r, a, again(2, 90)) && sent(r, a, .Fail(20))
+    r.advance(std.time.millis(100))
+    assert rings_in(l, 1, 2) == [90u64]
+    // It waits for 100 ms, in which a timer of the old state would ring.
+    assert sent(r, a, .Fail(40)) && sent(r, a, once(1, 50))
+    r.advance(std.time.millis(1000))
+    assert seen(l, .Renewed(1))
+    assert rings_in(l, 1, 1) == [250u64] && rings_in(l, 1, 2) == [90u64]
+    // One that has rung, but was not told.
+    assert sent(r, a, once(3, 5)) && sent(r, a, once(4, 5))
+    r.settle()
+    let _ = r.tick()
+    // After the last timer, a message goes first.
+    assert sent(r, a, .Note(1)) && sent(r, a, .Fail(30))
+    r.settle()
+    assert rings_in(l, 1, 3).len() == 1 && rings_in(l, 1, 4).len() == 0
+    r.close()
+    let _ = lab_close(move l)
+}
+
+test "timers: the next actor in the same place hears nothing" {
+    let l = lab_new()
+    let r = rehearse(l, .{ max_actors: 2 })
+    let a = join_in(r, l, node(1))
+    assert sent(r, a, once(1, 10)) && sent(r, a, .Halt)
+    r.settle()
+    let b = join_in(r, l, node(2))
+    assert b.id() != a.id()
+    r.advance(std.time.millis(100))
+    assert rings_in(l, 1, 1).len() == 0 && rings_in(l, 2, 1).len() == 0
+    r.close()
+    let _ = lab_close(move l)
+}
+
+test "timers: their number is limited, and those that are there can be set again" {
+    let l = lab_new()
+    let r = rehearse(l, .{ max_actors: 4, mailbox: 2 })
+    let a = join_in(r, l, node(1))
+    for what in [once(1, 10), once(2, 20), once(3, 1), once(1, 15)] { assert sent(r, a, what); r.settle() }
+    assert times(log_of(l), .NoTimer(1, 3)) == 1
+    r.advance(std.time.millis(100))
+    assert rings_in(l, 1, 1) == [15u64] && rings_in(l, 1, 2) == [20u64] && rings_in(l, 1, 3).len() == 0
+    r.close()
+    let _ = lab_close(move l)
+}
+
+test "timers: an actor that is stopping gets none" {
+    let sys = system_new<u64, u64, u64>(0, .{ workers: 1, max_actors: 2 })
+    let c: Context<u64, u64, u64> = Context { sys, worker: 0, me: ROOT }
+    provide { std.tasks.SimClock } {
+        assert c.set_timer(1, std.time.millis(1)).is_ok()
+        c.shutdown()
+        let slots = sys.slots.view_linear()
+        slots[0].with { mut s => slot_stop(mut s, false) }
+        assert c.set_timer(2, std.time.millis(1)) is .Err(.Stopping)
+        assert c.set_ticks(1, std.time.millis(1)) is .Err(.Stopping)
+    }
+    scrap(move sys)
+}
+
+test "timers: the test has some as well" {
+    let l = lab_new()
+    let r = rehearse(l, .{ max_actors: 4 })
+    provide { RehearsalClock(r.now()) } { assert r.me().set_timer(4, std.time.millis(10)).is_ok() }
+    r.advance(std.time.millis(9))
+    assert r.next() is .None
+    r.advance(std.time.millis(1))
+    assert r.next() is .Some(.Timer { key: 4 }) && r.next() is .None
+    r.close()
+    let _ = lab_close(move l)
+}
+
+test "timers: time does not pass for a timer of nothing, and the rehearsal notices" {
+    let r = Rehearsal.open<Restless, u64, u64, u64>(Restless {}, .{ max_actors: 2 })
+    let _: Ref<u64> = r.start(0u64)
+    r.settle()
+    assert !pass_until(r, 1_000_000, 50)
+    assert r.now() == 0
+    r.close()
+}
+/// Sets its timer to zero each time it rings.
+struct Restless {}
+impl App<u64, u64, u64> for Restless {
+    fn handle(_app: Self, now: u64, mut _a: u64, move _e: Event<u64, u64>, c: Context<u64, u64, u64>) -> Result<Next, u64> { provide { RehearsalClock(now) } { let _ = c.set_timer(1, std.time.millis(0)) }; .Ok(.Continue) }
+    fn renew(_app: Self, move a: u64) -> u64 { a }
+    fn finish(_app: Self, move _a: u64, _x: Exit<u64>) -> Result<(), u64> { .Ok(()) }
+    fn discard(_app: Self, move _m: u64) {}
+}
+
+test "timers: in a whole system, and a shutdown does not wait for them" (seed: u64) {
+    let _ = seed
+    let l = lab_new()
+    let took = provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let _ = play_on(l, .{ workers: 2, max_actors: 4 }, [once(1, 30), again(2, 20), once(3, 3_600_000), .Spawn { name: 1, then: [once(1, 3_600_000), once(2, 25)] }], three()) { sys => wait_ms(70); sys.shutdown() }
+        now_ms()
+    }
+    assert took == 70
+    let log = lab_close(move l)
+    assert rings(log, 0, 1) == [30u64] && rings(log, 0, 2) == [20u64, 40, 60] && rings(log, 0, 3).len() == 0
+    assert rings(log, 1, 1).len() == 0 && rings(log, 1, 2) == [25u64]
+}
+
+test "timers: setting one a million times leaves nothing behind" {
+    let sys = system_new<u64, u64, u64>(0, .{ workers: 1, max_actors: 2 })
+    let c: Context<u64, u64, u64> = Context { sys, worker: 0, me: ROOT }
+    let slots = sys.slots.view_linear()
+    provide { std.sys.Clock = std.sys.Clock.Live } {
+        for _ in 0..1_000_000 { let _ = c.set_timer(1, std.time.seconds(60)) }
+    }
+    assert sys.ready.alarms.with({ mut h => h.len() }) <= 2
+    assert slots[0].with({ mut s => with_asks(mut s) { mut k => k.limits.len() } }) <= 40
+    scrap(move sys)
+}
+
+test "timers: a late worker does not move the grid" {
+    let t = timers_new()
+    let _ = t.set.put(1, Timer { due: 10, every: 10, rung: false })
+    assert timers_ring(mut t, 1, 13) == (20, true)
+    // The handler has not heard of the first one yet.
+    assert timers_ring(mut t, 1, 55) == (60, false)
+    assert timers_next(mut t) == .Some(1u64) && timers_next(mut t) is .None
+    assert timers_ring(mut t, 1, 60) == (70, true)
+}
+
+test "timers: tidying up forgets none" {
+    let l = lab_new()
+    let r = rehearse(l, .{ max_actors: 4 })
+    let a = join_in(r, l, node(1))
+    assert sent(r, a, once(2, 30)) && sent(r, a, again(3, 40)) && sent(r, a, .Ask { name: 1, k: 5, ms: 35, how: .Never })
+    for _ in 0..200 { assert sent(r, a, once(1, 60)); r.settle() }
+    r.advance(std.time.millis(100))
+    assert rings_in(l, 1, 2) == [30u64] && rings_in(l, 1, 3) == [40u64, 80] && rings_in(l, 1, 1) == [60u64]
+    assert seen(l, .Unanswered { by: 1, k: 5, at: 35 })
+    r.close()
+    let _ = lab_close(move l)
+}
+
+test "timers: an actor that was told to stop hears of none" {
+    let l = lab_new()
+    let r = rehearse(l, .{ max_actors: 4 })
+    let a = join_in(r, l, node(1))
+    assert sent(r, a, once(1, 5)) && sent(r, a, .Spawn { name: 2, then: [] })
+    r.settle()
+    let _ = r.tick()
+    assert r.me().stop(a.id()).is_ok()
+    r.settle()
+    assert seen(l, .Finished(1, .Stopped)) && rings_in(l, 1, 1).len() == 0
+    r.close()
+    let _ = lab_close(move l)
+}
+
+/// Found by the model: each time an earlier deadline had passed, the later one was entered again.
+/// Once there were many, every new deadline of anybody meant going through all of them.
+test "timers: a deadline far away is not in the scheduler again and again" {
+    let sys = system_new<u64, u64, u64>(0, .{ workers: 1, max_actors: 8 })
+    let c: Context<u64, u64, u64> = Context { sys, worker: 0, me: ROOT }
+    let kid: Result<Ref<u64>, SpawnRefused<u64>> = c.spawn(0u64)
+    let .Ok(k) = kid else { assert false; scrap(move sys); return }
+    provide { std.tasks.SimClock } {
+        // The first one leaves many behind, and then only the second one goes on.
+        short_and_long(sys, c, 14)
+        short_and_long(sys, Context { sys, worker: 0, me: k.id() }, 5)
+    }
+    let left = take_alarms(sys.ready)
+    assert left.len() <= 8
+    for i: u32 in 0..2 { assert left.any({ a => a.slot == i && a.due == 3_600_000_000_000 }) }
+    scrap(move sys)
+}
+/// Sets a timer that is far away, and then `n` times one that rings at once.
+fn short_and_long(sys: System<u64, u64, u64>, c: Context<u64, u64, u64>, n: u64) needs { std.sys.Clock } {
+    let _ = c.set_timer(2, std.time.seconds(3600))
+    for _ in 0..n {
+        let _ = c.set_timer(1, std.time.millis(0))
+        let hunt = hunt_new(0)
+        while take_alarm(sys.ready, mut hunt, 0, 0) is .Some(_) { let _ = ring_actor(sys, hunt.alarm, 0) }
+    }
+}

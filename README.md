@@ -69,7 +69,7 @@ blood run kvasir.examples.account.main
 | [`supervision`](openspec/changes/archive/2026-12-29-supervision/proposal.md) | [Restart, delays](actor/README.md#supervision), [watching other actors](actor/README.md#watching) | Works |
 | [`ask-pattern`](openspec/changes/archive/2026-12-29-ask-pattern/proposal.md) | [Questions with a time limit](actor/README.md#asking) | Works |
 | [`testkit`](openspec/changes/archive/2026-12-29-testkit/proposal.md) | [Tests that run your actors by hand, or in every order](actor/README.md#testing) | Works |
-| [`timers`](openspec/changes/timers/proposal.md) | An actor can wake itself up, once or regularly | Planned |
+| [`timers`](openspec/changes/timers/proposal.md) | [An actor can wake itself up](actor/README.md#timers), once or regularly | Works |
 | **Óðrerir** | Streams, persistence | Later |
 | **Boðn** | Remoting, cluster, sharding | Later |
 
@@ -87,19 +87,23 @@ an actor that starts very many children.
 **Questions.** One worker manages about 2 million questions with their answers per second, four workers about 7 million. Every
 question has a time limit.
 
+**Timers.** With one worker, 3.7 million messages per second can each set a timer again. About a million timers can ring per
+second. More workers make that slower, not faster, because all deadlines share one lock: 0.5 million with four.
+
 **Restarts.** One worker manages 2.7 million restarts per second. When 100,000 delays end at the same moment, all of these actors
 are running again after about 0.2 seconds. Supervision costs nothing measurable as long as nobody fails.
 
 The designs of [the core](openspec/changes/archive/2026-12-29-actor-core/design.md), of
-[supervision](openspec/changes/archive/2026-12-29-supervision/design.md#9-performance) and of
-[asking](openspec/changes/archive/2026-12-29-ask-pattern/design.md#9-performance) have all numbers, and [`bench`](bench/main.blood) is the program.
+[supervision](openspec/changes/archive/2026-12-29-supervision/design.md#9-performance), of
+[asking](openspec/changes/archive/2026-12-29-ask-pattern/design.md#9-performance) and of
+[timers](openspec/changes/timers/design.md#9-performance) have all numbers, and [`bench`](bench/main.blood) is the program.
 
 ## How it is tested
 
-Blood's [`verify`](https://github.com/anomalyco/blood/tree/HEAD/pkg/verify) explores every reachable state of four models,
-up to 403,187 of them: the life cycle, the scheduler, watching and asking. It checks the code against the first one in 82,085
-steps, and against the last one in 62,931.
-It also plays eight small scenes with real actors in every order, to check the promises above.
+Blood's [`verify`](https://github.com/anomalyco/blood/tree/HEAD/pkg/verify) explores every reachable state of five models,
+up to 403,187 of them: the life cycle, the scheduler, watching, asking and timers. It checks the code against the first one in 82,085
+steps, and also against those of asking and timers.
+It also plays twelve small scenes with real actors in every order, to check the promises above.
 Calls from several threads at once have to fit some order. Random trees of actors run on many seeds, on real threads and under
 fuzzing. In the core this found four mistakes that ordinary tests had missed, and one more in asking. The testkit found one in
 restarts. They are described in the designs.

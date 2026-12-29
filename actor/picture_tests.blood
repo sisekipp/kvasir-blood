@@ -15,6 +15,8 @@ enum Line {
     /// A question, the request to answer the oldest one, and the answer.
     Query(Reply<Line>), Give, Told,
     Fail(u8), Halt,
+    /// Sets a timer, or a repeated one, or ends it.
+    Timer { key: u8, ms: u8 }, Ticks { key: u8, ms: u8 }, Cancel(u8),
     /// Sends this on.
     Pass { to: Ref<Line>, what: Vec<Line> },
 }
@@ -32,6 +34,8 @@ fn write_down(mut d: Diary, e: Event<Line, u8>, c: Context<Diary, Line, u8>) -> 
         .WatchedEnded { .. } => d.heard.push(120)
         .Answered { .. } => d.heard.push(130)
         .Unanswered { .. } => d.heard.push(140)
+        // The others leave no trace, so that a repeated one does not change its actor.
+        .Timer { key } => if key < 8 { d.heard.push(160 + key.to_u8()) }
         .Message(m) => match m {
             .Note(k) => d.heard.push(k)
             .Hire { who, then } => {
@@ -45,6 +49,9 @@ fn write_down(mut d: Diary, e: Event<Line, u8>, c: Context<Diary, Line, u8>) -> 
             .Query(reply) => d.held.push(reply.clone())
             .Give => if d.held.len() > 0 { let r = try d.held.remove(0); if r is .Ok(x) { if c.answer(x, Line.Told).is_err() { d.heard.push(150) } } }
             .Told => {}
+            .Timer { key, ms } => if c.set_timer(key.to_u64(), std.time.millis(ms.to_i64())).is_err() { d.heard.push(93) }
+            .Ticks { key, ms } => if c.set_ticks(key.to_u64(), std.time.millis(ms.to_i64())).is_err() { d.heard.push(93) }
+            .Cancel(key) => d.heard.push(if c.cancel_timer(key.to_u64()) { 95 } else { 94 })
             .Fail(f) => { return .Err(f) }
             .Halt => { return .Ok(.Stop) }
             .Pass { to, what } => for m in what { if c.tell(to, m.clone()).is_err() { d.heard.push(92) } }
@@ -63,7 +70,7 @@ impl App<Diary, Line, u8> for Diaries {
 }
 
 /// What a picture could forget. The last three are several things at once.
-@derive(Copy, Eq, Show) enum Blind { Nothing, Ended, Gone, Of, By, Why, Failures, Calm, Left, Kids, Armed, Missed, Told, Open, Limits, Last, Free, Gen, Down, Shutting, Todo, Phase, Mail, Watches, Asks, Trouble }
+@derive(Copy, Eq, Show) enum Blind { Nothing, Ended, Gone, Of, By, Why, Failures, Calm, Left, Kids, Armed, Missed, Told, Open, Limits, Last, Timers, Rung, Yields, Free, Gen, Down, Shutting, Todo, Phase, Mail, Watches, Asks, Trouble }
 
 fn without(p: Picture<Diary, Line, u8>, b: Blind) -> Picture<Diary, Line, u8> {
     let q = p.clone()
@@ -88,9 +95,9 @@ fn without(p: Picture<Diary, Line, u8>, b: Blind) -> Picture<Diary, Line, u8> {
                 match b { .Why => n.why = .None, .Failures => n.failures = 0, .Calm => n.calm = 0, _ => n.left = 0 }
                 q.seats[i].trouble = .Some(n)
             }
-            .Armed | .Missed | .Told | .Open | .Limits | .Last => if q.seats[i].asks is .Some(k) {
+            .Armed | .Missed | .Told | .Open | .Limits | .Last | .Timers | .Rung | .Yields => if q.seats[i].asks is .Some(k) {
                 let n = k.clone()
-                match b { .Armed => n.armed = 0, .Missed => n.missed.clear(), .Told => n.told.clear(), .Open => { n.places.clear(); n.free.clear() }, .Limits => n.limits.clear(), _ => n.last = 0 }
+                match b { .Armed => n.armed = 0, .Missed => n.missed.clear(), .Told => n.told.clear(), .Open => { n.places.clear(); n.free.clear() }, .Limits => n.limits.clear(), .Timers => n.timers.clear(), .Rung => n.rung.clear(), .Yields => n.yields = false, _ => n.last = 0 }
                 q.seats[i].asks = .Some(n)
             }
             _ => {}
@@ -180,6 +187,26 @@ test "picture: questions and answers" {
         { r, a => write(r, a[0], [.Ask { to: a[1], ms: 9 }]); r.settle(); write(r, a[1], [.Give]); turns(r, a[1], 1); write(r, a[0], [.Told]) })
     assert only(q, .Told)
 }
+test "picture: timers" {
+    // The later one of two, so that the next deadline is the same.
+    let p = both({ r, a => write(r, a[0], [.Timer { key: 1, ms: 5 }, .Timer { key: 2, ms: 9 }]); r.settle() }, { r, a => write(r, a[0], [.Timer { key: 1, ms: 5 }, .Timer { key: 2, ms: 8 }]); r.settle() })
+    assert only(p, .Timers)
+    let e = both({ r, a => write(r, a[0], [.Timer { key: 1, ms: 5 }]); r.settle() }, { r, a => write(r, a[0], [.Ticks { key: 1, ms: 5 }]); r.settle() })
+    assert only(e, .Timers)
+    // Both have rung, in one order or the other, and the actor does not know yet.
+    let q = both(
+        { r, a => write(r, a[0], [.Timer { key: 1, ms: 5 }, .Timer { key: 2, ms: 6 }]); r.settle(); let _ = r.tick(); let _ = r.tick() },
+        { r, a => write(r, a[0], [.Timer { key: 1, ms: 6 }, .Timer { key: 2, ms: 5 }]); r.settle(); let _ = r.tick(); let _ = r.tick() })
+    assert only(q, .Rung) && q.0.busy()
+    // Whether the last event was a timer.
+    let y = both(
+        { r, a => write(r, a[0], [.Timer { key: 8, ms: 7 }, .Timer { key: 9, ms: 5 }, .Cancel(8)]); r.settle(); r.advance(std.time.millis(5)) },
+        { r, a => write(r, a[0], [.Timer { key: 9, ms: 4 }, .Timer { key: 8, ms: 5 }]); r.settle(); let _ = r.tick(); let _ = r.tick(); write(r, a[0], [.Cancel(8)]); r.settle() })
+    assert y.0.seats[1].asks != y.1.seats[1].asks && without(y.0, .Yields) == without(y.1, .Yields)
+    // The time itself does not matter.
+    let t = both({ r, a => write(r, a[0], [.Ticks { key: 9, ms: 5 }]); r.settle() }, { r, a => write(r, a[0], [.Ticks { key: 9, ms: 5 }]); r.settle(); r.advance(std.time.millis(5)) })
+    assert t.0 != t.1 && without(t.0, .Yields) == without(t.1, .Yields)
+}
 test "picture: places, their next actors and a shutdown" {
     // Two children ended in one order or the other, so the next one gets another place.
     let p = both(
@@ -196,7 +223,10 @@ test "picture: places, their next actors and a shutdown" {
 /// A scene for every order.
 @derive(Copy, Eq, Show) enum Set { Watching, Asking, Failing, Hiring, Restarting,
     /// Two messages reach the same actor in one order or the other. One of them makes it fail.
-    LookOrFail, AskOrFail, FailOrFail }
+    LookOrFail, AskOrFail, FailOrFail,
+    /// With timers: one that is cancelled, one before a restart, one beside a question, and one that
+    /// never ends.
+    Cancelling, Renewing, AskAndTimer, Ticking }
 fn set_up(s: Set) -> Rehearsal<Diaries, Diary, Line, u8> {
     let r = Rehearsal.open<Diaries, Diary, Line, u8>(Diaries {}, .{ max_actors: 5, mailbox: 4 })
     let a: Ref<Line> = r.start(diary(1))
@@ -210,6 +240,10 @@ fn set_up(s: Set) -> Rehearsal<Diaries, Diary, Line, u8> {
         .AskOrFail => { let c: Ref<Line> = r.start(diary(4)); write(r, b, [.Pass { to: a, what: [.Ask { to: c, ms: 5 }] }]); write(r, a, [.Pass { to: a, what: [.Fail(10)] }]) }
         .FailOrFail => { let c: Ref<Line> = r.start(diary(4)); write(r, a, [.Hire { who: 3, then: [] }]); r.settle(); write(r, b, [.Pass { to: a, what: [.Fail(1)] }]); write(r, c, [.Pass { to: a, what: [.Fail(2)] }]) }
         .Hiring => { write(r, a, [.Hire { who: 3, then: [.Fail(1)] }, .Dismiss, .Note(1)]); write(r, b, [.Look(Ref<Line> { to: Id { slot: 3, gen: 1 } })]) }
+        .Cancelling => { write(r, a, [.Timer { key: 1, ms: 5 }, .Note(1), .Cancel(1)]) }
+        .Renewing => { write(r, a, [.Timer { key: 1, ms: 5 }, .Timer { key: 2, ms: 9 }, .Fail(20), .Note(1)]) }
+        .AskAndTimer => { write(r, a, [.Timer { key: 1, ms: 5 }, .Ask { to: b, ms: 5 }, .Pass { to: b, what: [.Give] }]) }
+        .Ticking => { write(r, a, [.Ticks { key: 9, ms: 2 }, .Note(1), .Note(2)]); write(r, b, [.Pass { to: a, what: [.Note(3), .Timer { key: 1, ms: 3 }] }]) }
         .Restarting => { write(r, a, [.Ask { to: b, ms: 5 }, .Pass { to: b, what: [.Give] }, .Fail(20), .Note(1)]) }
     }
     r
@@ -245,7 +279,7 @@ fn ends_of(s: Set, b: Blind, every: bool) -> (std.Set<Picture<Diary, Line, u8>>,
 }
 
 test "picture: treating equal pictures as the same loses no end" {
-    for s: Set in [Set.Watching, .Asking, .Failing, .Hiring, .Restarting] {
+    for s: Set in [Set.Watching, .Asking, .Failing, .Hiring, .Restarting, .Cancelling] {
         let (all, n) = ends_of(s, .Nothing, true)
         let (some, k) = ends_of(s, .Nothing, false)
         assert all == some
@@ -288,10 +322,11 @@ fn sound(p: Picture<Diary, Line, u8>) -> Option<str> {
         if s.asks is .Some(k) {
             let open: u64 = 0
             for x in k.places { if x.0 > 0 { open += 1 } }
-            if i > 0 && !s.ready && k.missed.len() + k.told.len() > 0 { return .Some("an outcome was forgotten") }
+            if i > 0 && !s.ready && k.missed.len() + k.told.len() + k.rung.len() > 0 { return .Some("an outcome was forgotten") }
             if s.mood.phase == 1 && open > 0 && k.armed == NEVER { return .Some("a question without a deadline") }
+            if s.mood.phase == 1 && k.timers.any({ x => x.1 != NEVER && x.1 < k.armed }) { return .Some("a timer without a deadline") }
             if s.mood.phase != 1 && s.mood.phase < 4 { continue }
-            if s.mood.phase != 1 && open > 0 { return .Some("a question that nobody remembers") }
+            if s.mood.phase != 1 && open + k.timers.len() + k.rung.len() > 0 { return .Some("a question that nobody remembers") }
         }
     }
     if live + p.free.len() != all { return .Some("a place is lost") }
@@ -302,6 +337,35 @@ fn heard_by(p: Picture<Diary, Line, u8>, who: u8, what: u8) -> u64 {
     let n: u64 = 0
     for d in p.states() { if d.who == who { for k in d.heard { if k == what { n += 1 } } } }
     n
+}
+
+test "every order: timers" {
+    let (rang, cancelled, both_first) = (0u64, 0u64, 0u64)
+    for s: Set in [Set.Cancelling, .Renewing, .AskAndTimer, .Ticking] {
+        let known = std.Set.new<Picture<Diary, Line, u8>>()
+        let todo: std.VecDeque<Vec<Go>> = std.VecDeque.new()
+        todo.push_back([])
+        let restful: u64 = 0
+        while todo.pop_front() is .Some(way) {
+            let p = go_through(s, way)
+            if !known.insert(p.clone()) { continue }
+            // Also the timer that never ends leads back to situations that were there before.
+            assert known.len() < 2000
+            assert sound(p).unwrap_or("fine") == "fine"
+            for g in moves(p) { let w = way.clone(); w.push(g); todo.push_back(w) }
+            let (one, two) = (heard_by(p, 1, 161), heard_by(p, 1, 162))
+            assert one <= 1 && two <= 1
+            match s {
+                .Cancelling => if p.settled() { assert one + heard_by(p, 1, 95) == 1 && heard_by(p, 1, 94) == one; rang += one; cancelled += 1 - one }
+                // The new state hears nothing of the old one's timers.
+                .Renewing => if p.seats[1].mood.phase == 1 && p.seats[1].trouble is .Some(_) { assert one + two == 0; restful += 1 }
+                .AskAndTimer => if p.settled() { assert one == 1 && heard_by(p, 1, 130) + heard_by(p, 1, 140) == 1; both_first += heard_by(p, 1, 140) }
+                _ => if !p.busy() && heard_by(p, 1, 3) == 1 && one == 1 { restful += 1 }
+            }
+        }
+        if s == Set.Renewing || s == Set.Ticking { assert restful > 0 }
+    }
+    assert rang > 0 && cancelled > 0 && both_first > 0
 }
 
 test "every order: Kvasir's own promises" {
