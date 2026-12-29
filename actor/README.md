@@ -153,12 +153,18 @@ stateDiagram-v2
     state Stopping
     state Closed
     state Restarting
+    state Waiting
     [*] --> Free
     Free --> Running : spawn
-    Running --> Stopping : stop or failure
+    Running --> Stopping : stop, or failure and decision
+    Running --> Restarting : stop, or failure and decision
     Stopping --> Closed : discard messages, stop children
     Closed --> Free : all children ended, finish
-    Restarting --> Running : restart, planned for supervision
+    Restarting --> Running : all children ended, renew, or stop
+    Restarting --> Waiting : all children ended, renew, or stop
+    Restarting --> Stopping : all children ended, renew, or stop
+    Waiting --> Running : delay is over, or stop
+    Waiting --> Stopping : delay is over, or stop
 ```
 
 [`verify`](https://github.com/anomalyco/blood/tree/HEAD/pkg/verify) has checked these phases in every reachable state for a

@@ -21,7 +21,7 @@ enum Life {
     Stopping,
     @verify.Statechart(to: "Free", via: "all children ended, finish")
     Closed,
-    @verify.Statechart(to: "Running, Waiting, Stopping", via: "all children ended, renew; or stop")
+    @verify.Statechart(to: "Running, Waiting, Stopping", via: "all children ended, renew, or stop")
     Restarting,
     @verify.Statechart(to: "Running, Stopping", via: "delay is over, or stop")
     Waiting,
@@ -67,7 +67,9 @@ enum Act {
 }
 
 /// Mistakes planted to show that the checks can fail.
-@derive(Copy, Eq) enum Plant { None, NoWake, OldGeneration, ParentFirst, LostOnRestart, TwiceOnRestart, RenewEarly, WakesWaiting }
+@derive(Copy, Eq) enum Plant { None, NoWake, OldGeneration, ParentFirst, LostOnRestart, TwiceOnRestart, RenewEarly, WakesWaiting,
+    /// Consistent in itself, but not what the code does.
+    NoDelay }
 
 @derive(Copy) struct Tree { plant: Plant = Plant.None, restart: bool = false, tells: u8 = 3 }
 
@@ -130,7 +132,7 @@ fn restarting(m: Tree, w: World, i: u8, u: Unit) -> World {
     let kid = kid_alive(w, i)
     if kid && m.plant != Plant.RenewEarly { return with_unit(w, i, Unit { scheduled: false, ..u }) }
     let x = World { made: w.made + 1, given: w.given + 1, early: w.early || kid, ..w }
-    with_unit(x, i, if u.later { Unit { life: Life.Waiting, later: false, scheduled: false, ..u } } else { Unit { life: Life.Running, ..u } })
+    with_unit(x, i, if u.later && m.plant != Plant.NoDelay { Unit { life: Life.Waiting, later: false, scheduled: false, ..u } } else { Unit { life: Life.Running, later: false, ..u } })
 }
 
 /// Ends the delay of actor `i`.

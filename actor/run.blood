@@ -14,10 +14,7 @@ pub fn run<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable
     finish: (move A, Exit<F>) -> Result<(), F>,
     discard: (move M) -> (),
 ) -> Outcome<F> needs { std.tasks.Tasks } {
-    let sys = system_new<A, M, F>(move root, config)
-    crew(sys, 0, handle, finish, discard, { _sys: System<A, M, F> => () })
-    wind_up(sys, handle, finish, discard)
-    system_close(move sys)
+    run_beside<A, M, F>(move root, config, handle, finish, discard, { _sys: System<A, M, F> => () })
 }
 
 /// Like `run`, but calls `beside` in the caller's thread while the actors run. It can send messages
@@ -29,9 +26,45 @@ pub fn run_beside<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.P
     discard: (move M) -> (),
     beside: (System<A, M, F>) -> (),
 ) -> Outcome<F> needs { std.tasks.Tasks } {
+    // Nobody is restarted, so nobody needs to know what time it is.
+    run_all<A, M, F>(move root, config, handle, { (_a: A, _f: F, _p: Past) -> Directive => .Stop }, { (move a: A) -> A => move a },
+        finish, discard, { () -> u64 => 0 }, beside)
+}
+
+/// Like `run_beside`, but the application decides what happens after a failure.
+///
+/// - `decide` sees the state as the handler left it, the failure and how often it has failed lately.
+///   `Backoff.next` is a ready-made answer.
+/// - `renew` takes the state of an actor that starts again, after all of its children have ended,
+///   and returns a new one. What can fail, such as opening a connection, belongs into the handler
+///   of `Started`.
+///
+/// It is not asked when an actor fails while it is stopping. Then the actor just ends.
+pub fn run_supervised<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(
+    move root: A, config: Config,
+    handle: (mut A, move Event<M, F>, Context<A, M, F>) -> Result<Next, F>,
+    decide: (A, F, Past) -> Directive,
+    renew: (move A) -> A,
+    finish: (move A, Exit<F>) -> Result<(), F>,
+    discard: (move M) -> (),
+    beside: (System<A, M, F>) -> (),
+) -> Outcome<F> needs { std.tasks.Tasks, std.sys.Clock } {
+    run_all<A, M, F>(move root, config, handle, decide, renew, finish, discard, { () -> u64 => std.sys.Clock.now() }, beside)
+}
+
+priv fn run_all<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(
+    move root: A, config: Config,
+    handle: (mut A, move Event<M, F>, Context<A, M, F>) -> Result<Next, F>,
+    decide: (A, F, Past) -> Directive,
+    renew: (move A) -> A,
+    finish: (move A, Exit<F>) -> Result<(), F>,
+    discard: (move M) -> (),
+    now: () -> u64,
+    beside: (System<A, M, F>) -> (),
+) -> Outcome<F> needs { std.tasks.Tasks } {
     let sys = system_new<A, M, F>(move root, config)
-    crew(sys, 0, handle, finish, discard, beside)
-    wind_up(sys, handle, finish, discard)
+    crew(sys, 0, handle, decide, renew, finish, discard, now, beside)
+    wind_up(sys, handle, decide, renew, finish, discard, now)
     system_close(move sys)
 }
 
@@ -42,14 +75,17 @@ pub fn run_beside<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.P
 priv fn crew<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(
     sys: System<A, M, F>, me: u64,
     handle: (mut A, move Event<M, F>, Context<A, M, F>) -> Result<Next, F>,
+    decide: (A, F, Past) -> Directive,
+    renew: (move A) -> A,
     finish: (move A, Exit<F>) -> Result<(), F>,
     discard: (move M) -> (),
+    now: () -> u64,
     beside: (System<A, M, F>) -> (),
 ) needs { std.tasks.Tasks } {
     if me == sys.config.workers { return beside(sys) }
     scope {
-        let worker = fork { work(sys, me, handle, finish, discard) }
-        crew(sys, me + 1, handle, finish, discard, beside)
+        let worker = fork { work(sys, me, handle, decide, renew, finish, discard, now) }
+        crew(sys, me + 1, handle, decide, renew, finish, discard, now, beside)
         worker.join_ok()
     }
 }
@@ -58,12 +94,15 @@ priv fn crew<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portab
 priv fn wind_up<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(
     sys: System<A, M, F>,
     handle: (mut A, move Event<M, F>, Context<A, M, F>) -> Result<Next, F>,
+    decide: (A, F, Past) -> Directive,
+    renew: (move A) -> A,
     finish: (move A, Exit<F>) -> Result<(), F>,
     discard: (move M) -> (),
+    now: () -> u64,
 ) {
     let hunt = hunt_new(0)
     while !sys.over.load(.Acquire) {
         sys.shutdown()
-        if anywhere(sys.ready, mut hunt) is .Some(i) { take_turn(sys, 0, i, handle, finish, discard) }
+        if anywhere(sys.ready, mut hunt) is .Some(i) { take_turn(sys, 0, i, handle, decide, renew, finish, discard, now) }
     }
 }

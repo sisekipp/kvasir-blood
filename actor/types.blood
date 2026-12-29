@@ -8,6 +8,8 @@ pub type MaxActors = u64 where self >= 1 && self <= 100000000
 pub type MailboxSize = u64 where self >= 1 && self <= 1073741824
 /// How many messages an actor may process before it is another actor's turn.
 pub type Budget = u64 where self >= 1 && self <= 1048576
+/// How often in a row an actor may be started again.
+pub type Tries = u64 where self >= 1
 
 /// The limits of a system. A value outside its range is refused by `blood check`, or traps before
 /// any actor starts if it is only known at run time.
@@ -17,6 +19,9 @@ pub struct Config {
     pub max_actors: MaxActors = 1024,
     pub mailbox: MailboxSize = 1024,
     pub budget: Budget = 16,
+    /// After running for this long without a failure, an actor's failures are counted from the
+    /// beginning again.
+    pub calm: std.time.Duration = std.time.Duration { ns: 10_000_000_000 },
 }
 
 /// Names one actor of a system. The place of an ended actor is used again, but never under the
@@ -51,13 +56,59 @@ pub enum Exit<F> {
     Shutdown,
 }
 
-/// What an actor is told. `Started` comes first and exactly once.
+/// What happens to an actor whose handler has failed. The message that failed is gone either way.
+@derive(Copy, Eq, Show)
+pub enum Directive {
+    /// It ends, and its parent learns the reason.
+    Stop,
+    /// It goes on with its next message. Its state is as the handler left it, so this is safe only
+    /// if the handler checks before it changes anything.
+    Resume,
+    /// Its children end, `renew` exchanges its state, and after the delay it gets `Started` again.
+    /// Its address and the messages in its mailbox stay. No worker is held up meanwhile.
+    Restart { after: std.time.Duration },
+}
+
+/// The recent past of an actor that has failed.
+@derive(Copy, Eq, Show)
+pub struct Past {
+    /// How many times in a row it has failed, this time included. See `Config.calm`.
+    pub failures: u64,
+}
+
+/// A policy for something that may come back, such as a connection: restarts up to `tries` times in
+/// a row, after a pause that doubles from `first` up to `longest`, and then gives up.
+@derive(Copy, Eq, Show)
+pub struct Backoff { priv first: std.time.Duration, priv longest: std.time.Duration, priv tries: u64 }
+
+/// Traps if `longest` is shorter than `first`.
+pub fn Backoff.new(first: std.time.Duration, longest: std.time.Duration, tries: Tries) -> Backoff
+requires first.ns >= 0 && longest.ns >= first.ns
+{
+    Backoff { first, longest, tries }
+}
+
+/// What to do after the failures in `past`.
+pub fn Backoff.next(b: Backoff, past: Past) -> Directive {
+    if past.failures > b.tries { return .Stop }
+    let pause = b.first.ns
+    // At most 63 rounds, because `pause` reaches `longest` or stays zero.
+    for _ in 1..past.failures {
+        if pause == 0 || pause >= b.longest.ns { break }
+        pause = if pause > b.longest.ns / 2 { b.longest.ns } else { pause * 2 }
+    }
+    .Restart { after: std.time.Duration { ns: pause } }
+}
+
+/// What an actor is told. `Started` comes first and exactly once, and once more after a restart.
 pub enum Event<M, F> {
     Started,
     Message(M),
     /// A child has ended. This also arrives while the actor itself is stopping, so no failure of a
     /// child goes unnoticed. The order in which several children are reported is not fixed.
     ChildEnded { child: Id, exit: Exit<F> },
+    /// An actor that `Context.watch` was called for has ended. Only its parent learns why.
+    WatchedEnded { id: Id },
 }
 
 /// A message that was not accepted, returned to its sender.
@@ -86,4 +137,6 @@ pub struct Outcome<F> {
     pub exit: Exit<F>,
     /// How many accepted messages went to `discard`.
     pub discarded: u64,
+    /// How many times an actor was started again.
+    pub restarts: u64,
 }

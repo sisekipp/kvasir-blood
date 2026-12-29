@@ -45,7 +45,8 @@ fn run_tree(mut t: std.Tape, mut told: Told) -> Option<str> needs { std.tasks.Ta
         if late { settle() }
         sys.shutdown()
     }
-    let Lab { log: m, ids, .. } = move l
+    let Lab { log: m, ids, starts, .. } = move l
+    let _ = starts.into_inner()
     let log = m.into_inner()
     let places = ids.into_inner()
     for i in 0..places.len() { for j in 0..i { if places[i].1.to.slot == places[j].1.to.slot { told.reused = true } } }
@@ -81,7 +82,7 @@ fn judge(log: Vec<Seen>, out: Outcome<u64>, mut told: Told) -> Option<str> {
             .Dropped(k) => { dropped += 1; told.dropped = true; if k > 1000 { if notes.contains(k) { return .Some("a message twice") }; notes.push(k) } }
             .Full(_, k) | .Stopped(_, k) => { if s is .Full(_, _) { told.full = true }; if k > 1000 { if notes.contains(k) { return .Some("a refused message was processed") }; notes.push(k) } }
             .Limit(_) => told.limit = true
-            .Stopping(_) | .Stranger(_) => {}
+            .Stopping(_) | .Stranger(_) | .Renewed(_) | .Lost(_, _) => {}
         }
     }
     if started.len() != finished.len() { return .Some("an actor did not finish") }

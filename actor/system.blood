@@ -12,6 +12,7 @@ pub struct System<A, M, F> {
     priv shutting: std.sync.Atomic<bool>,
     priv over: std.sync.Atomic<bool>,
     priv discarded: std.sync.Atomic<u64>,
+    priv restarts: std.sync.Atomic<u64>,
     priv result: Mutex<Option<Exit<F>>>,
     priv config: Config,
 }
@@ -26,13 +27,13 @@ priv fn system_new<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.
     let rank: Vec<std.sync.Atomic<u32>> = Vec.new_linear()
     let free: Vec<u32> = Vec.with_capacity(config.max_actors)
     slots.push_linear(Mutex.new(Slot<A, M, F> {
-        state: .Some(move root), mail: mail_new(), family: .None, failure: .None,
+        state: .Some(move root), mail: mail_new(), family: .None, trouble: .None,
         gen: ROOT.gen, parent: NOBODY, phase: .Running, started: false, scheduled: true, shutdown: false,
     }))
     rank.push_linear(std.sync.Atomic.new(0u32))
     for _ in 1..config.max_actors {
         slots.push_linear(Mutex.new(Slot<A, M, F> {
-            state: .None, mail: mail_new(), family: .None, failure: .None,
+            state: .None, mail: mail_new(), family: .None, trouble: .None,
             gen: 1, parent: NOBODY, phase: .Free, started: false, scheduled: false, shutdown: false,
         }))
         rank.push_linear(std.sync.Atomic.new(0u32))
@@ -41,7 +42,7 @@ priv fn system_new<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.
     let sys = System<A, M, F> {
         slots, free: Mutex.new(move free), rank, ready: scheduler_new(config.workers),
         shutting: std.sync.Atomic.new(false), over: std.sync.Atomic.new(false),
-        discarded: std.sync.Atomic.new(0u64), result: Mutex.new(Option<Exit<F>>.None), config,
+        discarded: std.sync.Atomic.new(0u64), restarts: std.sync.Atomic.new(0u64), result: Mutex.new(Option<Exit<F>>.None), config,
     }
     push_actor(sys.ready, config.workers, ROOT.slot)
     sys
@@ -51,7 +52,7 @@ priv fn system_new<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.
 priv fn system_close<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(
     move sys: System<A, M, F>,
 ) -> Outcome<F> {
-    let System { slots, free, rank, ready, discarded, result, .. } = move sys
+    let System { slots, free, rank, ready, discarded, restarts, result, .. } = move sys
     slots.drain_with() { move m => {
         let Slot { state, mail, .. } = move m.into_inner()
         gone(move state)
@@ -61,7 +62,7 @@ priv fn system_close<A: ?Discard + std.Portable + std.Storable, M: ?Discard + st
     rank.drain_with() { move r => { let _ = r.into_inner() } }
     scheduler_close(move ready)
     let exit: Exit<F> = match move result.into_inner() { .Some(e) => move e, .None => .Shutdown }
-    Outcome { exit, discarded: discarded.into_inner() }
+    Outcome { exit, discarded: discarded.into_inner(), restarts: restarts.into_inner() }
 }
 
 /// Runs actors until the root has ended. Returns early only if the surrounding scope is cancelled
@@ -69,14 +70,18 @@ priv fn system_close<A: ?Discard + std.Portable + std.Storable, M: ?Discard + st
 priv fn work<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(
     sys: System<A, M, F>, me: u64,
     handle: (mut A, move Event<M, F>, Context<A, M, F>) -> Result<Next, F>,
+    decide: (A, F, Past) -> Directive,
+    renew: (move A) -> A,
     finish: (move A, Exit<F>) -> Result<(), F>,
     discard: (move M) -> (),
+    now: () -> u64,
 ) {
     let hunt = hunt_new(me)
     while !sys.over.load(.Acquire) {
         if std.tasks.scope_cancelled() { sys.shutdown() }
-        match next_actor(sys.ready, mut hunt) {
-            .Some(i) => take_turn(sys, me, i, handle, finish, discard)
+        match next_job(sys.ready, mut hunt, now) {
+            .Some(.Run(i)) => take_turn(sys, me, i, handle, decide, renew, finish, discard, now)
+            .Some(.Ring(a)) => if ring_actor(sys, a, now()) { take_turn(sys, me, a.slot, handle, decide, renew, finish, discard, now) }
             // The root has ended, or the scope was cancelled. After the first time there is one more
             // round, for the actors that the shutdown has woken.
             .None => { if sys.shutting.load(.Acquire) { return }; sys.shutdown() }
@@ -88,8 +93,11 @@ priv fn work<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portab
 priv fn take_turn<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(
     sys: System<A, M, F>, me: u64, i: u32,
     handle: (mut A, move Event<M, F>, Context<A, M, F>) -> Result<Next, F>,
+    decide: (A, F, Past) -> Directive,
+    renew: (move A) -> A,
     finish: (move A, Exit<F>) -> Result<(), F>,
     discard: (move M) -> (),
+    now: () -> u64,
 ) {
     let slots = sys.slots.view_linear()
     let place = i.to_u64()
@@ -106,7 +114,7 @@ priv fn take_turn<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.P
                 let ctx = Context<A, M, F> { sys, worker: me, me: Id { slot: i, gen } }
                 let next: Verdict<F> = match move handle(mut st, move event, ctx) {
                     .Ok(n) => if n == Next.Stop { .Halt } else { .Go }
-                    .Err(f) => .Broke(move f)
+                    .Err(f) => judge_failure(sys, i, st, move f, decide, now)
                 }
                 continue(.Some(move st), move next, left - 1)
             }
@@ -116,6 +124,23 @@ priv fn take_turn<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.P
                 if n > 0 { let _ = sys.discarded.fetch_add(n, .AcqRel) }
                 for k in kids { stop_kid(sys, me, k, i, shutdown) }
                 continue(move state, .Go, left)
+            }
+            .Reset => {
+                let (kids, watched) = slots[place].with { mut s => slot_reset(mut s) }
+                delist(sys, watched, Id { slot: i, gen })
+                for k in kids { stop_kid(sys, me, k, i, false) }
+                continue(move state, .Go, left)
+            }
+            .Renew => {
+                let .Some(a) = move state else { return }
+                let new = renew(move a)
+                let at = now()
+                match slots[place].with({ mut s => slot_renew(mut s, move new, at) }) {
+                    .Runs => { let _ = sys.restarts.fetch_add(1, .AcqRel) }
+                    .Waits { gen: g, after } => { add_alarm(sys.ready, Alarm { due: at.saturating_add(after), slot: i, gen: g }); return }
+                    .Stops => {}
+                }
+                continue(.None, .Go, left)
             }
             .Finish => {
                 let .Some(a) = move state else { return }
@@ -131,8 +156,40 @@ priv fn take_turn<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.P
     }
 }
 
+/// Asks the application what to do about the failure `f` of the actor in place `i`, unless it is
+/// stopping anyway.
+@cold
+priv fn judge_failure<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(
+    sys: System<A, M, F>, i: u32, a: A, move f: F, decide: (A, F, Past) -> Directive, now: () -> u64,
+) -> Verdict<F> {
+    if sys.shutting.load(.Acquire) { return .Broke(move f) }
+    let at = now()
+    let calm = ns_of(sys.config.calm)
+    let v = sys.slots.view_linear()
+    let .Some(past) = v[i.to_u64()].with({ mut s => slot_judge(mut s, at, calm) }) else { return .Broke(move f) }
+    match decide(a, f, past) {
+        .Stop => .Broke(move f)
+        .Resume => .Go
+        .Restart { after } => .Again { why: move f, after: ns_of(after) }
+    }
+}
+
+/// A negative duration is none.
+priv fn ns_of(d: std.time.Duration) -> u64 { if d.ns < 0 { 0 } else { d.ns.to_u64() } }
+
+/// The deadline `a` has passed. True if the actor has to be run.
+priv fn ring_actor<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(
+    sys: System<A, M, F>, a: Alarm, now: u64,
+) -> bool {
+    let shutting = sys.shutting.load(.Acquire)
+    let v = sys.slots.view_linear()
+    let r = v[a.slot.to_u64()].with { mut s => slot_ring(mut s, a.gen, now, shutting) }
+    if r == Rung.Runs { let _ = sys.restarts.fetch_add(1, .AcqRel) }
+    r != Rung.Late
+}
+
 /// Asks child `k` of `parent` to stop. Does nothing if that child has ended in the meantime: its
-/// place may have a new actor by now, but never one with the same parent, which no longer spawns.
+/// place may have a new actor by now, but never one with the same parent, which does not spawn now.
 priv fn stop_kid<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(
     sys: System<A, M, F>, at: u64, k: u32, parent: u32, shutdown: bool,
 ) {
@@ -146,14 +203,17 @@ priv fn retire<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Port
     sys: System<A, M, F>, at: u64, i: u32, move exit: Exit<F>,
 ) {
     let slots = sys.slots.view_linear()
-    let (parent, gen) = slots[i.to_u64()].with { mut s =>
+    let (parent, gen, watchers, watched) = slots[i.to_u64()].with { mut s =>
         let old = s.gen
+        // Together with the new generation, so that a later `watch` sees that it is too late.
+        let tell = slot_watchers(mut s)
+        let seen = slot_blind(mut s)
         s.phase = .Free
         s.family = .None
-        s.failure = .None
+        s.trouble = .None
         s.scheduled = false
         s.gen = if old == std.u32.MAX { old } else { old + 1 }
-        (s.parent, old)
+        (s.parent, old, tell, seen)
     }
     if parent == NOBODY {
         sys.result.with { mut r => r = .Some(move exit) }
@@ -161,6 +221,8 @@ priv fn retire<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Port
         sys.ready.tokens.close()
         return
     }
+    delist(sys, watched, Id { slot: i, gen })
+    spread(sys, at, watchers, Id { slot: i, gen })
     // A place whose generations are used up is never taken again.
     let again = gen < std.u32.MAX
     let note = Note<F> { child: Id { slot: i, gen }, exit: move exit }

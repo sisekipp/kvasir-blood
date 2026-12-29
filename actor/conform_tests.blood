@@ -7,7 +7,7 @@ impl Protocol<Cmd> for Cmd { fn wrap(move p: Self) -> Cmd { p } }
 /// The actor remembers its child until it is told that it has ended.
 @derive(Copy) struct Link { kid: Option<Id> }
 
-struct Tally { told: std.sync.Atomic<u64>, done: std.sync.Atomic<u64>, dropped: std.sync.Atomic<u64>, born: [std.sync.Atomic<u64>; 3], heard: [std.sync.Atomic<u64>; 3] }
+struct Tally { told: std.sync.Atomic<u64>, done: std.sync.Atomic<u64>, dropped: std.sync.Atomic<u64>, born: [std.sync.Atomic<u64>; 3], heard: [std.sync.Atomic<u64>; 3], made: std.sync.Atomic<u64>, given: std.sync.Atomic<u64> }
 fn zero() -> std.sync.Atomic<u64> { std.sync.Atomic.new(0u64) }
 fn bump(a: std.sync.Atomic<u64>) { let _ = a.fetch_add(1, .AcqRel) }
 fn read(a: std.sync.Atomic<u64>) -> u8 { a.load(.Acquire).to_u8() }
@@ -17,7 +17,7 @@ struct Bench { sys: Mutex<Vec<System<Link, Cmd, u64>>>, tally: Tally }
 @derive(Copy) struct Real { bench: view Bench }
 
 fn bench_new() -> Bench {
-    Bench { sys: Mutex.new(first_system()), tally: Tally { told: zero(), done: zero(), dropped: zero(), born: [zero(), zero(), zero()], heard: [zero(), zero(), zero()] } }
+    Bench { sys: Mutex.new(first_system()), tally: Tally { told: zero(), done: zero(), dropped: zero(), born: [zero(), zero(), zero()], heard: [zero(), zero(), zero()], made: std.sync.Atomic.new(1u64), given: zero() } }
 }
 fn first_system() -> Vec<System<Link, Cmd, u64>> {
     let v: Vec<System<Link, Cmd, u64>> = Vec.new_linear()
@@ -29,6 +29,8 @@ fn bench_reset(b: Bench) {
     old.drain_with() { move s => scrap(move s) }
     for c in [0u64, 1, 2] { b.tally.born[c].store(0, .Release); b.tally.heard[c].store(0, .Release) }
     b.tally.told.store(0, .Release)
+    b.tally.made.store(1, .Release)
+    b.tally.given.store(0, .Release)
     b.tally.done.store(0, .Release)
     b.tally.dropped.store(0, .Release)
 }
@@ -42,32 +44,40 @@ fn react(mut a: Link, e: Event<Cmd, u64>, c: Context<Link, Cmd, u64>, t: Tally) 
     match e {
         .Started => {}
         .ChildEnded { child, .. } => { bump(t.heard[me]); if a.kid is .Some(k) && k == child { a.kid = .None } }
+        .WatchedEnded { .. } => {}
         .Message(m) => {
             bump(t.done)
             match m {
                 .Nop => {}
                 .Spawn => if me < 2 && a.kid is .None {
                     let got: Result<Ref<Cmd>, SpawnRefused<Link>> = c.spawn(Link { kid: .None })
-                    if got is .Ok(r) { a.kid = .Some(r.id()); bump(t.born[me]) }
+                    if got is .Ok(r) { a.kid = .Some(r.id()); bump(t.born[me]); bump(t.made) }
                 }
                 .StopKid => if a.kid is .Some(k) { let _ = c.stop(k) }
                 .Halt => { return .Ok(.Stop) }
                 .Fail => { return .Err(1) }
+                .On => { return .Err(2) }
+                .Again => { return .Err(3) }
+                .Later => { return .Err(4) }
             }
         }
     }
     .Ok(.Continue)
 }
 
+/// A delay lasts one nanosecond, and the clock of these tests is always ahead.
+fn decision(f: u64) -> Directive { match f { 2 => .Resume, 3 => .Restart { after: std.time.Duration { ns: 0 } }, 4 => .Restart { after: std.time.Duration { ns: 1 } }, _ => .Stop } }
+
 fn end_of(x: Exit<u64>) -> End { match x { .Stopped => .Stopped, .Failed(_) => .Failed, .Shutdown => .Shutdown } }
 
 fn unit_of(s: Slot<Link, Cmd, u64>) -> Unit {
     if s.phase == Phase.Free { return Unit {} }
     let u = Unit {
-        life: match s.phase { .Free => Life.Free, .Running => Life.Running, .Stopping => Life.Stopping, .Closed => Life.Closed },
+        life: match s.phase { .Free => Life.Free, .Running => Life.Running, .Stopping => Life.Stopping, .Closed => Life.Closed, .Restarting => Life.Restarting, .Waiting => Life.Waiting },
         started: s.started, scheduled: s.scheduled, n: s.mail.len.to_u8(),
     }
-    if s.phase != Phase.Running { u.end = if s.failure is .Some(_) { .Failed } else if s.shutdown { .Shutdown } else { .Stopped } }
+    if s.phase == Phase.Restarting && s.trouble is .Some(b) { u.later = b.view().after > 0 }
+    if !alive(s.phase) { u.end = if s.trouble is .Some(b) && b.view().why is .Some(_) { .Failed } else if s.shutdown { .Shutdown } else { .Stopped } }
     let room = s.mail.cells.len()
     if u.n > 0 && s.mail.cells[s.mail.head.to_u64()] is .Some(c) { u.a = c }
     if u.n > 1 && s.mail.cells[(s.mail.head.to_u64() + 1) % room] is .Some(c) { u.b = c }
@@ -98,7 +108,7 @@ impl verify.Sut<World, Act> for Real {
         let b = r.bench
         let w = b.sys.with { mut x => world_in(x) }
         World {
-            told: read(b.tally.told), done: read(b.tally.done), dropped: read(b.tally.dropped),
+            made: read(b.tally.made), given: read(b.tally.given), told: read(b.tally.told), done: read(b.tally.done), dropped: read(b.tally.dropped),
             born1: read(b.tally.born[0]), born2: read(b.tally.born[1]), heard1: read(b.tally.heard[0]), heard2: read(b.tally.heard[1]), ..w
         }
     }
@@ -110,9 +120,34 @@ fn world_in(x: Vec<System<Link, Cmd, u64>>) -> World { let v = x.view_linear(); 
 fn world_of(sys: System<Link, Cmd, u64>) -> World {
     let w = World { u0: Unit {} }
     let v = sys.slots.view_linear()
-    for i: u8 in 0..3 { w = with_unit(w, i, v[i.to_u64()].with { mut s => unit_of(s) }) }
+    for i: u8 in 0..3 { w = with_unit(w, i, v[i.to_u64()].with { mut s => let u = unit_of(s); Unit { stale: stale_of(sys, i.to_u32(), s.gen, s.phase == Phase.Waiting), ..u } }) }
     let end = sys.result.with { mut x => if x is .Some(e) { end_of(e) } else { End.None } }
     World { shutting: sys.shutting.load(.Acquire), end, ..w }
+}
+
+/// How many deadlines are left that nobody in place `i` waits for any more.
+fn stale_of(sys: System<Link, Cmd, u64>, i: u32, gen: u32, waits: bool) -> u8 {
+    let n: u8 = 0
+    for a in alarms_of(sys) { if a.slot == i && (a.gen != gen || !waits) { n += 1 } }
+    n
+}
+fn alarms_of(sys: System<Link, Cmd, u64>) -> Vec<Alarm> {
+    sys.ready.alarms.with { mut h => let all: Vec<Alarm> = []; for a in h.clone().into_vec() { all.push(a.value) }; all }
+}
+
+/// Lets the deadline of the actor in place `i` pass, or one of an earlier actor there.
+fn enact_ring(sys: System<Link, Cmd, u64>, i: u32, old: bool) -> bool {
+    let v = sys.slots.view_linear()
+    let (gen, waits) = v[i.to_u64()].with { mut s => (s.gen, s.phase == Phase.Waiting) }
+    let hit: Option<Alarm> = .None
+    let rest: Vec<Alarm> = []
+    for a in alarms_of(sys) { if hit is .None && a.slot == i && (a.gen != gen || !waits) == old { hit = .Some(a) } else { rest.push(a) } }
+    let .Some(a) = hit else { return false }
+    sys.ready.alarms.with { mut h => h.clear(); for r in rest { h.push(std.Reverse.new(r)) }; let _ = set_next(sys.ready, h) }
+    let runs = ring_actor(sys, a, 1000)
+    // A worker would run it now. Here that is the next step.
+    if runs { push_actor(sys.ready, 0, i) }
+    runs != old
 }
 
 fn enact(sys: System<Link, Cmd, u64>, t: Tally, a: Act) -> bool {
@@ -126,33 +161,40 @@ fn enact(sys: System<Link, Cmd, u64>, t: Tally, a: Act) -> bool {
         }
         .TellOld(i) => sys.tell(Ref<Cmd> { to: Id { slot: i.to_u32(), gen: 1 } }, Cmd.Nop).is_ok()
         .Shutdown => { sys.shutdown(); true }
+        .Ring(i) => enact_ring(sys, i.to_u32(), false)
+        .RingOld(i) => enact_ring(sys, i.to_u32(), true)
         .Turn(i) => {
             if !dequeue(sys, i.to_u32()) { return false }
+            // The model counts news that a restart drops as heard.
+            if v[i.to_u64()].with({ mut s => s.phase == Phase.Restarting && !sys.shutting.load(.Acquire) && unit_of(s).note != End.None }) { bump(t.heard[i.to_u64()]) }
             take_turn(sys, 0, i.to_u32(),
                 { (mut l: Link, move e: Event<Cmd, u64>, c: Context<Link, Cmd, u64>) -> Result<Next, u64> => react(mut l, e, c, t) },
-                { (move _l: Link, _x: Exit<u64>) -> Result<(), u64> => .Ok(()) },
-                { move _m: Cmd => bump(t.dropped) })
+                { (_l: Link, f: u64, _p: Past) -> Directive => decision(f) },
+                { (move l: Link) -> Link => { let _ = l; bump(t.given); bump(t.made); Link { kid: .None } } },
+                { (move _l: Link, _x: Exit<u64>) -> Result<(), u64> => { bump(t.given); .Ok(()) } },
+                { move _m: Cmd => bump(t.dropped) },
+                { () -> u64 => 1000 })
             true
         }
     }
 }
 
-test "lifecycle: the code follows the model in every step" {
-    let m = Tree { tells: 4 }
+fn follows(move name: str, m: Tree) needs { std.test.Asserts } {
     let sp = spec_of(m)
     let space = sp.explore(.{ name: "conform" })
-    let _ = dbg((space.states_len(), space.generated_edges()))
     let b = bench_new()
     let r = Real { bench: b }
-    sp.conform(space, mut r, .{ name: "conform" })
+    sp.conform(space, mut r, .{ name })
     bench_close(move b)
 }
+test "lifecycle: the code follows the model in every step" { follows("conform", Tree { tells: 4 }) }
+test "lifecycle: the code follows the model through restarts and delays" { follows("restarts", Tree { tells: 4, restart: true }) }
 
 test "lifecycle: a model that differs from the code is noticed" {
-    let good = spec_of(Tree { tells: 2, restart: true })
-    let space = good.explore(.{ name: "differs" })
+    let other = spec_of(Tree { tells: 2, restart: true, plant: .NoDelay })
+    let space = other.explore(.{ name: "differs" })
     let b = bench_new()
     let r = Real { bench: b }
-    verify.assert_all_break([verify.breaks("restarts, which the code does not have yet", good.try_conform(space, mut r, .{ name: "differs" }), .{})])
+    verify.assert_all_break([verify.breaks("a restart that skips the delay", other.try_conform(space, mut r, .{ name: "differs" }), .{})])
     bench_close(move b)
 }

@@ -14,7 +14,7 @@ fn settle_work(move w: Work, l: Ledger) { match move w { .Do(j) => j.done(l), .H
 
 fn handle_work(mut _c: Conn, move e: Event<Work, u64>, c: Context<Conn, Work, u64>, l: Ledger) -> Result<Next, u64> {
     match move e {
-        .Started | .ChildEnded { .. } => .Ok(.Continue)
+        .Started | .ChildEnded { .. } | .WatchedEnded { .. } => .Ok(.Continue)
         .Message(w) => match move w {
             .Do(j) => { j.done(l); .Ok(.Continue) }
             .Hire => {

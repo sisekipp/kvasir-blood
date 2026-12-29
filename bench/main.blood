@@ -33,13 +33,14 @@ fn step(mut a: Actor, move e: kvasir.actor.Event<Msg, u64>, c: kvasir.actor.Cont
             let got = seen
             match move e {
                 .Started => { left = start(job, c) }
+                .WatchedEnded { .. } => {}
                 .ChildEnded { .. } => { if left > 0 { left -= 1; if left == 0 { next = .Stop } } }
                 .Message(m) => if m is .Halt { next = .Stop } else if m is .Inc { got += 1; if job is .FanIn { senders, each } && got == senders * each { next = .Stop } }
             }
             a = .Root(Box.new(Root { job, open: left, seen: got }))
         }
         .Player { mate } => match move e {
-            .Started | .ChildEnded { .. } => {}
+            .Started | .ChildEnded { .. } | .WatchedEnded { .. } => {}
             .Message(m) => match m {
                 .Meet(r) => a = .Player { mate: .Some(r) }
                 .Ball(k) => if k == 0 { next = .Stop } else if mate is .Some(r) {
