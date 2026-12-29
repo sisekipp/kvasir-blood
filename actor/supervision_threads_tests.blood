@@ -1,0 +1,169 @@
+/// Restarts, delays and watches on real threads and with the real clock.
+namespace kvasir.actor
+
+/// What one kind of test actor counts.
+struct Tolls { started: std.sync.Atomic<u64>, renewed: std.sync.Atomic<u64>, ended: std.sync.Atomic<u64>, early: std.sync.Atomic<u64>, heard: std.sync.Atomic<u64> }
+fn tolls() -> Tolls { Tolls { started: zero(), renewed: zero(), ended: zero(), early: zero(), heard: zero() } }
+fn sum(a: std.sync.Atomic<u64>) -> u64 { a.load(.Acquire) }
+
+/// The root has `kids` children. Each fails `fails` times in a row at its start, and its delays are
+/// `(number + failures) % 7 + 1` times `pause`.
+@derive(Copy) struct Frail { number: u64, left: u64, since: u64, wait: u64 }
+@derive(Copy) struct Trialset { kids: u64, fails: u64, pause: u64 }
+
+fn frail(mut a: Frail, e: Event<u64, u64>, c: Context<Frail, u64, u64>, s: Trialset, t: Tolls) -> Result<Next, u64> needs { std.sys.Clock } {
+    if a.number == 0 {
+        match e {
+            .Started => for k in 1..=s.kids { let _: Result<Ref<u64>, SpawnRefused<Frail>> = c.spawn(Frail { number: k, left: s.fails, since: 0, wait: 0 }) }
+            .Message(_) => bump(t.heard)
+            _ => {}
+        }
+        return .Ok(.Continue)
+    }
+    if e is .Started {
+        if a.wait > 0 && std.sys.Clock.now() - a.since < a.wait { bump(t.early) }
+        if a.left > 0 { a.since = std.sys.Clock.now(); return .Err(a.left) }
+        bump(t.started)
+    }
+    .Ok(.Continue)
+}
+fn pause_of(a: Frail, p: Past, s: Trialset) -> u64 { ((a.number + p.failures) % 7 + 1) * s.pause }
+
+fn frail_app(s: Trialset, workers: Workers, t: Tolls, beside: (System<Frail, u64, u64>) -> ()) -> Outcome<u64> needs { std.tasks.Tasks, std.sys.Clock } {
+    run_supervised<Frail, u64, u64>(Frail { number: 0, left: 0, since: 0, wait: 0 }, .{ workers, max_actors: MaxActors(s.kids + 1) },
+        { (mut a: Frail, move e: Event<u64, u64>, c: Context<Frail, u64, u64>) -> Result<Next, u64> => frail(mut a, e, c, s, t) },
+        { (a: Frail, _f: u64, p: Past) -> Directive => .Restart { after: std.time.Duration { ns: pause_of(a, p, s).to_i64() } } },
+        { (move a: Frail) -> Frail =>
+            bump(t.renewed)
+            Frail { left: a.left - 1, wait: ((a.number + s.fails - a.left + 1) % 7 + 1) * s.pause, ..a } },
+        { (move _a: Frail, _x: Exit<u64>) -> Result<(), u64> => { bump(t.ended); .Ok(()) } },
+        { move _m: u64 => () }, beside)
+}
+/// Waits until `a` is `want`, at most ten seconds.
+fn reaches(a: std.sync.Atomic<u64>, want: u64) -> bool needs { std.sys.Clock } {
+    let from = std.sys.Clock.now()
+    while sum(a) < want { if std.sys.Clock.now() - from > 10_000_000_000 { return false }; std.sys.Clock.sleep(std.time.Duration { ns: 100_000 }) }
+    true
+}
+
+@timeout(ms: 60000)
+test "threads: deadlines are kept without any other activity" {
+    for workers: u64 in [1u64, 2, 4] {
+        for round in 0..6 {
+            let t = tolls()
+            // From 20 microseconds to 5 milliseconds, so that new deadlines are often the earliest.
+            let s = Trialset { kids: 60, fails: 5, pause: 20_000 << round }
+            let out = provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock = std.sys.Clock.Live } {
+                frail_app(s, Workers(workers), t) { sys => { let _ = reaches(t.started, 60); sys.shutdown() } }
+            }
+            assert sum(t.started) == 60
+            assert sum(t.early) == 0
+            assert out.restarts == 300
+        }
+    }
+}
+
+@timeout(ms: 60000)
+test "threads: ten thousand waiting actors hold up neither a message nor the end" {
+    let t = tolls()
+    let took = std.sync.Atomic.new(0u64)
+    let out = provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock = std.sys.Clock.Live } {
+        // They would wait for at least an hour.
+        frail_app(Trialset { kids: 10000, fails: 1, pause: 3_600_000_000_000 }, 4, t) { sys =>
+            let _ = reaches(t.renewed, 10000)
+            let from = std.sys.Clock.now()
+            let root: Ref<u64> = sys.root()
+            let _ = sys.tell(root, 1u64)
+            let _ = reaches(t.heard, 1)
+            took.store(std.sys.Clock.now() - from, .Release)
+            sys.shutdown()
+        }
+    }
+    assert sum(t.renewed) == 10000 && sum(t.heard) == 1
+    assert sum(took) < 1_000_000_000
+    assert out.restarts == 0 && sum(t.ended) == 10001
+}
+
+/// One watcher and one other actor, as an application sees them.
+@derive(Eq, Ord, Hash, Copy, Show) enum Peep { Watch, Unwatch, Read(bool), End, Other }
+@derive(Eq, Hash, Copy) struct Mind { watching: bool, news: bool, ended: bool }
+@derive(Copy) struct Minds {}
+impl verify.Named<Peep> for Minds { fn action_name(_m: Self, a: Peep) -> str { "${a}" } }
+impl verify.Model<Mind, Peep> for Minds {
+    fn init(_m: Self, mut out: Vec<Mind>) { out.push(Mind { watching: false, news: false, ended: false }) }
+    fn actions(_m: Self, _s: Mind, mut _out: Vec<Peep>) {}
+    fn step(_m: Self, s: Mind, a: Peep) -> Option<Mind> {
+        match a {
+            .Watch => .Some(if s.ended { Mind { news: true, ..s } } else { Mind { watching: true, ..s } })
+            .Unwatch => .Some(Mind { watching: false, news: false, ..s })
+            .Read(got) => if got == s.news { .Some(Mind { news: false, ..s }) } else { .None }
+            .End => .Some(Mind { ended: true, news: s.news || s.watching, watching: false })
+            .Other => .Some(s)
+        }
+    }
+}
+
+fn peep(sys: System<u8, u64, u64>, me: Id, it: Id, w: u64, i: u64, round: u64) -> Peep {
+    let slots = sys.slots.view_linear()
+    if w == 1 {
+        // The other actor ends, at some point.
+        if i != round % 3 { return .Other }
+        // Its state has been handed over by then.
+        slots[it.slot.to_u64()].with { mut s => s.state = .None }
+        retire(sys, 1, it.slot, Exit<u64>.Stopped)
+        return .End
+    }
+    if w == 2 {
+        // The root starts a new actor, often in the same place.
+        let c: Context<u8, u64, u64> = Context { sys, worker: 0, me: ROOT }
+        let _: Result<Ref<u64>, SpawnRefused<u8>> = c.spawn(0u8)
+        return .Other
+    }
+    let c: Context<u8, u64, u64> = Context { sys, worker: 0, me }
+    match std.rand.splitmix_mix(round * 100 + i) % 5 {
+        0 | 1 => { c.watch(it); .Watch }
+        2 => { c.unwatch(it); .Unwatch }
+        _ => .Read(slots[me.slot.to_u64()].with { mut s => slot_news(mut s) is .Some(_) })
+    }
+}
+
+fn peeps(round: u64) -> Vec<verify.Call<Peep>> needs { std.tasks.Tasks } {
+    let sys = system_new<u8, u64, u64>(0u8, .{ workers: 2, max_actors: 3, mailbox: 2, budget: 1 })
+    let c: Context<u8, u64, u64> = Context { sys, worker: 0, me: ROOT }
+    let a: Result<Ref<u64>, SpawnRefused<u8>> = c.spawn(0u8)
+    let b: Result<Ref<u64>, SpawnRefused<u8>> = c.spawn(0u8)
+    let me = a.unwrap_or(Ref<u64> { to: ROOT }).id()
+    let it = b.unwrap_or(Ref<u64> { to: ROOT }).id()
+    let clock = std.sync.Atomic.new(1u64)
+    let gate = std.sync.Barrier.new(3)
+    let parts = std.tasks.run_workers(3) { w =>
+        let log: Vec<verify.Call<Peep>> = []
+        let _ = gate.wait()
+        for i in 0..(if w == 0 { 7u64 } else { 3 }) {
+            let from = clock.fetch_add(1, .SeqCst)
+            let op = peep(sys, me, it, w, i, round)
+            log.push(verify.Call.completed<Peep>(w.to_u16(), from, clock.fetch_add(1, .SeqCst), 0, op))
+        }
+        log
+    }
+    scrap(move sys)
+    let all: Vec<verify.Call<Peep>> = []
+    for p in move parts { all.append_move(move p) }
+    all
+}
+
+@timeout(ms: 60000)
+test "threads: watch, unwatch and an ending fit some order" {
+    for round in 0..4000 {
+        let calls = provide { std.tasks.Tasks = std.tasks.PoolTasks } { peeps(round) }
+        verify.spec<Minds, Mind, Peep>(Minds {}).linearizable(calls, .{ name: "peeps" })
+    }
+}
+
+test "threads: news that nobody asked for would be noticed" {
+    let calls: Vec<verify.Call<Peep>> = [
+        verify.Call.completed<Peep>(0, 1, 2, 0, Peep.Watch), verify.Call.completed<Peep>(0, 3, 4, 0, Peep.Unwatch),
+        verify.Call.completed<Peep>(1, 5, 6, 0, Peep.End), verify.Call.completed<Peep>(0, 7, 8, 0, Peep.Read(true)),
+    ]
+    verify.assert_all_break([verify.breaks("news after unwatch", verify.spec<Minds, Mind, Peep>(Minds {}).try_linearizable(calls, .{ name: "wrong" }), .{})])
+}

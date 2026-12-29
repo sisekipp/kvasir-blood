@@ -43,6 +43,10 @@ enum Seen {
     Full(u8, u64), Stopped(u8, u64), Limit(u8), Stopping(u8), Stranger(u8),
     /// The state of this actor was exchanged. The first one was told that the second one has ended.
     Renewed(u8), Lost(u8, u8),
+    /// The first one has started the second one, watches it, or does so no longer.
+    Born(u8, u8), Watches(u8, u8), Unwatches(u8, u8),
+    /// It was told about a child that it does not know.
+    Unknown(u8),
 }
 
 struct Lab { log: Mutex<Vec<Seen>>, gate: std.sync.Atomic<u64>, ids: Mutex<Vec<(u8, Ref<Do>)>>, wrong: std.sync.Atomic<u64>,
@@ -88,8 +92,8 @@ fn perform(mut n: Node, d: Do, c: Context<Node, Do, u64>, l: Lab) -> Result<Next
         .Spawn { name, then } => start_kid(mut n, node(name), then, c, l)
         .SpawnBroken { name } => start_kid(mut n, Node { broken: true, ..node(name) }, [], c, l)
         .SpawnWeak { name, starts } => start_kid(mut n, Node { weak: starts, ..node(name) }, [], c, l)
-        .Watch(name) => c.watch(ref_of(l, name).id())
-        .Unwatch(name) => c.unwatch(ref_of(l, name).id())
+        .Watch(name) => { see(l, .Watches(n.name, name)); c.watch(ref_of(l, name).id()) }
+        .Unwatch(name) => { see(l, .Unwatches(n.name, name)); c.unwatch(ref_of(l, name).id()) }
         .Kid { name, msg } => for (k, r) in n.kids { if k == name { log_refusal(l, name, c.tell(r, msg.clone())) } }
         .StopKid(name) => for (k, r) in n.kids { if k == name && c.stop(r.id()).is_err() { see(l, .Stranger(name)) } }
         .StopId(id) => if c.stop(id).is_err() { see(l, .Stranger(n.name)) }
@@ -110,6 +114,7 @@ fn start_kid(mut n: Node, kid: Node, then: Vec<Do>, c: Context<Node, Do, u64>, l
     match got {
         .Ok(r) => {
             n.kids.push((name, r))
+            see(l, .Born(n.name, name))
             l.ids.with { mut v => v.push((name, r)) }
             for m in then { log_refusal(l, name, c.tell(r, m.clone())) }
         }
@@ -123,7 +128,9 @@ fn react_to(mut n: Node, move e: Event<Do, u64>, c: Context<Node, Do, u64>, l: L
         .Message(d) => perform(mut n, d, c, l)
         .WatchedEnded { id } => { see(l, .Lost(n.name, name_of(l, id))); .Ok(.Continue) }
         .ChildEnded { child, exit } => {
-            for (k, r) in n.kids { if r.id() == child { see(l, .Ended(k, exit)) } }
+            let known = false
+            for (k, r) in n.kids { if r.id() == child { known = true; see(l, .Ended(k, exit)) } }
+            if !known { see(l, .Unknown(n.name)) }
             n.kids.retain { x => x.1.id() != child }
             .Ok(.Continue)
         }

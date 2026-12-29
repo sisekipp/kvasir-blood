@@ -48,7 +48,9 @@ priv fn slot_enlist<A: ?Discard, M: ?Discard, F: std.Portable + std.Storable>(mu
 priv fn slot_hear<A: ?Discard, M: ?Discard, F: std.Portable + std.Storable>(mut s: Slot<A, M, F>, watcher: Id, id: Id) -> bool {
     if s.gen != watcher.gen || s.phase != Phase.Running || !has_watch(s) { return false }
     let new = with_watch(mut s) { mut w => if w.watching.remove(id) { w.gone.push(id); true } else { false } }
-    new && slot_schedule(mut s)
+    if !new { return false }
+    s.news = true
+    slot_schedule(mut s)
 }
 
 /// The watcher's side of `unwatch`. News that has not been handled yet is dropped as well.
@@ -72,12 +74,6 @@ priv fn slot_blind<A: ?Discard, M: ?Discard, F: std.Portable + std.Storable>(mut
         w.gone.clear()
         out
     }
-}
-
-/// Whom to tell that this actor has ended.
-priv fn slot_watchers<A: ?Discard, M: ?Discard, F: std.Portable + std.Storable>(mut s: Slot<A, M, F>) -> Vec<Id> {
-    if !has_watch(s) { return [] }
-    with_watch(mut s) { mut w => let out: Vec<Id> = w.watchers.items_view().to_vec(); w.watchers.clear(); out }
 }
 
 /// Takes one piece of news for the handler. A stopping actor does not need it any more.
@@ -117,7 +113,7 @@ pub fn Context.unwatch<A: ?Discard + std.Portable + std.Storable, M: ?Discard + 
 
 /// Takes `watcher` off the lists of the actors it was watching.
 priv fn delist<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(
-    sys: System<A, M, F>, ids: Vec<Id>, watcher: Id,
+    sys: System<A, M, F>, ids: [Id], watcher: Id,
 ) {
     let v = sys.slots.view_linear()
     for id in ids { if id.slot.to_u64() < sys.config.max_actors { v[id.slot.to_u64()].with { mut s => slot_delist(mut s, id, watcher) } } }
@@ -125,7 +121,7 @@ priv fn delist<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Port
 
 /// Tells `watchers` that `id` has ended.
 priv fn spread<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(
-    sys: System<A, M, F>, at: u64, watchers: Vec<Id>, id: Id,
+    sys: System<A, M, F>, at: u64, watchers: [Id], id: Id,
 ) {
     let v = sys.slots.view_linear()
     for w in watchers {

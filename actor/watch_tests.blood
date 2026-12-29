@@ -121,7 +121,7 @@ test "watching: the watcher may end first, and an actor may watch its parent or 
         expect(l, seen(l, .Lost(2, 1)))
         // Nobody is left on the list of 2 but its child.
         let v = sys.slots.view_linear()
-        expect(l, v[ref_of(l, 2).to.slot.to_u64()].with({ mut s => slot_watchers(mut s).len() }) == 1)
+        expect(l, v[ref_of(l, 2).to.slot.to_u64()].with({ mut s => with_watch(mut s) { mut w => w.watchers.len() } }) == 1)
         tell_to(l, sys, 2, .Halt)
     } }
     let log = lab_close(move l)

@@ -28,13 +28,13 @@ priv fn system_new<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.
     let free: Vec<u32> = Vec.with_capacity(config.max_actors)
     slots.push_linear(Mutex.new(Slot<A, M, F> {
         state: .Some(move root), mail: mail_new(), family: .None, trouble: .None,
-        gen: ROOT.gen, parent: NOBODY, phase: .Running, started: false, scheduled: true, shutdown: false,
+        gen: ROOT.gen, parent: NOBODY, phase: .Running, started: false, scheduled: true, shutdown: false, news: false,
     }))
     rank.push_linear(std.sync.Atomic.new(0u32))
     for _ in 1..config.max_actors {
         slots.push_linear(Mutex.new(Slot<A, M, F> {
             state: .None, mail: mail_new(), family: .None, trouble: .None,
-            gen: 1, parent: NOBODY, phase: .Free, started: false, scheduled: false, shutdown: false,
+            gen: 1, parent: NOBODY, phase: .Free, started: false, scheduled: false, shutdown: false, news: false,
         }))
         rank.push_linear(std.sync.Atomic.new(0u32))
     }
@@ -80,8 +80,10 @@ priv fn work<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portab
     while !sys.over.load(.Acquire) {
         if std.tasks.scope_cancelled() { sys.shutdown() }
         match next_job(sys.ready, mut hunt, now) {
-            .Some(.Run(i)) => take_turn(sys, me, i, handle, decide, renew, finish, discard, now)
-            .Some(.Ring(a)) => if ring_actor(sys, a, now()) { take_turn(sys, me, a.slot, handle, decide, renew, finish, discard, now) }
+            .Some(i) => {
+                let slot = if i != RINGS { i } else if ring_actor(sys, hunt.alarm, now()) { hunt.alarm.slot } else { continue }
+                take_turn(sys, me, slot, handle, decide, renew, finish, discard, now)
+            }
             // The root has ended, or the scope was cancelled. After the first time there is one more
             // round, for the actors that the shutdown has woken.
             .None => { if sys.shutting.load(.Acquire) { return }; sys.shutdown() }
@@ -102,76 +104,162 @@ priv fn take_turn<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.P
     let slots = sys.slots.view_linear()
     let place = i.to_u64()
     let gen: u32 = 0
-    loop (held: Option<A> = .None, verdict: Verdict<F> = .Go, left: u64 = sys.config.budget) {
+    let mine: Option<A> = .None
+    let halt = false
+    // The worker already knows that the next step is a rare one.
+    let rare = false
+    let left: u64 = sys.config.budget
+    while true {
         let shutting = sys.shutting.load(.Acquire)
-        let (step, state) = slots[place].with { mut s => gen = s.gen; slot_next(mut s, move held, move verdict, left, shutting) }
-        match move step {
-            .Rest => { gone(move state); return }
-            .Yield => { gone(move state); push_actor(sys.ready, me, i); return }
-            .Handle(event) => {
-                let .Some(a) = move state else { stuck(move event); return }
-                let st = move a
-                let ctx = Context<A, M, F> { sys, worker: me, me: Id { slot: i, gen } }
-                let next: Verdict<F> = match move handle(mut st, move event, ctx) {
-                    .Ok(n) => if n == Next.Stop { .Halt } else { .Go }
-                    .Err(f) => judge_failure(sys, i, st, move f, decide, now)
+        // New for every message. If it lived longer, its unused bytes would be carried along.
+        let mail: Option<M> = .None
+        let step: Step = if rare && left > 0 { .Rare } else {
+            slots[place].with { mut s => gen = s.gen; slot_next(mut s, mut mine, mut mail, halt, left, shutting) }
+        }
+        match step {
+            .Handle => {
+                let .Some(m) = move mail else { break }
+                match move mine {
+                    .Some(a) => {
+                        let st = move a
+                        halt = match move handle(mut st, .Message(move m), Context<A, M, F> { sys, worker: me, me: Id { slot: i, gen } }) {
+                            .Ok(n) => n == Next.Stop
+                            .Err(f) => { fail_actor(sys, me, Id { slot: i, gen }, st, move f, decide, now); false }
+                        }
+                        mine = .Some(move st)
+                    }
+                    .None => { stuck(move m); mine = .None }
                 }
-                continue(.Some(move st), move next, left - 1)
+                rare = halt
+                left -= 1
             }
-            .Close => {
-                let (mail, kids, shutdown) = slots[place].with { mut s => slot_strip(mut s) }
-                let n = mail_drain(move mail, discard)
-                if n > 0 { let _ = sys.discarded.fetch_add(n, .AcqRel) }
-                for k in kids { stop_kid(sys, me, k, i, shutdown) }
-                continue(move state, .Go, left)
-            }
-            .Reset => {
-                let (kids, watched) = slots[place].with { mut s => slot_reset(mut s) }
-                delist(sys, watched, Id { slot: i, gen })
-                for k in kids { stop_kid(sys, me, k, i, false) }
-                continue(move state, .Go, left)
-            }
-            .Renew => {
-                let .Some(a) = move state else { return }
-                let new = renew(move a)
-                let at = now()
-                match slots[place].with({ mut s => slot_renew(mut s, move new, at) }) {
-                    .Runs => { let _ = sys.restarts.fetch_add(1, .AcqRel) }
-                    .Waits { gen: g, after } => { add_alarm(sys.ready, Alarm { due: at.saturating_add(after), slot: i, gen: g }); return }
-                    .Stops => {}
+            .Rest => { gone(move mail); break }
+            .Yield => { gone(move mail); push_actor(sys.ready, me, i); break }
+            .Rare => {
+                gone(move mail)
+                let (after, back) = rare_step(sys, me, Id { slot: i, gen }, move mine, halt, shutting, handle, decide, renew, finish, discard, now)
+                mine = move back
+                match after {
+                    .Done => { break }
+                    .Free => { halt = false; rare = true }
+                    .Event { stops } => { halt = stops; rare = stops; left -= 1 }
                 }
-                continue(.None, .Go, left)
             }
-            .Finish => {
-                let .Some(a) = move state else { return }
-                let why = slots[place].with { mut s => slot_exit(mut s) }
-                match move finish(move a, why) {
-                    .Ok(_) => {}
-                    .Err(f) => if !(why is .Failed(_)) { why = .Failed(move f) }
-                }
-                retire(sys, me, i, move why)
-                return
+        }
+    }
+    gone(move mine)
+}
+
+/// What a rare step has done. Only an event counts towards the budget.
+@derive(Copy) priv enum After { Done, Free, Event { stops: bool } }
+
+/// One step of an actor that has just started or has news, is stopping or is being restarted. Answers with its state if
+/// the worker keeps it.
+@inline(never)
+priv fn rare_step<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(
+    sys: System<A, M, F>, me: u64, id: Id, move held: Option<A>, halt: bool, shutting: bool,
+    handle: (mut A, move Event<M, F>, Context<A, M, F>) -> Result<Next, F>,
+    decide: (A, F, Past) -> Directive,
+    renew: (move A) -> A,
+    finish: (move A, Exit<F>) -> Result<(), F>,
+    discard: (move M) -> (),
+    now: () -> u64,
+) -> (After, Option<A>) {
+    let slots = sys.slots.view_linear()
+    let (chore, state) = slots[id.slot.to_u64()].with { mut s => slot_rare(mut s, move held, halt, shutting) }
+    match move chore {
+        .Rest => (.Done, move state)
+        .Close => { close_actor(sys, me, id.slot, discard); (.Free, move state) }
+        .Handle(event) => {
+            let .Some(a) = move state else { stuck(move event); return (.Done, .None) }
+            let st = move a
+            let stops = match move handle(mut st, move event, Context<A, M, F> { sys, worker: me, me: id }) {
+                .Ok(n) => n == Next.Stop
+                .Err(f) => { fail_actor(sys, me, id, st, move f, decide, now); false }
             }
+            (.Event { stops }, .Some(move st))
+        }
+        .Renew => {
+            let .Some(a) = move state else { return (.Done, .None) }
+            (if renew_actor(sys, id.slot, move a, renew, now) { .Free } else { .Done }, .None)
+        }
+        .Finish(why) => {
+            let .Some(a) = move state else { return (.Done, .None) }
+            match move finish(move a, why) {
+                .Ok(_) => {}
+                .Err(f) => if !(why is .Failed(_)) { why = .Failed(move f) }
+            }
+            retire(sys, me, id.slot, move why)
+            (.Done, .None)
         }
     }
 }
 
-/// Asks the application what to do about the failure `f` of the actor in place `i`, unless it is
-/// stopping anyway.
-@cold
-priv fn judge_failure<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(
-    sys: System<A, M, F>, i: u32, a: A, move f: F, decide: (A, F, Past) -> Directive, now: () -> u64,
-) -> Verdict<F> {
-    if sys.shutting.load(.Acquire) { return .Broke(move f) }
+/// Empties the mailbox of a stopping actor and tells its children.
+@inline(never)
+priv fn close_actor<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(
+    sys: System<A, M, F>, at: u64, i: u32, discard: (move M) -> (),
+) {
+    let slots = sys.slots.view_linear()
+    let (mail, kids, shutdown) = slots[i.to_u64()].with { mut s => slot_strip(mut s) }
+    let n = mail_drain(move mail, discard)
+    if n > 0 { let _ = sys.discarded.fetch_add(n, .AcqRel) }
+    for k in kids { stop_kid(sys, at, k, i, shutdown) }
+}
+
+/// Exchanges the state of an actor that is restarted. False if it waits now.
+@inline(never)
+priv fn renew_actor<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(
+    sys: System<A, M, F>, i: u32, move a: A, renew: (move A) -> A, now: () -> u64,
+) -> bool {
+    let slots = sys.slots.view_linear()
+    let new = renew(move a)
     let at = now()
-    let calm = ns_of(sys.config.calm)
-    let v = sys.slots.view_linear()
-    let .Some(past) = v[i.to_u64()].with({ mut s => slot_judge(mut s, at, calm) }) else { return .Broke(move f) }
-    match decide(a, f, past) {
-        .Stop => .Broke(move f)
-        .Resume => .Go
-        .Restart { after } => .Again { why: move f, after: ns_of(after) }
+    match slots[i.to_u64()].with({ mut s => slot_renew(mut s, move new, at) }) {
+        .Runs => { let _ = sys.restarts.fetch_add(1, .AcqRel); true }
+        .Waits { gen, after } => {
+            let n = add_alarm(sys.ready, Alarm { due: at.saturating_add(after), slot: i, gen })
+            if n > 2 * sys.config.max_actors { drop_late_alarms(sys) }
+            false
+        }
+        .Stops => true
     }
+}
+
+/// Forgets the deadlines of actors that were stopped while they waited. Otherwise they would stay
+/// until they are due. At least half of them are such, so this pays for itself.
+@inline(never)
+priv fn drop_late_alarms<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(sys: System<A, M, F>) {
+    let slots = sys.slots.view_linear()
+    for a in take_alarms(sys.ready) {
+        // Adding one wakes a worker if nobody waits for it, as for a new one.
+        if slots[a.slot.to_u64()].with({ mut s => s.gen == a.gen && s.phase == Phase.Waiting }) { let _ = add_alarm(sys.ready, a) }
+    }
+}
+
+/// Does what the application decides about the failure `f` of the actor `id`. It is not asked if the
+/// actor is stopping anyway.
+@cold
+priv fn fail_actor<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(
+    sys: System<A, M, F>, at: u64, id: Id, a: A, move f: F, decide: (A, F, Past) -> Directive, now: () -> u64,
+) {
+    let v = sys.slots.view_linear()
+    let place = id.slot.to_u64()
+    let when = now()
+    let calm = ns_of(sys.config.calm)
+    let past = if sys.shutting.load(.Acquire) { Option<Past>.None } else { v[place].with { mut s => slot_judge(mut s, when, calm) } }
+    let what: Directive = if past is .Some(p) { decide(a, f, p) } else { .Stop }
+    match what {
+        .Resume => { return }
+        .Restart { after } => if v[place].with({ mut s => slot_again(mut s, ns_of(after)) }) {
+            let (kids, watched) = v[place].with { mut s => slot_reset(mut s) }
+            delist(sys, watched, id)
+            for k in kids { stop_kid(sys, at, k, id.slot, false) }
+            return
+        }
+        .Stop => {}
+    }
+    v[place].with { mut s => slot_break(mut s, move f) }
 }
 
 /// A negative duration is none.
@@ -203,17 +291,15 @@ priv fn retire<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Port
     sys: System<A, M, F>, at: u64, i: u32, move exit: Exit<F>,
 ) {
     let slots = sys.slots.view_linear()
-    let (parent, gen, watchers, watched) = slots[i.to_u64()].with { mut s =>
+    let (parent, gen, family) = slots[i.to_u64()].with { mut s =>
         let old = s.gen
         // Together with the new generation, so that a later `watch` sees that it is too late.
-        let tell = slot_watchers(mut s)
-        let seen = slot_blind(mut s)
+        let fam = std.mem.take(mut s.family)
         s.phase = .Free
-        s.family = .None
         s.trouble = .None
         s.scheduled = false
         s.gen = if old == std.u32.MAX { old } else { old + 1 }
-        (s.parent, old, tell, seen)
+        (s.parent, old, move fam)
     }
     if parent == NOBODY {
         sys.result.with { mut r => r = .Some(move exit) }
@@ -221,8 +307,10 @@ priv fn retire<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Port
         sys.ready.tokens.close()
         return
     }
-    delist(sys, watched, Id { slot: i, gen })
-    spread(sys, at, watchers, Id { slot: i, gen })
+    if family is .Some(f) { if f.view().watch is .Some(w) {
+        delist(sys, w.view().watching.items_view(), Id { slot: i, gen })
+        spread(sys, at, w.view().watchers.items_view(), Id { slot: i, gen })
+    } }
     // A place whose generations are used up is never taken again.
     let again = gen < std.u32.MAX
     let note = Note<F> { child: Id { slot: i, gen }, exit: move exit }

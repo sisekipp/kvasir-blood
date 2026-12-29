@@ -78,13 +78,13 @@ fn due_now(p: Pool) -> bool { next_due(p) != 0 && next_due(p) <= p.time }
 /// `look`: any queue, then a deadline that has passed.
 fn look_of(p: Pool, i: u8) -> Option<Pool> {
     if anywhere_of(p, i) is .Some(x) { return .Some(x) }
-    if !due_now(p) { return .None }
-    .Some(if p.first { Pool { first: false, ..p } } else { Pool { second: false, ..p } })
+    if due_now(p) { .Some(take_due_of(p)) } else { .None }
 }
+fn take_due_of(p: Pool) -> Pool { if p.first { Pool { first: false, ..p } } else { Pool { second: false, ..p } } }
 
 fn step_of(m: Sched, p: Pool, i: u8) -> Option<Pool> {
     match at(p, i) {
-        .Near => .Some(if near_of(p, i) is .Some(x) { go(x, i, .Found) } else if hunting(p, i) { go(p, i, .Steal) } else { go(p, i, .SearchOn) })
+        .Near => .Some(if near_of(p, i) is .Some(x) { go(x, i, .Found) } else if due_now(p) { go(take_due_of(p), i, .Found) } else if hunting(p, i) { go(p, i, .Steal) } else { go(p, i, .SearchOn) })
         .SearchOn => .Some(go(hunt(Pool { searching: p.searching + 1, ..p }, i, true), i, .Steal))
         .Steal => .Some(if steal_of(p, i) is .Some(x) { go(x, i, .Found) } else { go(p, i, .SearchOff) })
         .SearchOff => {

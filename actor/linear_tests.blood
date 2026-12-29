@@ -63,3 +63,34 @@ test "linear: every state and every message is given back exactly once" (seed: u
     let refused = l.refused.load(.Acquire)
     assert l.jobs.load(.Acquire) == (hired - refused) * 8
 }
+
+/// Hands every state on or back, and counts those that it made.
+fn supervise(l: Ledger, made: std.sync.Atomic<u64>, seed: u64) -> Outcome<u64> needs { std.tasks.Tasks, std.sys.Clock } {
+    run_supervised<Conn, Work, u64>(Conn { id: 9 }, .{ workers: 2, max_actors: 4, mailbox: 8 },
+        { (mut a: Conn, move e: Event<Work, u64>, c: Context<Conn, Work, u64>) -> Result<Next, u64> => handle_work(mut a, move e, c, l) },
+        { (_a: Conn, _f: u64, p: Past) -> Directive => if p.failures > 2 { .Stop } else { .Restart { after: std.time.millis(if p.failures == 1 { 0 } else { 5 }) } } },
+        { (move a: Conn) -> Conn => { let id = a.id + 10; a.close(l); let _ = made.fetch_add(1, .AcqRel); Conn { id } } },
+        { (move a: Conn, _x: Exit<u64>) -> Result<(), u64> => a.close(l); .Ok(()) },
+        { move w: Work => settle_work(move w, l) },
+        { sys: System<Conn, Work, u64> =>
+            let root: Ref<Work> = sys.root()
+            for k in 0u64..3 {
+                take_back(move sys.tell(root, Work.Hire), l)
+                take_back(move sys.tell(root, Work.Fail), l)
+                if (seed >> k) % 2 == 0 { let _ = try std.tasks.sleep(std.time.millis(4)) }
+            }
+            if seed % 3 == 0 { let _ = try std.tasks.sleep(std.time.millis(20)) }
+            sys.shutdown()
+        })
+}
+
+test "linear: every state is given back exactly once over several restarts" (seed: u64) {
+    let l = Ledger { closed: std.sync.Atomic.new(0u64), jobs: std.sync.Atomic.new(0u64), refused: std.sync.Atomic.new(0u64) }
+    let made = std.sync.Atomic.new(1u64)
+    let out = provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } { supervise(l, made, seed) }
+    // Each `Hire` that was handled makes three more. All of them have eight jobs, but for the refused.
+    let hired = l.closed.load(.Acquire) - made.load(.Acquire)
+    assert hired % 3 == 0 && hired <= 9
+    assert l.jobs.load(.Acquire) == (hired - l.refused.load(.Acquire)) * 8
+    assert out.restarts < made.load(.Acquire)
+}

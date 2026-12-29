@@ -51,62 +51,84 @@ priv struct Slot<A, M, F> {
     started: bool,
     scheduled: bool,
     shutdown: bool,
+    /// A child or a watched actor has ended, and the handler may not know yet.
+    news: bool,
 }
 
 /// No parent.
 priv const NOBODY: u32 = 0xFFFF_FFFFu32
 
-/// What the worker does next for an actor.
-priv enum Step<M, F> {
-    Handle(Event<M, F>),
-    /// The actor was told to stop: empty its mailbox and tell its children.
-    Close,
-    /// Its children have ended as well.
-    Finish,
-    /// The actor is going to be restarted: tell its children to stop and end its watches.
-    Reset,
-    /// Its children have ended, and it needs a new state.
-    Renew,
+/// What the worker does next for an actor, as far as it happens often.
+@derive(Copy, Eq)
+priv enum Step {
+    /// Process the message that was taken out.
+    Handle,
+    /// Something that `slot_rare` decides.
+    Rare,
     /// Nothing to do. The state is back in its slot.
     Rest,
     /// The budget is used up. The state is back in its slot, and the actor stays scheduled.
     Yield,
 }
 
-priv enum Verdict<F> { Go, Halt, Broke(F), Again { why: F, after: u64 } }
+/// The rest of it.
+priv enum Chore<M, F> {
+    Handle(Event<M, F>),
+    /// The actor was told to stop: empty its mailbox and tell its children.
+    Close,
+    /// Its children have ended as well.
+    Finish(Exit<F>),
+    /// It is being restarted. The children of its old state have ended, and it needs a new one.
+    Renew,
+    /// As in `Step`.
+    Rest,
+}
 
-/// Decides under the slot's lock what comes next. `held` is the state if the worker already has it.
+/// Decides under the slot's lock what comes next. `mine` is the state while the worker has it, and
+/// `mail` gets the next message. `halt` says that the actor wants to stop.
+///
+/// This runs for every message, so everything that is rare is left to `slot_rare`, which takes the
+/// lock once more. `Mutex.with` moves the slot out and back, and that is fast only as long as the
+/// slot stays in registers: it must not be passed to a function that is not inlined here.
+@inline
 priv fn slot_next<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(
-    mut s: Slot<A, M, F>, move held: Option<A>, move verdict: Verdict<F>, left: u64, shutting: bool,
-) -> (Step<M, F>, Option<A>) {
-    let mine = move held
+    mut s: Slot<A, M, F>, mut mine: Option<A>, mut mail: Option<M>, halt: bool, left: u64, shutting: bool,
+) -> Step {
     if mine is .None { std.mem.swap(mut s.state, mut mine) }
+    if halt { slot_stop(mut s, false) }
     if shutting { slot_stop(mut s, true) }
-    match move verdict {
-        .Go => {}
-        .Halt => slot_stop(mut s, false)
-        .Broke(f) => slot_break(mut s, move f)
-        .Again { why, after } => {
-            // Stopping wins if somebody was faster.
-            if s.phase == Phase.Running {
-                slot_delay(mut s, after)
-                s.phase = .Restarting
-                return (.Reset, move mine)
-            }
-            slot_break(mut s, move why)
-        }
-    }
+    // Before `Started`, so that an actor that fails there each time does not keep the worker.
     if left == 0 {
         std.mem.swap(mut s.state, mut mine)
-        return (.Yield, move mine)
+        return .Yield
     }
+    if !s.started || s.news || s.phase != Phase.Running { return .Rare }
+    match move mail_pop(mut s.mail) {
+        .Some(m) => {
+            let one: Option<M> = .Some(move m)
+            std.mem.swap(mut mail, mut one)
+            gone(move one)
+            .Handle
+        }
+        .None => { s.rest(mut mine); .Rest }
+    }
+}
+
+/// The same for an actor that has just started or has news, is stopping or is being restarted.
+priv fn slot_rare<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(
+    mut s: Slot<A, M, F>, move held: Option<A>, halt: bool, shutting: bool,
+) -> (Chore<M, F>, Option<A>) {
+    let mine = move held
+    if mine is .None { std.mem.swap(mut s.state, mut mine) }
+    if halt { slot_stop(mut s, false) }
+    if shutting { slot_stop(mut s, true) }
     if !s.started {
         s.started = true
         return (.Handle(.Started), move mine)
     }
     if s.phase == Phase.Restarting {
         // The new state does not know the children of the old one.
-        if slot_orphaned(mut s) { return s.rest(move mine) }
+        if slot_orphaned(mut s) { s.rest(mut mine); return (.Rest, move mine) }
         return (.Renew, move mine)
     }
     if s.pop_note() is .Some(n) {
@@ -114,20 +136,23 @@ priv fn slot_next<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.P
         return (.Handle(.ChildEnded { child, exit }), move mine)
     }
     if slot_news(mut s) is .Some(id) { return (.Handle(.WatchedEnded { id }), move mine) }
+    s.news = false
     match s.phase {
         .Running => match move mail_pop(mut s.mail) {
             .Some(m) => (.Handle(.Message(move m)), move mine)
-            .None => s.rest(move mine)
+            .None => { s.rest(mut mine); (.Rest, move mine) }
         }
+        .Restarting | .Waiting => { s.rest(mut mine); (.Rest, move mine) }
         .Stopping => {
             s.phase = .Closed
-            (.Close, move mine)
+            // Most actors end without messages or children. A small mailbox stays for the next one.
+            if s.mail.len > 0 || s.mail.cells.len_linear() > 4 || s.family is .Some(_) { return (.Close, move mine) }
+            (.Finish(slot_exit(mut s)), move mine)
         }
-        .Restarting | .Waiting => s.rest(move mine)
         .Closed | .Free => {
             let waiting = if s.family is .Some(f) { f.view().kids.len() > 0 } else { false }
-            if waiting { return s.rest(move mine) }
-            (.Finish, move mine)
+            if waiting { s.rest(mut mine); return (.Rest, move mine) }
+            (.Finish(slot_exit(mut s)), move mine)
         }
     }
 }
@@ -176,11 +201,17 @@ priv fn slot_judge<A: ?Discard, M: ?Discard, F: std.Portable + std.Storable>(mut
     .Some(Past { failures })
 }
 
-priv fn slot_delay<A: ?Discard, M: ?Discard, F: std.Portable + std.Storable>(mut s: Slot<A, M, F>, after: u64) {
+/// The actor will start again after `after` nanoseconds. False if it was told to stop in the
+/// meantime: stopping wins.
+@cold
+priv fn slot_again<A: ?Discard, M: ?Discard, F: std.Portable + std.Storable>(mut s: Slot<A, M, F>, after: u64) -> bool {
+    if s.phase != Phase.Running { return false }
+    s.phase = .Restarting
     let b = trouble_of(mut s)
     let all = b.view_of_mut()
     all[0].after = after
     s.trouble = .Some(move b)
+    true
 }
 
 /// Forgets the news about ended children and answers whether some are still alive.
@@ -238,13 +269,11 @@ priv fn slot_ring<A: ?Discard, M: ?Discard, F: std.Portable + std.Storable>(mut 
     .Runs
 }
 
-priv fn Slot.rest<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(
-    mut s: Slot<A, M, F>, move mine: Option<A>,
-) -> (Step<M, F>, Option<A>) {
-    let back = move mine
-    std.mem.swap(mut s.state, mut back)
+/// Puts the state back.
+@inline
+priv fn Slot.rest<A: ?Discard + std.Portable + std.Storable, M: ?Discard, F>(mut s: Slot<A, M, F>, mut mine: Option<A>) {
+    std.mem.swap(mut s.state, mut mine)
     s.scheduled = false
-    (.Rest, move back)
 }
 
 /// Marks an actor as stopping. Afterwards nothing changes why it ends, except a failure.
@@ -281,7 +310,7 @@ priv fn slot_offer<A: ?Discard, M: ?Discard + std.Portable + std.Storable, F, P:
     mut s: Slot<A, M, F>, to: Ref<P>, move msg: P, limit: u64,
 ) -> (Result<(), Refused<P>>, bool) {
     let runs = s.phase == Phase.Running
-    if s.gen != to.to.gen || !(runs || alive(s.phase)) { return (.Err(.Stopped { msg: move msg }), false) }
+    if s.gen != to.to.gen || (!runs && !alive(s.phase)) { return (.Err(.Stopped { msg: move msg }), false) }
     if s.mail.len.to_u64() >= limit { return (.Err(.Full { msg: move msg }), false) }
     mail_push(mut s.mail, move Protocol.wrap(move msg))
     // A restarting actor gets to its messages later.
@@ -327,6 +356,7 @@ priv fn slot_bereave<A: ?Discard, M: ?Discard, F: std.Portable + std.Storable>(
     if r < all[0].kids.len() { rank[all[0].kids[r].to_u64()].store(r.to_u32(), .Relaxed) }
     all[0].ended.push(move note)
     s.family = .Some(move f)
+    s.news = true
     slot_schedule(mut s)
 }
 
@@ -339,6 +369,7 @@ priv fn slot_settle<A: ?Discard + std.Storable, M: ?Discard, F>(mut s: Slot<A, M
     s.phase = .Running
     s.started = false
     s.shutdown = false
+    s.news = false
     s.scheduled = true
     s.gen
 }

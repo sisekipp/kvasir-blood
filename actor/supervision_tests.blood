@@ -41,6 +41,16 @@ test "supervision: the root is restarted" (seed: u64) {
     assert out.restarts == 2 && out.exit is .Stopped && out.discarded == 0
 }
 
+test "supervision: the restarts of all actors are counted" (seed: u64) {
+    let _ = seed
+    let l = lab_new()
+    let out = provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        play_on(l, small(), [.SpawnWeak { name: 1, starts: 2 }, .SpawnWeak { name: 2, starts: 1 }], three()) { sys => wait_ms(1000); tell_to(l, sys, 0, .Halt) }
+    }
+    let _ = lab_close(move l)
+    assert out.exit is .Stopped && out.restarts == 3
+}
+
 test "supervision: going on keeps state, children and messages" (seed: u64) {
     let _ = seed
     let l = lab_new()
@@ -178,6 +188,30 @@ test "supervision: a cancelled scope ends the wait" (seed: u64) {
     assert took < 40
     let log = lab_close(move l)
     assert times(log, .Finished(1, .Shutdown)) == 1 && times(log, .Started(1)) == 1
+}
+
+test "supervision: deadlines of actors that were stopped do not pile up" {
+    let l = lab_new()
+    let hour = Backoff.new(std.time.seconds(3600), std.time.seconds(3600), 3)
+    let most = std.sync.Atomic.new(0u64)
+    let _ = provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        play_on(l, Config { max_actors: 4, ..small() }, [.Spawn { name: 1, then: [.Fail(50)] }], hour) { sys =>
+            for _ in 0..40 {
+                tell_to(l, sys, 0, .Spawn { name: 2, then: [.Fail(50)] })
+                settle()
+                tell_to(l, sys, 0, .StopKid(2))
+                settle()
+                let n = sys.ready.alarms.with { mut h => h.len() }
+                if n > most.load(.Acquire) { most.store(n, .Release) }
+            }
+            // The one that still waits has not been forgotten.
+            wait_ms(3600_000)
+            expect(l, starts_of(l, 1).len() == 2)
+            sys.shutdown()
+        }
+    }
+    assert most.load(.Acquire) <= 9
+    let _ = lab_close(move l)
 }
 
 test "supervision: failures move up one level" (seed: u64) {

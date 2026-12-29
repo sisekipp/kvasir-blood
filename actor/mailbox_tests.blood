@@ -63,3 +63,29 @@ fn scrap<A: std.Portable + std.Storable, M: std.Portable + std.Storable, F: std.
     scheduler_close(move ready)
     let _ = result.into_inner()
 }
+
+/// One whole turn, with supervision: the message is taken, handled, and the actor rests again.
+@budget(max_heap_allocs: 0)
+fn whole_turn(sys: System<u64, u64, u64>) {
+    take_turn(sys, 0, 0,
+        { (mut a: u64, move e: Event<u64, u64>, _c: Context<u64, u64, u64>) -> Result<Next, u64> => if e is .Message(k) { a += k }; .Ok(.Continue) },
+        { (_a: u64, _f: u64, _p: Past) -> Directive => .Restart { after: std.time.millis(1) } },
+        { (move a: u64) -> u64 => a },
+        { (move _a: u64, _x: Exit<u64>) -> Result<(), u64> => .Ok(()) },
+        { move _m: u64 => () },
+        { () -> u64 => 0 })
+}
+
+test "mailbox: a message that does not fail allocates nothing, also with supervision" {
+    let sys = system_new<u64, u64, u64>(0, .{})
+    let r: Ref<u64> = sys.root()
+    let slots = sys.slots.view_linear()
+    let all: u64 = 0
+    for k in 0u64..100 {
+        let _ = sys.tell(r, k)
+        all += k
+        whole_turn(sys)
+    }
+    assert slots[0].with({ mut s => s.state is .Some(a) && a == all && s.trouble is .None })
+    scrap(move sys)
+}

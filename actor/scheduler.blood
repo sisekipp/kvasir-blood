@@ -40,11 +40,13 @@ priv struct Times { next: std.sync.Atomic<u64>, guard: std.sync.Atomic<u64> }
 
 priv const NEVER: u64 = std.u64.MAX
 
-/// What a worker has found: an actor to run, or one whose delay is over.
-@derive(Copy) priv enum Find { Run(u32), Ring(Alarm) }
+/// Stands for `Hunt.alarm` where otherwise an actor is found. No system has that many places.
+priv const RINGS: u32 = 0xFFFF_FFFEu32
 
 /// What a worker remembers between two actors.
-priv struct Hunt { me: u64, turn: u64, searching: bool, loot: Vec<u32> }
+priv struct Hunt { me: u64, turn: u64, searching: bool, loot: Vec<u32>,
+    /// The deadline that has passed, if `RINGS` was found.
+    alarm: Alarm }
 
 /// How often the watch looks around.
 priv const WATCH_NS: u64 = 1_000_000
@@ -69,7 +71,7 @@ priv fn scheduler_close(move s: Scheduler) {
     tokens.release()
 }
 
-priv fn hunt_new(me: u64) -> Hunt { Hunt { me, turn: me, searching: false, loot: [] } }
+priv fn hunt_new(me: u64) -> Hunt { Hunt { me, turn: me, searching: false, loot: [], alarm: Alarm { due: 0, slot: 0, gen: 0 } } }
 
 /// Adds an actor to queue `at`, the pushing worker's own one or `workers` for anybody else.
 @inline
@@ -104,10 +106,20 @@ priv fn claim(idle: std.sync.Atomic<u64>) -> bool {
     false
 }
 
-/// Adds a deadline. If it is the earliest, the sleeping workers may all plan to wake up later.
-priv fn add_alarm(s: Scheduler, a: Alarm) {
-    let first = s.alarms.with { mut h => h.push(std.Reverse.new(a)); set_next(s, h) == a.due }
+/// Adds a deadline and answers how many there are now. If it is the earliest, the sleeping workers
+/// may all plan to wake up later.
+priv fn add_alarm(s: Scheduler, a: Alarm) -> u64 {
+    let (first, n) = s.alarms.with { mut h => h.push(std.Reverse.new(a)); (set_next(s, h) == a.due, h.len()) }
     if first && !s.watch.load(.SeqCst) && s.times.value.guard.load(.SeqCst) > a.due { wake_one(s) }
+    n
+}
+
+/// Takes all deadlines out.
+priv fn take_alarms(s: Scheduler) -> Vec<Alarm> {
+    let h = s.alarms.with { mut h => let old = std.mem.replace(mut h, std.BinaryHeap.new<std.Reverse<Alarm>>()); let _ = set_next(s, h); old }
+    let out: Vec<Alarm> = []
+    for a in h.into_vec() { out.push(a.value) }
+    out
 }
 
 /// Runs under the lock of `alarms`.
@@ -119,32 +131,38 @@ priv fn set_next(s: Scheduler, h: std.BinaryHeap<std.Reverse<Alarm>>) -> u64 {
 
 /// Takes the earliest deadline if it has passed.
 @inline
-priv fn take_due(s: Scheduler, now: () -> u64) -> Option<Alarm> {
+priv fn take_due(s: Scheduler, mut h: Hunt, now: () -> u64) -> Option<u32> {
     let due = s.times.value.next.load(.SeqCst)
     if due == NEVER { return .None }
-    let at = now()
+    take_alarm(s, mut h, due, now())
+}
+@cold
+priv fn take_alarm(s: Scheduler, mut h: Hunt, due: u64, at: u64) -> Option<u32> {
     if due > at { return .None }
-    s.alarms.with { mut h =>
+    let got = s.alarms.with { mut h =>
         let a: Option<Alarm> = if h.peek_view() is .Some(x) { if x.value.due <= at { .Some(x.value) } else { .None } } else { .None }
         if a is .Some(_) { let _ = h.pop(); let _ = set_next(s, h) }
         a
     }
+    let .Some(a) = got else { return .None }
+    h.alarm = a
+    .Some(RINGS)
 }
 
-/// Waits for something to do. `None` means that the scheduler was closed or the surrounding scope
+/// Waits for an actor to run, or `RINGS` for a deadline that has passed. `None` means that the scheduler was closed or the surrounding scope
 /// was cancelled, and that no actor was ready.
-priv fn next_job(s: Scheduler, mut h: Hunt, now: () -> u64) -> Option<Find> {
+priv fn next_job(s: Scheduler, mut h: Hunt, now: () -> u64) -> Option<u32> {
     h.turn = h.turn.wrapping_add(1)
     // Deadlines have their turn also when there is always an actor to run.
-    if h.turn % 16 == 0 { if take_due(s, now) is .Some(a) { found(s, mut h); return .Some(.Ring(a)) } }
-    if near(s, h.me, h.turn) is .Some(i) { found(s, mut h); return .Some(.Run(i)) }
-    if take_due(s, now) is .Some(a) { found(s, mut h); return .Some(.Ring(a)) }
+    if h.turn % 16 == 0 { if take_due(s, mut h, now) is .Some(i) { found(s, mut h); return .Some(i) } }
+    if near(s, h.me, h.turn) is .Some(i) { found(s, mut h); return .Some(i) }
+    if take_due(s, mut h, now) is .Some(i) { found(s, mut h); return .Some(i) }
     if !h.searching {
         h.searching = true
         let _ = s.searching.value.fetch_add(1, .SeqCst)
     }
     loop {
-        if steal(s, h.me, mut h.loot) is .Some(i) { found(s, mut h); return .Some(.Run(i)) }
+        if steal(s, h.me, mut h.loot) is .Some(i) { found(s, mut h); return .Some(i) }
         stop_search(s, mut h)
         // First count as idle, then look once more. A push does it the other way round: first add
         // the actor, then look for idle workers. So at least one of the two sees the other.
@@ -159,18 +177,17 @@ priv fn next_job(s: Scheduler, mut h: Hunt, now: () -> u64) -> Option<Find> {
             .Found(j) => { found(s, mut h); return .Some(j) }
             .Closed => { let _ = claim(s.idle.value); return .None }
         }
-        if near(s, h.me, 0) is .Some(i) { found(s, mut h); return .Some(.Run(i)) }
-        if take_due(s, now) is .Some(a) { found(s, mut h); return .Some(.Ring(a)) }
+        if near(s, h.me, 0) is .Some(i) { found(s, mut h); return .Some(i) }
+        if take_due(s, mut h, now) is .Some(i) { found(s, mut h); return .Some(i) }
     }
 }
 
-priv fn look(s: Scheduler, mut h: Hunt, now: () -> u64) -> Option<Find> {
-    if anywhere(s, mut h) is .Some(i) { return .Some(.Run(i)) }
-    if take_due(s, now) is .Some(a) { return .Some(.Ring(a)) }
-    .None
+priv fn look(s: Scheduler, mut h: Hunt, now: () -> u64) -> Option<u32> {
+    if anywhere(s, mut h) is .Some(i) { return .Some(i) }
+    take_due(s, mut h, now)
 }
 
-@derive(Copy) priv enum Woken { Token, Found(Find), Closed }
+@derive(Copy) priv enum Woken { Token, Found(u32), Closed }
 
 /// Sleeps until there is a token. While other workers run, one of the sleepers keeps watch. While
 /// all of them sleep, one of them does so only until the next deadline.
