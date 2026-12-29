@@ -17,6 +17,10 @@ Kvasir is an actor toolkit for [Blood](https://github.com/anomalyco/blood). It t
 [Apache Pekko](https://github.com/apache/pekko), such as typed actors, supervision and mailboxes, and builds them on what
 Blood is good at: ownership, effects and structured concurrency.
 
+<a href="docs/assets/kvasir.mp4"><img src="docs/assets/kvasir.webp" width="860" alt="The film: an actor handles deposits and withdrawals one at a time, fails, starts again and finds its messages waiting. A full mailbox hands a message back. Two tellers lose a payment, and Kvasir plays every order and shows a shortest way to the mistake."></a>
+
+<sub>[With sound](docs/assets/kvasir.mp4). [The film](docs/film/main.blood) is written in Blood as well, with [Bloodshot](https://github.com/anomalyco/bloodshot).</sub>
+
 - **A message is never lost in silence.** If a mailbox is full or the actor is gone, the sender gets the message back.
 - **A question always has an outcome.** An actor that asks another one is told exactly once: the answer, or that there was none in
   time.
