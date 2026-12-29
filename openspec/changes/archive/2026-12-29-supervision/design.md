@@ -2,7 +2,7 @@
 
 ## Context
 
-See `proposal.md` for the motivation. `kvasir.actor` works as described in the [design of `actor-core`](../archive/2026-12-29-actor-core/design.md): actors are records in a table, workers run them in turns, and a failure takes the same path as a stop. The model of the life cycle already contains a restart.
+See `proposal.md` for the motivation. `kvasir.actor` works as described in the [design of `actor-core`](../2026-12-29-actor-core/design.md): actors are records in a table, workers run them in turns, and a failure takes the same path as a stop. The model of the life cycle already contains a restart.
 
 Checked against **Blood 0.0.26** on Linux x86-64 with a small program that is not part of this change. The Blood documentation it relies on: [concurrency](https://github.com/anomalyco/blood/blob/HEAD/docs/guide/concurrency.md), [effects](https://github.com/anomalyco/blood/blob/HEAD/docs/guide/effects.md), [ownership](https://github.com/anomalyco/blood/blob/HEAD/docs/guide/ownership.md) and [`verify`](https://github.com/anomalyco/blood/tree/HEAD/pkg/verify).
 
@@ -143,7 +143,17 @@ Measured on 4 virtual Xeon cores at 2.1 GHz with Blood 0.0.26, old and new versi
 
 A message is fast because its slot stays in registers. `Mutex.with` moves the whole slot out and back, so the first version, which decided about restarts and news in the same function, made every message 8 to 17% slower. Now that function only knows four answers, and everything rare takes the lock a second time. A fifth small field in the slot cost another 3 to 5%, which is why `todo` shares a byte.
 
-Many senders to one receiver got slower with several workers. The critical sections are the same as before, but the threads get in each other's way more often. The remedy is to take several messages out under one lock. That changes the protocol and belongs into a change of its own.
+Many senders to one receiver looked slower with several workers. **Corrected after the change was merged:** the library is not the reason. The same library, built into two versions of the benchmark program, was once 17% slower than before and once 4% faster, with two workers and on a quieter machine. The compiler arranges the code differently, and with several threads on one lock that decides how often they put each other to sleep.
+
+Three remedies were tried as prototypes, against 11.2, 8.0 and 7.5 million messages/s with one, two and four workers:
+
+| Prototype | 1 worker | 2 workers | 4 workers |
+| --- | --- | --- | --- |
+| The receiver takes up to 16 messages under one lock | 13.9 | 8.7 | 8.1 |
+| A sender tries again for a moment before it waits for the lock | 11.8 | 2.5 | 2.1 |
+| Both | 14.0 | 2.8 | 2.6 |
+
+Taking several messages at once gains 24% with one worker and less than 10% with several. In return, messages would have to go back into the mailbox when an actor fails or stops, and every message would need another check for a stop. That is not worth it now. Trying again is harmful: a sender that sleeps leaves the lock to the others, and they get more done.
 
 ## Risks / Trade-offs
 
