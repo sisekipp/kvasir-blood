@@ -15,9 +15,12 @@ This design was checked against **Blood 0.0.26** (`#9278c48e`) on Linux x86-64, 
 | Can a worker catch whatever a generic handler `fails` with? | No, `check` refuses it. A handler that returns a `Result` works. |
 | What does a trap in a task do? | It ends the process with exit code 101. |
 | Does cancelling a scope wake a waiting receiver? | Yes. |
+| Can messages and states be `linear`, so that the compiler refuses to lose them? | Yes. A refused message came back, queued ones went to a discard function, and the state went to a finish function. |
+| Can limits be refined types? | Yes. `check` refuses a literal of 0 workers. |
+| Can `verify` handle the stop protocol? | Yes, for a chain of three actors: 15 states, safe, and every stop of the root leads to the end. A planted mistake (parent ends early) was caught. |
 | Can the worker loop run under the deterministic scheduler? | Yes. A test with two workers passed in the VM with eight different cases. |
 
-The programs did not cover stopping of subtrees, child notifications, bounded mailboxes or generations.
+The programs did not cover the implementation of subtree stops, child notifications or generations, or these parts working together.
 
 ## Goals / Non-Goals
 
@@ -54,9 +57,13 @@ enum Msg { Cart(CartMsg), Payment(PaymentMsg) }
 
 *Different from Pekko:* a Pekko system is open, and a library can add its own actors. Here the application lists its kinds of actors. The wrapping is boilerplate that a later `@derive` could generate.
 
-### 3. The handler is a closure passed to `run`
+### 3. Three closures passed to `run`
 
-`run` takes one handler that receives the actor's state, an event and a context, and returns `Result<Next, F>`, where `Next` is `Continue` or `Stop`. The application matches on its state enum and calls ordinary functions. Because the closure is passed directly to a call, effects stay visible in the caller's `needs`, and tests can replace services as in any Blood code.
+- `handle` receives the actor's state, an event and a context, and returns `Result<Next, F>`, where `Next` is `Continue` or `Stop`.
+- `finish` takes ownership of the state when the actor ends, and learns why it ended.
+- `discard` takes ownership of each accepted message that is no longer processed.
+
+The application matches on its state enum and calls ordinary functions. Because the closures are passed directly to a call, effects stay visible in the caller's `needs`, and tests can replace services as in any Blood code.
 
 *Alternative: a trait with a `receive` method.* Blood keeps trait methods pure, as [blood-actor's README](https://github.com/logres-io/blood-actor#blood-actor-experimental) points out, so handlers could not perform I/O. *Alternative: a handler that `fails`.* The worker cannot catch an open failure row. Application functions can still use `fails`; the handler converts with `try`.
 
@@ -65,23 +72,23 @@ enum Msg { Cart(CartMsg), Payment(PaymentMsg) }
 ### 4. Events: messages and notifications in one handler
 
 ```blood
-enum Event<M, F> { Started, Message(M), ChildEnded { child: Id, exit: Exit<F> }, Stopping }
+enum Event<M, F> { Started, Message(M), ChildEnded { child: Id, exit: Exit<F> } }
 ```
 
-Notifications have their own queue and run before messages, so a full mailbox cannot hold them up. That queue is bounded by the number of children plus two. These correspond to Pekko's signals `Terminated` and `PostStop`.
+Notifications have their own queue and run before messages, so a full mailbox cannot hold them up. That queue is bounded by the number of children plus one. The stop notification is the call of `finish`. The two correspond to Pekko's signals `Terminated` and `PostStop`.
 
 ### 5. Bounded mailboxes, and refused messages come back
 
 Mailboxes are bounded, with a default of 1,024 messages that `run`'s configuration can change. `tell` returns `Result<(), Refused<P>>`, which contains the original message. There is no waiting variant: if handlers waited for each other's mailboxes, all workers could block each other.
 
-Messages must be `Portable`, `Storable` and discardable, because stopping an actor discards its queue. Linear messages are left for a later change.
+Messages and states must be `Portable` and `Storable`, but may be `linear` (`?Discard`). Kvasir's own code can then not lose one either, because the compiler refuses it. An application with ordinary messages passes a `discard` that does nothing.
 
 *Different from Pekko:* mailboxes there are unbounded by default, and undeliverable messages go to dead letters. In Blood the sender still has a use for a value that was not taken, and ignoring the result is a visible choice.
 
 ### 6. Stopping happens in two phases
 
-1. The actor becomes `Stopping`: sends and spawns are refused, its queue is discarded and counted, and its children are told to stop.
-2. When the last child has ended, the actor handles `Stopping`, its slot is freed and its parent gets `ChildEnded`.
+1. The actor becomes `Stopping`: sends and spawns are refused, its queue goes to `discard` and is counted, and its children are told to stop.
+2. When the last child has ended, the state goes to `finish`, its slot is freed and its parent gets `ChildEnded`.
 
 A failure takes the same path with a different `Exit`. Shutdown is a stop of the root. When the surrounding scope is cancelled, waiting workers wake up and the thread that called `run` completes the stop protocol before returning, since cancelled channels can no longer schedule it.
 
@@ -95,11 +102,47 @@ A failure takes the same path with a different `Exit`. Shutdown is a stop of the
 
 A worker processes at most 16 messages of an actor per turn, then puts it at the end of the queue. The number is configurable.
 
+### 9. Blood features this change uses
+
+| Feature | Use |
+| --- | --- |
+| Ownership and `linear` types | Messages, states and refused sends (decisions 3 and 5) |
+| Effects (`needs`, `provide`) | Handlers perform I/O under the caller's `needs`; tests replace services |
+| Typed failures | `Result<Next, F>` and `Exit<F>` |
+| Structured concurrency and cancellation | One scope, a worker pool, shutdown on cancellation |
+| Refined types | Ranges for workers, `max_actors`, mailbox size and budget |
+| Contracts (`requires`, `ensures`) | Internal rules, such as a slot being free before it is reused. Public misuse gets a typed refusal, because a broken contract ends the process |
+| `@derive` | `Copy`, `Eq`, `Hash` and `Show` where they fit, and `verify.Statechart` for the lifecycle, so that the diagram in the documentation comes from the code |
+| `@budget` | Tests that sending into a mailbox with reserved space does not allocate |
+| Package capabilities | `caps: []`, so the package cannot open files or sockets itself |
+
+Left out: `Unsafe` and FFI, because nothing here needs them. A `@derive` that generates message wrapping is planned for later. WebAssembly is a non-goal of this change.
+
+### 10. What each kind of test is for
+
+| Tool | What it checks |
+| --- | --- |
+| `Spec.explore` | Safety of the lifecycle and mailbox protocols in every reachable state |
+| `Spec.liveness` | A stop request always leads to the end; an accepted message is eventually processed or discarded |
+| `verify.breaks`, `assert_all_break` | Planted mistakes are caught, so a green model means something |
+| `Spec.conform`, `Spec.refine` | The implementation follows the model step by step |
+| `Spec.linearizable` | Concurrent calls of `tell`, `spawn` and stop behave as if they happened one after another |
+| `verify.property`, `verify.compare` | Random actor trees and message sequences, and the mailbox against a simple reference |
+| `ReachTracker` | Rare cases, such as "full" during a stop, really occur in the random tests |
+| Seeded VM tests, `--fuzz`, `--replay` | Many interleavings, and failures that can be repeated exactly |
+| Test layers such as `Clock.Test` and `Stdio.Capture` | Handlers with effects, without the real outside world |
+| `--tsan`, `--asan`, `--release` | Real threads and optimised builds, which the VM does not cover |
+| `blood bench`, `blood profile --heap-live` | Cost per message, and nothing left on the heap after a run |
+
+`Spec.fold` for symmetric states is added only if the models become too large, because liveness cannot be proven on folded states. UI, SQL and network test tools do not apply.
+
 ## Risks / Trade-offs
 
 - [A handler that blocks occupies a worker, and enough of them stall the system] → The documentation says so. The number of workers is configurable, and slow work belongs in the caller's own tasks, which report back through a reference.
 - [A trap in any handler ends the process, so Kvasir cannot offer Erlang-style "let it crash" for defects] → The specs state it, and `supervision` will only cover typed failures. Handlers should use checked operations on untrusted input.
 - [The application-wide enums become unwieldy] → Accepted for now. To be reviewed with the first real example, before the API is called stable.
+- [Linear types make signatures and small examples heavier] → The documentation starts with ordinary messages and shows linear ones second.
+- [Models can drift away from the code] → Conformance tests tie both together and run with every `blood test`.
 - [`max_actors` reserves memory up front] → Small default, measured in the tasks.
 - [Blood changes incompatibly before 1.0] → Pin the toolchain version in the package and keep Blood syntax out of the specs.
 - [Stopping, sending and spawning at the same time is easy to get wrong] → The protocol is model-checked before it is implemented, and deliberate mistakes must be caught.

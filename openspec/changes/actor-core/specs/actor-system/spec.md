@@ -31,7 +31,7 @@ The system SHALL accept a shutdown request from inside and outside its actors. A
 #### Scenario: Shutdown with queued messages
 - **GIVEN** an actor that is processing one message and has three more queued
 - **WHEN** a shutdown is requested
-- **THEN** the current message is completed, the three queued ones are discarded, and the run returns
+- **THEN** the current message is completed, the three queued ones are handed to the application as discarded, and the run returns
 
 #### Scenario: Repeated request
 - **WHEN** a shutdown is requested twice
@@ -59,6 +59,13 @@ The system SHALL have a configured maximum of live actors. The place of a stoppe
 - **GIVEN** a system at its limit
 - **WHEN** one actor has stopped and another is spawned
 - **THEN** the spawn succeeds
+
+### Requirement: Invalid limits are rejected
+The system SHALL NOT start with a limit outside its documented range, such as zero workers.
+
+#### Scenario: Zero workers
+- **WHEN** a program configures a system with zero workers
+- **THEN** it is rejected before any actor starts
 
 ### Requirement: Fair turns
 An actor with a constantly filled mailbox SHALL NOT keep other actors from processing messages, provided that every handler returns.

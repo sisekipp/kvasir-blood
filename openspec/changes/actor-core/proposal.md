@@ -11,6 +11,8 @@ Blood has tasks, channels and cancellation, but no general in-process actor tool
 - Add bounded mailboxes with a defined message order.
 - Add spawning of child actors, stopping of whole subtrees, and a notification to the parent when a child ends.
 - Add typed handler failures that end one actor and leave the rest running.
+- Let actors own resources and messages that must not be lost. The compiler and the toolkit together make sure that each one is handed on or given back.
+- Check the protocols with Blood's model checker before and after they are implemented.
 
 The concepts come from Apache Pekko: [actors](https://github.com/apache/pekko/blob/main/docs/src/main/paradox/typed/actors.md), [actor lifecycle](https://github.com/apache/pekko/blob/main/docs/src/main/paradox/typed/actor-lifecycle.md), [mailboxes](https://github.com/apache/pekko/blob/main/docs/src/main/paradox/typed/mailboxes.md) and [message ordering](https://github.com/apache/pekko/blob/main/docs/src/main/paradox/general/message-delivery-reliability.md). The API is designed for Blood, and no Pekko code is ported.
 

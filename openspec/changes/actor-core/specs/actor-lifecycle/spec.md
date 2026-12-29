@@ -37,6 +37,18 @@ Every actor SHALL be notified exactly once before its first message, and exactly
 - **WHEN** an actor is stopped before it has processed anything
 - **THEN** it receives the start notification and then the stop notification
 
+### Requirement: The state is given back
+When an actor ends, its state SHALL be handed to the application exactly once, so that an actor can own resources that must be released.
+
+#### Scenario: Actor owns a connection
+- **GIVEN** an actor whose state owns an open connection
+- **WHEN** the actor stops, fails or is shut down
+- **THEN** the application receives the state together with the stop notification and closes the connection
+
+#### Scenario: Forgotten release
+- **WHEN** a program's stop handling neither releases nor hands on a resource that must be released
+- **THEN** the program does not compile
+
 ### Requirement: Stop itself
 An actor SHALL be able to stop itself as the result of processing a message. It SHALL process no further message.
 

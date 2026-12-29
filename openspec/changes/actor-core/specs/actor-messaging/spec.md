@@ -46,7 +46,7 @@ A send that cannot be accepted SHALL be refused with a reason, "full" or "stoppe
 - **THEN** the sender gets "stopped", and the new actor receives nothing
 
 ### Requirement: Accepted messages are processed at most once
-An accepted message SHALL be processed at most once. It SHALL be discarded only if its recipient stops or fails before reaching it, and the run's result SHALL state how many were discarded.
+An accepted message SHALL be processed at most once. It SHALL be discarded only if its recipient stops or fails before reaching it.
 
 #### Scenario: Recipient keeps running
 - **WHEN** a message is accepted and the recipient neither stops nor fails
@@ -55,7 +55,15 @@ An accepted message SHALL be processed at most once. It SHALL be discarded only 
 #### Scenario: Recipient fails first
 - **GIVEN** a recipient with three queued messages
 - **WHEN** it fails on the first
-- **THEN** the other two are not processed, and the run reports two discarded messages
+- **THEN** the other two are not processed
+
+### Requirement: Discarded messages are handed over
+Every discarded message SHALL be handed to the application exactly once, and the run's result SHALL state how many there were. This SHALL also hold for messages that the language does not allow a program to drop.
+
+#### Scenario: Message that owns a resource
+- **GIVEN** a stopped actor whose mailbox still held a message that owns an open file
+- **WHEN** the message is discarded
+- **THEN** the application receives it and can close the file
 
 ### Requirement: Order between two actors
 Messages that one sender sends directly to one recipient SHALL be processed in the order in which they were accepted. No order SHALL be guaranteed between different senders.
