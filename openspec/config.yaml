@@ -12,6 +12,10 @@ context: |
   - Concepts only. Pekko's API and exact behaviour are not a compatibility
     target. Prefer Blood's ownership, effects and structured concurrency over
     a Pekko-shaped API.
+  - Use Blood's full feature set, in the code and in the tests, including the
+    verify package. If a feature that fits is left out, the design says why.
+  - Performance and supervision have priority. Back performance claims with a
+    benchmark, and keep every change compatible with restarting actors.
 
   Constraints:
   - Reference Apache Pekko only, never Akka 2.7 or later, which is no longer
@@ -27,7 +31,7 @@ context: |
   Working assumptions, not confirmed decisions:
   - Phase 1: typed actors, mailboxes, supervision, timers, testkit.
     Phase 2: streams, persistence. Phase 3: remoting, cluster, sharding.
-  - Planned order in phase 1: actor-core, ask-pattern, supervision, testkit.
+  - Planned order in phase 1: actor-core, supervision, ask-pattern, testkit.
 
 rules:
   proposal:
@@ -39,6 +43,10 @@ rules:
   design:
     - Name the Blood version the design was checked against and link the Blood docs it relies on
     - Explain where behaviour differs from Pekko and why
+    - Give measured numbers for hot paths, and say what the change means for restarts
+    - List the Blood features the change uses and the ones it leaves out, with the reason
   tasks:
-    - Pair each requirement with a deterministic test; use model checking (pkg/verify) for ordering and lifecycle guarantees
+    - Pair each requirement with a deterministic test
+    - Use the verify package for protocols - exploration, liveness, conformance or refinement, linearizability - and prove with planted mistakes that the checks can fail
+    - Use property and differential tests, fuzzing, budgets and sanitizers where they can find something the other tests cannot
     - End with blood check, blood lint and blood test passing
