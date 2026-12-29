@@ -207,7 +207,7 @@ test "rehearsal: a shutdown from within ends everybody, and the test is told" {
 fn rehearse_tree(mut t: std.Tape, mut told: Told) -> Option<str> {
     let next = (1000u64, 0u8)
     let script = draw_steps(mut t, mut next, 0, [])
-    let (a, m) = (3 + t.pick(4), 1 + t.pick(4))
+    let (a, m) = (3 + t.pick(4), if t.pick(2) == 0 { 16 } else { 1 + t.pick(4) })
     let later = t.pick(3)
     let l = lab_new()
     let r = rehearse(l, .{ max_actors: MaxActors(a), mailbox: MailboxSize(m) })
@@ -319,6 +319,9 @@ test "rehearsal: random trees reach the rare situations" {
         let _ = rt.sometimes("a watcher was told", told.lost)
         let _ = rt.sometimes("a question was answered", told.answered)
         let _ = rt.sometimes("a question was not answered in time", told.unanswered)
+        let _ = rt.sometimes("a timer rang", told.rang)
+        let _ = rt.sometimes("a repeated timer left out a time", told.skipped)
+        let _ = rt.sometimes("a restart ended a timer", told.timer_forgotten)
         let _ = rt.sometimes("a restart dropped an open question", told.forgotten)
         let _ = rt.sometimes("an accepted answer was discarded", told.unread)
         bad is .None

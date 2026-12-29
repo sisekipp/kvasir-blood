@@ -2,10 +2,11 @@
 
 Actors for [Blood](https://github.com/anomalyco/blood): each one owns a state, takes one message at a time, and ends before
 its parent does. This is the guide. The designs of [the core](../openspec/changes/archive/2026-12-29-actor-core/design.md), of
-[supervision](../openspec/changes/archive/2026-12-29-supervision/design.md) and of [asking](../openspec/changes/archive/2026-12-29-ask-pattern/design.md) explain why it is built this way.
+[supervision](../openspec/changes/archive/2026-12-29-supervision/design.md) and of [asking](../openspec/changes/archive/2026-12-29-ask-pattern/design.md) and of
+[timers](../openspec/changes/timers/design.md) explain why it is built this way.
 
 [An actor](#an-actor) · [Several kinds](#several-kinds-of-actors) · [Sending](#sending) · [Life cycle](#life-cycle) ·
-[Asking](#asking) · [Failures](#failures-and-traps) · [Supervision](#supervision) · [Watching](#watching) · [Beside other work](#beside-other-work) · [Limits](#limits) · [Testing](#testing)
+[Asking](#asking) · [Timers](#timers) · [Failures](#failures-and-traps) · [Supervision](#supervision) · [Watching](#watching) · [Beside other work](#beside-other-work) · [Limits](#limits) · [Testing](#testing)
 
 ## Add it
 
@@ -225,6 +226,63 @@ linear enum Msg { PriceOf(Duty), Price(u64) }
 
 [`checks/refused/forgotten_question.blood`](../checks/refused/forgotten_question.blood) is such a program.
 
+## Timers
+
+An actor can wake itself up. It chooses a number for each timer and is told this number when the time has come. Here a
+session ends when nobody has said anything for a while, and reports regularly until then:
+
+```rust
+/// The numbers of its timers.
+const IDLE: u64 = 1
+const REPORT: u64 = 2
+```
+
+```rust
+        .Started => {
+            let _ = c.set_timer(IDLE, std.time.millis(s.patience))
+            let _ = c.set_ticks(REPORT, std.time.millis(s.every))
+        }
+        .Message(.Say(_)) => {
+            s.lines += 1
+            // Replaces the old one, so the wait begins again.
+            let _ = c.set_timer(IDLE, std.time.millis(s.patience))
+        }
+        .Timer { key } => {
+            if key == IDLE { return .Ok(.Stop) }
+            s.reports.push(s.lines)
+        }
+```
+
+| | |
+|---|---|
+| `set_timer(key, after)` | Rings once |
+| `set_ticks(key, every)` | Rings again and again |
+| `cancel_timer(key)` | Ends it. False if there was nothing to end |
+
+What you can rely on:
+
+- **Replaced or cancelled is gone.** The actor hears nothing of the old timer, even if its time had already come.
+- **Never too early, and never lost.** A full mailbox does not matter. If all workers are busy, it comes later.
+- **Regular timers do not drift.** They stay on the times that were fixed at the start. An actor that was too busy for
+  several of them is told once.
+- **Messages get their turn.** After each timer one message goes first, however fast the timer is.
+- **Timers end with the state.** A restarted actor hears nothing of the old ones and sets its own in `.Started`. After `.Resume`
+  they go on.
+- **They hold up nothing**, neither the end of an actor nor a shutdown.
+
+An actor can have as many timers as its mailbox has places. Beyond that, setting a new one returns `TooMany`.
+
+> [!TIP]
+> Setting a timer again with every message is cheap: about 140 ns, with the look at the clock.
+
+The numbers belong to the whole actor. If two parts of your code use the same one, they replace each other's timer. The whole
+program is [`examples/session.blood`](../examples/session.blood):
+
+```sh
+$ blood run kvasir.examples.session.main
+the session has ended after 5 reports
+```
+
 ## Life cycle
 
 ```mermaid
@@ -396,7 +454,7 @@ message, and every state reaches `finish` before the cancelled work ends.
 |---|---|---|
 | `workers` | 4 | Threads that run actors |
 | `max_actors` | 1,024 | Living at the same time. The places are reserved at the start |
-| `mailbox` | 1,024 | Messages that wait for one actor, and also its open questions |
+| `mailbox` | 1,024 | Messages that wait for one actor, and also its open questions and its timers |
 | `budget` | 16 | Messages an actor may process before it is somebody else's turn |
 | `calm` | 10 s | After this time without a failure, an actor's failures are counted from the beginning |
 
@@ -502,7 +560,8 @@ careless scene custom:a payment is lost
   9. actor 1, Actor.Account { balance: 100 }, handles Msg.Write { 0: 100 }
 ```
 
-Deadlines pass at any point as well, so a question gets its answer in some orders and none in others. `reaches` tells whether
+Deadlines pass at any point as well, so a question gets its answer in some orders and none in others, and a timer rings before
+or after a message. Regular timers are no problem, as long as the state does not grow with each of them. `reaches` tells whether
 a situation occurs at all, and `replay` plays the steps in a rehearsal, to look around at their end.
 
 Keep the scenes small. Eight tellers with one message each lead to 48,114 different situations and take 20 seconds, and each

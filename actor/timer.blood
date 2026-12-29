@@ -1,0 +1,118 @@
+namespace kvasir.actor
+
+/// The timers of an actor. Their times are in `Asks.limits`, among those of its questions.
+priv struct Timers {
+    /// By the number that the actor has chosen.
+    set: std.Map<u64, Timer>,
+    /// Those that have rung, in this order. The handler has not heard of them.
+    rung: std.VecDeque<u64>,
+    /// The handler was told of a timer. If a message waits next time, it goes first.
+    yields: bool,
+}
+@derive(Copy) priv struct Timer {
+    /// When it rings next, or `NEVER`.
+    due: u64,
+    /// 0 if it rings once.
+    every: u64,
+    /// It is in `Timers.rung`.
+    rung: bool,
+}
+
+/// Stands for the place of a question in `Limit`.
+priv const TIMER: u32 = 0xFFFF_FFFCu32
+
+priv fn timers_new() -> Timers { Timers { set: std.Map.new(), rung: std.VecDeque.new(), yields: false } }
+
+/// Whether the timer `key` waits for this time, and was not set again since.
+@inline
+priv fn timers_expect(t: Timers, key: u64, due: u64) -> bool { if t.set.lookup(key) is .Some(x) { x.due == due } else { false } }
+
+/// The time of the timer `key` has come. Answers its next time, and whether there is something new
+/// to tell. A repeated timer stays on its grid and leaves out what has passed already.
+priv fn timers_ring(mut t: Timers, key: u64, now: u64) -> (u64, bool) {
+    let .Some(x) = t.set.lookup(key) else { return (NEVER, false) }
+    let next = if x.every == 0 { NEVER } else { x.due.saturating_add((now - x.due) / x.every * x.every).saturating_add(x.every) }
+    if !x.rung { t.rung.push_back(key) }
+    let _ = t.set.replace(key, Timer { due: next, every: x.every, rung: true })
+    (next, !x.rung)
+}
+
+/// Forgets the timer `key`, also if it has rung. False if there was none.
+priv fn timers_drop(mut t: Timers, key: u64) -> bool {
+    let .Some(x) = t.set.remove(key) else { return false }
+    if x.rung { for _ in 0..t.rung.len() { if t.rung.pop_front() is .Some(k) { if k != key { t.rung.push_back(k) } } } }
+    true
+}
+
+/// The next one for the handler.
+priv fn timers_next(mut t: Timers) -> Option<u64> {
+    let .Some(key) = t.rung.pop_front() else { return .None }
+    if t.set.lookup(key) is .Some(x) {
+        if x.every == 0 { let _ = t.set.remove(key) } else { let _ = t.set.replace(key, Timer { rung: false, ..x }) }
+    }
+    .Some(key)
+}
+
+/// Takes one timer that has rung for the handler. After one, a message goes first if there is any:
+/// otherwise a timer that is faster than its handler would keep the messages waiting forever.
+priv fn slot_rung<A: ?Discard, M: ?Discard, F: std.Portable + std.Storable>(mut s: Slot<A, M, F>) -> Option<u64> {
+    if !has_rung(s) || s.phase != Phase.Running { return .None }
+    let mail = s.mail.len > 0
+    with_asks(mut s) { mut k =>
+        k.timers.yields = !(k.timers.yields && mail)
+        if k.timers.yields { timers_next(mut k.timers) } else { .None }
+    }
+}
+@inline
+priv fn has_rung<A: ?Discard, M: ?Discard, F>(s: Slot<A, M, F>) -> bool { if s.family is .Some(f) { f.view().asks.len() > 0 && f.view().asks[0].timers.rung.len() > 0 } else { false } }
+
+/// The actor's side of setting a timer. The flag says that the scheduler has to learn about `due`.
+priv fn slot_set<A: ?Discard, M: ?Discard, F: std.Portable + std.Storable>(mut s: Slot<A, M, F>, key: u64, due: u64, every: u64, most: u64) -> Result<bool, TimerRefused> {
+    if s.phase != Phase.Running { return .Err(.Stopping) }
+    with_asks(mut s) { mut k =>
+        if !timers_drop(mut k.timers, key) && k.timers.set.len() >= most { Result<bool, TimerRefused>.Err(.TooMany) } else {
+            let _ = k.timers.set.replace(key, Timer { due, every, rung: false })
+            .Ok(asks_expect(mut k, Limit { due, number: key, place: TIMER }))
+        }
+    }
+}
+priv fn slot_unset<A: ?Discard, M: ?Discard, F: std.Portable + std.Storable>(mut s: Slot<A, M, F>, key: u64) -> bool {
+    if !has_asks(s) { return false }
+    with_asks(mut s) { mut k => timers_drop(mut k.timers, key) }
+}
+
+/// Sets the timer `key`. After `after`, the handler is told `Event.Timer` with this key, once.
+/// Never waits.
+///
+/// A timer that already has this key is replaced, and the handler hears nothing of the old one,
+/// even if its time had come. So setting the same timer with every message tells when no message
+/// has come for this long. All timers end when the actor is restarted or stops.
+pub fn Context.set_timer<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(
+    c: Context<A, M, F>, key: u64, after: std.time.Duration,
+) -> Result<(), TimerRefused> needs { std.sys.Clock } { set_at(c, key, std.sys.Clock.now().saturating_add(ns_of(after)), 0) }
+
+/// Like `set_timer`, but the timer rings again and again, `every` apart. Delays do not add up. An
+/// actor that was too busy for several times is told once.
+pub fn Context.set_ticks<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(
+    c: Context<A, M, F>, key: u64, every: std.time.Duration,
+) -> Result<(), TimerRefused> needs { std.sys.Clock }
+requires every.ns > 0
+{
+    set_at(c, key, std.sys.Clock.now().saturating_add(ns_of(every)), ns_of(every))
+}
+
+priv fn set_at<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(c: Context<A, M, F>, key: u64, due: u64, every: u64) -> Result<(), TimerRefused> {
+    let v = c.sys.slots.view_linear()
+    let most: u64 = c.sys.config.mailbox
+    match v[c.me.slot.to_u64()].with({ mut s => slot_set(mut s, key, due, every, most) }) {
+        .Ok(arm) => { if arm { set_alarm(c.sys, Alarm { due, slot: c.me.slot, gen: c.me.gen }) }; .Ok(()) }
+        .Err(e) => .Err(e)
+    }
+}
+
+/// Ends the timer `key`. The handler hears nothing more of it, even if its time had come. False if
+/// there was none, or if it was to ring once and the handler has been told.
+pub fn Context.cancel_timer<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(c: Context<A, M, F>, key: u64) -> bool {
+    let v = c.sys.slots.view_linear()
+    v[c.me.slot.to_u64()].with { mut s => slot_unset(mut s, key) }
+}

@@ -1,0 +1,53 @@
+/// A session that ends when nobody has said anything for a while, and reports regularly until then.
+namespace kvasir.examples.session
+
+@derive(Copy, Eq, Hash, Show) enum Msg { Say(u64) }
+impl kvasir.actor.Protocol<Msg> for Msg { fn wrap(move m: Self) -> Msg { m } }
+
+/// The numbers of its timers.
+const IDLE: u64 = 1
+const REPORT: u64 = 2
+
+@derive(Eq, Hash, Show) struct Session {
+    /// It ends after this much silence, and reports this often. In milliseconds.
+    patience: i64, every: i64,
+    lines: u64, reports: Vec<u64>,
+}
+fn session(patience: i64, every: i64) -> Session { Session { patience, every, lines: 0, reports: [] } }
+
+fn handle(mut s: Session, e: kvasir.actor.Event<Msg, u64>, c: kvasir.actor.Context<Session, Msg, u64>) -> Result<kvasir.actor.Next, u64> needs { std.sys.Clock } {
+    match e {
+        .Started => {
+            let _ = c.set_timer(IDLE, std.time.millis(s.patience))
+            let _ = c.set_ticks(REPORT, std.time.millis(s.every))
+        }
+        .Message(.Say(_)) => {
+            s.lines += 1
+            // Replaces the old one, so the wait begins again.
+            let _ = c.set_timer(IDLE, std.time.millis(s.patience))
+        }
+        .Timer { key } => {
+            if key == IDLE { return .Ok(.Stop) }
+            s.reports.push(s.lines)
+        }
+        _ => {}
+    }
+    .Ok(.Continue)
+}
+
+/// Says something every `pause`, `lines` times, and then waits for the end of the session.
+fn talk(new: Session, lines: u64, pause: std.time.Duration) -> Vec<u64> needs { std.tasks.Tasks, std.sys.Clock } {
+    let last: std.sync.Mutex<Vec<u64>> = std.sync.Mutex.new([])
+    let _ = kvasir.actor.run_beside<Session, Msg, u64>(new.clone(), .{ workers: 2 },
+        { (mut s: Session, move e: kvasir.actor.Event<Msg, u64>, c: kvasir.actor.Context<Session, Msg, u64>) -> Result<kvasir.actor.Next, u64> => handle(mut s, e, c) },
+        { (move s: Session, _x: kvasir.actor.Exit<u64>) -> Result<(), u64> => last.with { mut l => l = s.reports.clone() }; .Ok(()) },
+        { move _m: Msg => () },
+        { sys: kvasir.actor.System<Session, Msg, u64> => for n in 0..lines { let _ = sys.tell(sys.root(), Msg.Say(n)); let _ = try std.tasks.sleep(pause) } })
+    last.into_inner()
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Clock } {
+    let reports = provide { std.tasks.PoolTasks } { talk(session(100, 40), 3, std.time.millis(50)) }
+    std.sys.Stdio.eprintln("the session has ended after ${reports.len()} reports")
+    0
+}

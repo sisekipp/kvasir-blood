@@ -1,0 +1,165 @@
+/// Ties the code to the model of `timer_model_tests.blood`: every step of the model is done by the
+/// real functions, and both must agree on the state afterwards. The actor is the one of
+/// `ask_conform_tests.blood`.
+namespace kvasir.actor
+
+struct Bedroom { sys: Mutex<Vec<System<u64, u64, u64>>>, nap: Mutex<Nap> }
+@derive(Copy) struct Bed { room: view Bedroom }
+fn bedroom() -> Bedroom { Bedroom { sys: Mutex.new(office_system()), nap: Mutex.new(Nap {}) } }
+
+/// What the handler was told in one turn.
+@derive(Copy, Eq) enum Nudged { Nothing, Start, Rang(u8), Mail }
+fn nap_turn(sys: System<u64, u64, u64>, ends: bool) -> Nudged {
+    let slots = sys.slots.view_linear()
+    slots[1].with { mut s => s.scheduled = true; if ends { slot_stop(mut s, false) } }
+    let heard: Mutex<Nudged> = Mutex.new(Nudged.Nothing)
+    take_turn(sys, 0, 1,
+        { (mut _a: u64, move e: Event<u64, u64>, _c: Context<u64, u64, u64>) -> Result<Next, u64> =>
+            let w: Nudged = match e { .Started => .Start, .Timer { key } => .Rang(key.to_u8()), .Message(_) => .Mail, _ => .Nothing }
+            heard.with { mut h => h = w }
+            .Ok(.Continue) },
+        { (_a: u64, _f: u64, _p: Past) -> Directive => .Stop },
+        { (move a: u64) -> u64 => a },
+        { (move _a: u64, _x: Exit<u64>) -> Result<(), u64> => .Ok(()) },
+        { move _m: u64 => () }, { () -> u64 => 1 })
+    slots[1].with { mut s => s.scheduled = false }
+    heard.into_inner()
+}
+/// Enters a deadline. Throws out what is there more than twice, as `drop_late_alarms` does later.
+fn nap_alarm(sys: System<u64, u64, u64>, due: u8) {
+    let a = Alarm { due: due.to_u64(), slot: 1, gen: ASKER.gen }
+    let _ = add_alarm(sys.ready, a)
+    let n: u64 = sys.ready.alarms.with { mut h => h.clone().into_vec().filter({ x => x.value == a }).len() }
+    if n > 2 { let _ = remove_alarm(sys, a.due) }
+}
+
+fn nap_set(sys: System<u64, u64, u64>, mut n: Nap, k: u8, after: u8, every: u8) -> bool {
+    let slots = sys.slots.view_linear()
+    let due = n.time + after
+    let r = slots[1].with { mut s => slot_set(mut s, k.to_u64(), due.to_u64(), every.to_u64(), 4) }
+    let .Ok(arm) = r else { return false }
+    n = with_bell_of(Nap { acts: n.acts - 1, arm: if arm { due } else { 0 }, ..n }, k, Bell { from: due })
+    true
+}
+fn nap_step(sys: System<u64, u64, u64>, mut n: Nap, a: Nudge) -> bool {
+    let slots = sys.slots.view_linear()
+    match a {
+        .Set(after) => { return nap_set(sys, mut n, 0, after, 0) }
+        .Repeat => { return nap_set(sys, mut n, 1, 1, 1) }
+        .Cancel(k) => {
+            n = with_bell_of(Nap { acts: n.acts - 1, ..n }, k, Bell {})
+            return slots[1].with { mut s => slot_unset(mut s, k.to_u64()) }
+        }
+        .Arm => { nap_alarm(sys, n.arm); n.arm = 0 }
+        .Ring(due) => {
+            if !remove_alarm(sys, due.to_u64()) { return false }
+            // `ring_actor` without the last step, which is `Rearm`.
+            let before = nap_look(sys, n)
+            let r = slots[1].with { mut s => slot_ring(mut s, ASKER.gen, due.to_u64(), n.time.to_u64(), false) }
+            if r is .Limit { next, .. } { if next != NEVER { n.rearm = next.to_u8() } }
+            let after = nap_look(sys, n)
+            for k: u8 in 0..2 {
+                let (x, y) = (bell_of(before, k), bell_of(after, k))
+                if y.due != x.due { n = with_bell_of(n, k, Bell { last: if y.every == 0 { x.due } else { y.due - y.every }, ..bell_of(n, k) }) }
+            }
+        }
+        .Rearm => { nap_alarm(sys, n.rearm); n.rearm = 0 }
+        .Purge(due) => {
+            if slots[1].with({ mut s => s.gen == ASKER.gen && slot_waits(s, due.to_u64()) }) { return false }
+            return remove_alarm(sys, due.to_u64())
+        }
+        .Send => { slots[1].with { mut s => mail_push(mut s.mail, 5u64) }; n.sent += 1 }
+        .Tell => {
+            let old = nap_look(sys, n)
+            match nap_turn(sys, false) {
+                .Rang(k) => {
+                    let b = bell_of(old, k)
+                    let wrong = !b.set || b.last > n.time || b.last < b.from || b.last <= b.told
+                    n = with_bell_of(Nap { wrong: n.wrong || wrong, ..n }, k, if b.every == 0 { Bell {} } else { Bell { told: b.last, ..b } })
+                }
+                .Mail => {}
+                _ => { return false }
+            }
+            n.acts = 1
+        }
+        .Renew => {
+            fail_actor(sys, 0, ASKER, 0u64, 1u64, { (_a: u64, _f: u64, _p: Past) -> Directive => .Restart { after: std.time.Duration { ns: 0 } } }, { move _m: u64 => () }, { () -> u64 => 1 })
+            let started = false
+            for _ in 0..3 { if !started && nap_turn(sys, false) == Nudged.Start { started = true } }
+            if !started { return false }
+            n = Nap { renewed: true, acts: 2, b0: Bell {}, b1: Bell {}, ..n }
+        }
+        .End => { let _ = nap_turn(sys, true); n = Nap { over: true, acts: 0, b0: Bell {}, b1: Bell {}, ..n } }
+        .Tick => n.time += 1
+    }
+    true
+}
+
+/// What the actor's place says, on top of what is remembered here.
+fn nap_look(sys: System<u64, u64, u64>, known: Nap) -> Nap {
+    let n = Nap { b0: Bell { last: known.b0.last, told: known.b0.told, from: known.b0.from }, b1: Bell { last: known.b1.last, told: known.b1.told, from: known.b1.from },
+        first: 0, yields: false, mail: 0, armed: 0, bells: 0, ..known }
+    let slots = sys.slots.view_linear()
+    slots[1].with { mut s => if s.gen == ASKER.gen && s.phase == Phase.Running {
+        n.mail = s.mail.len.to_u8()
+        if has_asks(s) { with_asks(mut s) { mut k =>
+            for key: u8 in 0..2 { if k.timers.set.lookup(key.to_u64()) is .Some(t) {
+                n = with_bell_of(n, key, Bell { set: true, due: if t.due == NEVER { 0 } else { t.due.to_u8() }, every: t.every.to_u8(), rung: t.rung, ..bell_of(n, key) })
+            } }
+            if k.timers.rung.front() is .Some(x) { n.first = x.to_u8() }
+            n.yields = k.timers.yields
+            if k.armed != NEVER { n.armed = k.armed.to_u8() }
+        } }
+    } }
+    for a in sys.ready.alarms.with({ mut h => h.clone().into_vec() }) { n.bells += 1u32 << (a.value.due.to_u32() * 4) }
+    tidy_nap(n)
+}
+fn nap_do(v: Vec<System<u64, u64, u64>>, nap: Mutex<Nap>, a: Nudge) -> bool {
+    let all = v.view_linear()
+    let n = nap.with { mut n => n }
+    let ok = nap_step(all[0], mut n, a)
+    let now = nap_look(all[0], n)
+    nap.with { mut x => x = now }
+    ok
+}
+impl verify.Sut<Nap, Nudge> for Bed {
+    fn reset(mut b: Self) {
+        let old = b.room.sys.with { mut v => std.mem.replace(mut v, office_system()) }
+        office_scrap(move old)
+        b.room.nap.with { mut n => n = Nap {} }
+    }
+    fn apply(mut b: Self, a: Nudge) fails { verify.Refused } {
+        let r = b.room
+        if !r.sys.with({ mut v => nap_do(v, r.nap, a) }) { fail verify.Refused {} }
+    }
+    fn observe(b: Self) -> Nap { b.room.nap.with { mut n => n } }
+}
+fn bedroom_close(move r: Bedroom) {
+    let Bedroom { sys, nap } = move r
+    office_scrap(sys.into_inner())
+    let _ = nap.into_inner()
+}
+
+@timeout(ms: 60000)
+test "timers: the code follows the model in every step" {
+    let sp = napper(.None)
+    let space = sp.explore(.{ name: "bed" })
+    assert space.states_len() > 10_000
+    let r = bedroom()
+    let b = Bed { room: r }
+    sp.conform(space, mut b, .{ name: "bed" })
+    bedroom_close(move r)
+}
+
+test "timers: a model that differs from the code is noticed" {
+    let r = bedroom()
+    let b = Bed { room: r }
+    let all: Vec<verify.BreakVerdict> = []
+    for (name, s) in [("messages go before timers", Snag.MessagesFirst), ("a repeated timer counts from when it was told", Snag.Drifts)] {
+        let other = napper(s)
+        let space = other.explore(.{ name: "differs" })
+        all.push(verify.breaks(name, other.try_conform(space, mut b, .{ name: "differs" }), .{}))
+    }
+    verify.assert_all_break(all)
+    bedroom_close(move r)
+}

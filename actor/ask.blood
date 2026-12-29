@@ -1,14 +1,14 @@
 namespace kvasir.actor
 
-/// The open questions of an actor, and the outcomes that its handler has not seen. Everything here
-/// is only changed under the asker's own lock, and `ask_conform_tests.blood` checks every step
-/// against a model.
+/// The open questions of an actor, the outcomes that its handler has not seen, and its timers, which
+/// share the deadline. Everything here is only changed under the actor's own lock, and
+/// `ask_conform_tests.blood` and `timer_conform_tests.blood` check every step against a model.
 priv struct Asks {
     /// One place for each open question. Places are used again, numbers never are.
     places: Vec<Open>,
     free: Vec<u32>,
-    /// The time limits, the next one on top. Those of questions that were answered stay until they
-    /// are due, or until they are most of the heap.
+    /// The time limits and the times of the timers, the next one on top. Those of answered questions
+    /// and replaced timers stay until they are due, or until they are most of the heap.
     limits: std.BinaryHeap<std.Reverse<Limit>>,
     /// The answers in the mailbox, in the same order. They look like messages there.
     told: std.VecDeque<Given>,
@@ -19,6 +19,7 @@ priv struct Asks {
     /// The deadline in the scheduler that this actor counts on. There is at most one.
     armed: u64,
     last: u64,
+    timers: Timers,
 }
 /// `number` is 0 if the place is free.
 @derive(Copy) priv struct Open { number: u64, due: u64 }
@@ -33,7 +34,7 @@ priv struct Caller<M> { number: u64, sink: std.sync.Sink<M> }
 priv struct Callers<M> { waiting: Vec<Caller<M>>, last: u64 }
 
 priv fn asks_new() -> Asks {
-    Asks { places: [], free: [], limits: std.BinaryHeap.new(), told: std.VecDeque.new(), taken: 0, missed: std.VecDeque.new(), armed: NEVER, last: 0 }
+    Asks { places: [], free: [], limits: std.BinaryHeap.new(), told: std.VecDeque.new(), taken: 0, missed: std.VecDeque.new(), armed: NEVER, last: 0, timers: timers_new() }
 }
 
 /// Lets `change` work on the questions of an actor, which come into being when they are needed.
@@ -69,13 +70,20 @@ priv fn asks_enter(mut k: Asks, due: u64, most: u64) -> Entered {
     let number = k.last
     let place = match try k.free.pop() { .Ok(p) => p, .Err(_) => { k.places.push(Open { number: 0, due: 0 }); (k.places.len() - 1).to_u32() } }
     k.places[place.to_u64()] = Open { number, due }
-    if k.limits.len() > 2 * open + 32 { asks_tidy(mut k) } else { k.limits.push(std.Reverse.new(Limit { due, number, place })) }
-    let arm = due < k.armed
-    if arm { k.armed = due }
+    let arm = asks_expect(mut k, Limit { due, number, place })
     .At { number, place, arm }
 }
 
-/// Keeps only the limits of open questions.
+/// Enters a deadline that the lists already know. True if the scheduler has to learn about it.
+@inline
+priv fn asks_expect(mut k: Asks, l: Limit) -> bool {
+    if k.limits.len() > 2 * (k.places.len() - k.free.len() + k.timers.set.len()) + 32 { asks_tidy(mut k) } else { k.limits.push(std.Reverse.new(l)) }
+    let arm = l.due < k.armed
+    if arm { k.armed = l.due }
+    arm
+}
+
+/// Keeps only the limits of open questions and the present times of timers.
 @cold
 priv fn asks_tidy(mut k: Asks) {
     k.limits.clear()
@@ -83,6 +91,7 @@ priv fn asks_tidy(mut k: Asks) {
         let o = k.places[i]
         if o.number != 0 { k.limits.push(std.Reverse.new(Limit { due: o.due, number: o.number, place: i.to_u32() })) }
     }
+    for key in k.timers.set.keys_view() { if k.timers.set.lookup(key) is .Some(t) { if t.due != NEVER { k.limits.push(std.Reverse.new(Limit { due: t.due, number: key, place: TIMER })) } } }
 }
 
 /// Takes a question off the list. False if it is not open any more.
@@ -143,7 +152,8 @@ priv fn slot_asked<A: ?Discard, M: ?Discard, F: std.Portable + std.Storable>(mut
     got
 }
 
-/// The deadline `due` of this actor has passed: notes every question whose limit is over. The next
+/// The deadline `due` of this actor has passed: notes every question whose limit is over, and every
+/// timer whose time has come. The next
 /// deadline has to go into the scheduler, unless it is `NEVER`.
 priv fn slot_expire<A: ?Discard, M: ?Discard, F: std.Portable + std.Storable>(mut s: Slot<A, M, F>, due: u64, now: u64) -> Rung {
     if !slot_waits(s, due) { return .Late }
@@ -157,6 +167,15 @@ priv fn asks_expire(mut k: Asks, now: u64) -> (u64, bool) {
     k.armed = NEVER
     while true {
         let l = if k.limits.peek_view() is .Some(r) { r.value } else { break }
+        if l.place == TIMER {
+            if !timers_expect(k.timers, l.number, l.due) { let _ = k.limits.pop(); continue }
+            if l.due > now { k.armed = l.due; break }
+            let _ = k.limits.pop()
+            let (next, new) = timers_ring(mut k.timers, l.number, now)
+            if next != NEVER { k.limits.push(std.Reverse.new(Limit { due: next, ..l })) }
+            some = some || new
+            continue
+        }
         let open = k.places[l.place.to_u64()].number == l.number
         if open && l.due > now { k.armed = l.due; break }
         let _ = k.limits.pop()
@@ -177,7 +196,7 @@ priv fn slot_missed<A: ?Discard, M: ?Discard, F: std.Portable + std.Storable>(mu
     with_asks(mut s) { mut k => k.missed.pop_front() }
 }
 
-/// Forgets all questions, and answers with the answers that were not handled. Numbers go on, so
+/// Forgets all questions and timers, and answers with the answers that were not handled. Numbers go on, so
 /// that no late answer fits a later question.
 priv fn slot_forget<A: ?Discard, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(mut s: Slot<A, M, F>) -> Mailbox<M> {
     if !has_asks(s) { return mail_new() }
@@ -188,6 +207,7 @@ priv fn slot_forget<A: ?Discard, M: ?Discard + std.Portable + std.Storable, F: s
         k.free.clear()
         k.limits.clear()
         k.missed.clear()
+        k.timers = timers_new()
         k.armed = NEVER
     }
     if which.len() == 0 { return mail_new() }

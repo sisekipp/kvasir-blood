@@ -63,8 +63,8 @@ priv enum Todo {
     Nothing,
     /// The handler has not seen `Started`. There may be news as well.
     Start,
-    /// A child or a watched actor has ended, or a question has an outcome, and the handler may not
-    /// know yet.
+    /// A child or a watched actor has ended, a question has an outcome or a timer has rung, and the
+    /// handler may not know yet.
     News,
 }
 
@@ -150,7 +150,8 @@ priv fn slot_rare<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.P
     }
     if slot_news(mut s) is .Some(id) { return (.Handle(.WatchedEnded { id }), move mine) }
     if slot_missed(mut s) is .Some(number) { return (.Handle(.Unanswered { ask: AskId { number } }), move mine) }
-    s.todo = .Nothing
+    if slot_rung(mut s) is .Some(key) { return (.Handle(.Timer { key }), move mine) }
+    s.todo = if has_rung(s) { .News } else { .Nothing }
     match s.phase {
         .Running => match move mail_pop(mut s.mail) {
             .Some(m) => (.Handle(match slot_asked(mut s) { .Some(number) => .Answered { ask: AskId { number }, msg: move m }, .None => .Message(move m) }), move mine)
@@ -281,11 +282,12 @@ priv fn slot_restart<A: ?Discard, M: ?Discard, F: std.Portable + std.Storable>(m
 }
 
 @derive(Copy, Eq) priv enum Rung { Late, Runs, Stops,
-    /// It was about questions. `next` is the next deadline of this actor, and `runs` says whether it
+    /// It was about questions or timers. `next` is the next deadline of this actor, and `runs` says whether it
     /// has to be run now.
     Limit { next: u64, runs: bool } }
 
-/// The deadline `due` of actor `gen` has passed: the end of its delay, or the limit of a question.
+/// The deadline `due` of actor `gen` has passed: the end of its delay, or the limit of a question, or
+/// a timer.
 /// `Late` means that nobody waits for it any more.
 priv fn slot_ring<A: ?Discard, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(mut s: Slot<A, M, F>, gen: u32, due: u64, now: u64, shutting: bool) -> Rung {
     if s.gen != gen { return .Late }

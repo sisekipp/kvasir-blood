@@ -1,0 +1,28 @@
+namespace kvasir.examples.session
+
+struct Sessions {}
+impl kvasir.actor.App<Session, Msg, u64> for Sessions {
+    fn handle(_app: Self, now: u64, mut s: Session, move e: kvasir.actor.Event<Msg, u64>, c: kvasir.actor.Context<Session, Msg, u64>) -> Result<kvasir.actor.Next, u64> { provide { kvasir.actor.RehearsalClock(now) } { handle(mut s, e, c) } }
+    fn renew(_app: Self, move s: Session) -> Session { s }
+    fn finish(_app: Self, move _s: Session, _x: kvasir.actor.Exit<u64>) -> Result<(), u64> { .Ok(()) }
+    fn discard(_app: Self, move _m: Msg) {}
+}
+
+test "a session ends ten minutes after the last word" {
+    let r = kvasir.actor.Rehearsal.open<Sessions, Session, Msg, u64>(Sessions {}, .{ max_actors: 2 })
+    let s: kvasir.actor.Ref<Msg> = r.start(session(600_000, 60_000))
+    r.advance(std.time.seconds(540))
+    let _ = r.me().tell(s, Msg.Say(1))
+    r.advance(std.time.seconds(599))
+    assert r.next() is .None
+    r.advance(std.time.seconds(1))
+    assert r.next() is .Some(.ChildEnded { exit: .Stopped, .. })
+    r.close()
+}
+
+test "session: a report every minute, until the end" (seed: u64) {
+    let _ = seed
+    // The last word comes after 100 seconds, so the session lasts 700.
+    let reports = provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } { talk(session(600_000, 60_000), 3, std.time.seconds(50)) }
+    assert reports.len() == 11 && reports[0] == 2 && reports[10] == 3
+}

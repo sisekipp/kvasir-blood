@@ -119,6 +119,8 @@ pub enum Event<M, F> {
     Answered { ask: AskId, msg: M },
     /// There was no answer to this question in time, and there will be none.
     Unanswered { ask: AskId },
+    /// The time of this timer has come. See `Context.set_timer`.
+    Timer { key: u64 },
 }
 
 /// Names one question of an actor.
@@ -129,6 +131,15 @@ pub struct AskId { priv number: u64 }
 /// actor answers. Only the first answer counts, and only in time.
 @derive(Eq, Hash, Show)
 pub struct Reply<R> { priv to: Id, priv number: u64, priv place: u32 }
+
+/// Why a timer was not set.
+@derive(Copy, Eq, Show)
+pub enum TimerRefused {
+    /// The actor has as many timers as its mailbox has places.
+    TooMany,
+    /// The actor is stopping and will not hear of timers any more.
+    Stopping,
+}
 
 /// A question that was not accepted, returned to its asker.
 pub enum AskRefused<P> {

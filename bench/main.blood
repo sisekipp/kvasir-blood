@@ -14,6 +14,10 @@ namespace kvasir.bench
     Restarts { n: u64 },
     /// All children fail at the same time and are restarted after a second.
     Storm { n: u64 },
+    /// Like `PingPong`, but every ball sets a timer again that never rings.
+    Patient { pairs: u64, balls: u64 },
+    /// Actors with a timer that rings every 10 ms, until each has heard it `each` times.
+    Ticks { n: u64, each: u64 },
 }
 
 @derive(Copy) enum Msg { Meet(kvasir.actor.Ref<Msg>), Ball(u64), Burst { to: kvasir.actor.Ref<Msg>, n: u64 }, Inc, Halt, Fail(u64) }
@@ -24,13 +28,15 @@ namespace kvasir.bench
 enum Actor {
     Root(Box<Root>),
     Player { mate: Option<kvasir.actor.Ref<Msg>> },
+    Waiter { mate: Option<kvasir.actor.Ref<Msg>> },
+    Ticker { left: u64 },
     /// Has been restarted in a `Storm`.
     Back,
 }
 
 impl kvasir.actor.Protocol<Msg> for Msg { fn wrap(move m: Self) -> Msg { move m } }
 
-fn step(mut a: Actor, move e: kvasir.actor.Event<Msg, u64>, c: kvasir.actor.Context<Actor, Msg, u64>) -> Result<kvasir.actor.Next, u64> {
+fn step(mut a: Actor, move e: kvasir.actor.Event<Msg, u64>, c: kvasir.actor.Context<Actor, Msg, u64>) -> Result<kvasir.actor.Next, u64> needs { std.sys.Clock } {
     let next: kvasir.actor.Next = .Continue
     match a {
         .Root(r) => {
@@ -39,15 +45,29 @@ fn step(mut a: Actor, move e: kvasir.actor.Event<Msg, u64>, c: kvasir.actor.Cont
             let got = seen
             match move e {
                 .Started => { left = start(job, c) }
-                .WatchedEnded { .. } | .Answered { .. } | .Unanswered { .. } => {}
+                .WatchedEnded { .. } | .Answered { .. } | .Unanswered { .. } | .Timer { .. } => {}
                 .ChildEnded { .. } => { if left > 0 { left -= 1; if left == 0 { next = .Stop } } }
                 .Message(m) => if m is .Halt { next = .Stop } else if m is .Inc { got += 1; if job is .FanIn { senders, each } && got == senders * each { next = .Stop } }
             }
             a = .Root(Box.new(Root { job, open: left, seen: got }))
         }
         .Back => {}
+        .Ticker { left } => match move e {
+            .Started => { let _ = c.set_ticks(1, std.time.millis(10)) }
+            .Timer { .. } => if left <= 1 { next = .Stop } else { a = .Ticker { left: left - 1 } }
+            _ => {}
+        }
+        .Waiter { mate } => if e is .Message(m) { match m {
+            .Meet(r) => a = .Waiter { mate: .Some(r) }
+            .Ball(k) => {
+                let _ = c.set_timer(1, std.time.seconds(60))
+                if mate is .Some(r) { if k > 0 { let _ = c.tell(r, Msg.Ball(k - 1)) } }
+                if k <= 1 { next = .Stop }
+            }
+            _ => {}
+        } }
         .Player { mate } => match move e {
-            .Started | .ChildEnded { .. } | .WatchedEnded { .. } | .Answered { .. } | .Unanswered { .. } => {}
+            .Started | .ChildEnded { .. } | .WatchedEnded { .. } | .Answered { .. } | .Unanswered { .. } | .Timer { .. } => {}
             .Message(m) => match m {
                 .Meet(r) => a = .Player { mate: .Some(r) }
                 .Ball(k) => if k == 0 { next = .Stop } else if mate is .Some(r) {
@@ -69,6 +89,11 @@ fn player(c: kvasir.actor.Context<Actor, Msg, u64>) -> Option<kvasir.actor.Ref<M
     r.ok()
 }
 
+fn hire(c: kvasir.actor.Context<Actor, Msg, u64>, move a: Actor) -> kvasir.actor.Ref<Msg> {
+    let r: Result<kvasir.actor.Ref<Msg>, kvasir.actor.SpawnRefused<Actor>> = c.spawn(move a)
+    match r { .Ok(x) => x, .Err(_) => c.self_ref() }
+}
+
 fn start(job: Job, c: kvasir.actor.Context<Actor, Msg, u64>) -> u64 {
     match job {
         .PingPong { pairs, balls } => {
@@ -81,6 +106,17 @@ fn start(job: Job, c: kvasir.actor.Context<Actor, Msg, u64>) -> u64 {
             }
             pairs * 2
         }
+        .Patient { pairs, balls } => {
+            for _ in 0..pairs {
+                let a = hire(c, Actor.Waiter { mate: .None })
+                let b = hire(c, Actor.Waiter { mate: .None })
+                let _ = c.tell(a, Msg.Meet(b))
+                let _ = c.tell(b, Msg.Meet(a))
+                let _ = c.tell(a, Msg.Ball(balls))
+            }
+            pairs * 2
+        }
+        .Ticks { n, each } => { for _ in 0..n { let _ = hire(c, Actor.Ticker { left: each }) }; n }
         .FanIn { senders, each } => {
             let me = c.self_ref<Actor, Msg, u64, Msg>()
             for _ in 0..senders { if player(c) is .Some(a) { let _ = c.tell(a, Msg.Burst { to: me, n: each }) } }
@@ -148,6 +184,8 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock } {
             if only == "" || only == "pairs" { measure("1,000 pairs", .PingPong { pairs: 1000, balls: 10000 }, w, 2000, 10000000) }
             if only == "" || only == "supervised" { measure_supervised("1,000 pairs, supervised", .PingPong { pairs: 1000, balls: 10000 }, w, 2000, 10000000) }
             if only == "" || only == "questions" { measure_questions(Market { pairs: 1000, each: 5000 }, w) }
+            if only == "" || only == "patient" { measure("1,000 pairs that set a timer", .Patient { pairs: 1000, balls: 10000 }, w, 2000, 10000000) }
+            if only == "" || only == "ticks" { measure("100,000 timers every 10 ms", .Ticks { n: 100000, each: 50 }, w, 100000, 5000000) }
             if only == "" || only == "restarts" { measure_supervised("restarts", .Restarts { n: 2000000 }, w, 1, 2000000) }
             if only == "" || only == "storm" { measure_supervised("100,000 deadlines", .Storm { n: 100000 }, w, 100000, 100000) }
             if only == "" || only == "flood" { measure("100 senders, one receiver", .FanIn { senders: 100, each: 20000 }, w, 100, 2000000) }

@@ -38,6 +38,8 @@ enum Do {
     Is(u64),
     /// Answers everything that was kept.
     Settle,
+    /// Sets a timer, once or with this interval, or ends it.
+    Timer { key: u64, ms: u64 }, Ticks { key: u64, ms: u64 }, Cancel(u64),
 }
 /// What the other actor does with a question.
 @derive(Copy, Eq, Show) enum How { Now, Twice, Never, Keep, Crash,
@@ -68,6 +70,9 @@ enum Seen {
     Strange(u8),
     /// An answer to question `k` was accepted, or came back.
     Gave(u64), Late(u64),
+    /// It has set a timer, or was refused, or has ended it if there was one.
+    Set { by: u8, key: u64, due: u64, every: u64 }, NoTimer(u8, u64), Cancelled(u8, u64, bool),
+    Rang { by: u8, key: u64, at: u64 },
     /// Nobody has anything left to do at this time.
     Calm(u64),
 }
@@ -147,11 +152,18 @@ fn perform(mut n: Node, d: Do, c: Context<Node, Do, u64>, l: Lab) -> Result<Next
         }
         .Is(_) => see(l, .Strange(n.name))
         .Settle => { for (k, reply) in n.kept { give(c, k, reply, l) }; n.kept.clear() }
+        .Timer { key, ms } => { let due = now_ms() + ms; log_timer(l, n.name, key, due, 0, c.set_timer(key, std.time.millis(ms.to_i64()))) }
+        .Ticks { key, ms } => { let due = now_ms() + ms; log_timer(l, n.name, key, due, ms, c.set_ticks(key, std.time.millis(ms.to_i64()))) }
+        .Cancel(key) => see(l, .Cancelled(n.name, key, c.cancel_timer(key)))
         .Wait(k) => while l.gate.load(.Acquire) < k { if (try std.tasks.sleep(std.time.millis(1))).is_err() { break } }
     }
     .Ok(.Continue)
 }
 
+fn log_timer(l: Lab, by: u8, key: u64, due: u64, every: u64, r: Result<(), TimerRefused>) {
+    // An actor that is stopping hears of no timer, so nothing has changed.
+    match r { .Ok(_) => see(l, .Set { by, key, due, every }), .Err(.TooMany) => see(l, .NoTimer(by, key)), .Err(.Stopping) => {} }
+}
 fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1000000 }
 fn give(c: Context<Node, Do, u64>, k: u64, reply: Reply<Do>, l: Lab) {
     let mine = reply
@@ -192,6 +204,7 @@ fn react_to(mut n: Node, move e: Event<Do, u64>, c: Context<Node, Do, u64>, l: L
             see(l, if outcome_of(mut n, ask) is .Some(k) { .Unanswered { by: n.name, k, at: now_ms() } } else { .Strange(n.name) })
             .Ok(.Continue)
         }
+        .Timer { key } => { see(l, .Rang { by: n.name, key, at: now_ms() }); .Ok(.Continue) }
         .WatchedEnded { id } => { see(l, .Lost(n.name, name_of(l, id))); .Ok(.Continue) }
         .ChildEnded { child, exit } => {
             let known = false

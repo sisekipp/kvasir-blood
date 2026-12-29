@@ -1,0 +1,197 @@
+/// Timers as a model: one actor with a timer that rings once and one that is repeated, messages, a
+/// restart and an end. One step is one critical section, or one entry in the scheduler. The question
+/// is whether the handler hears of each timer that is set, only of those, and still gets to its
+/// messages.
+namespace kvasir.actor
+
+@derive(Copy, Eq, Hash)
+struct Bell {
+    set: bool = false,
+    /// When it rings next, 0 if not again, and its interval, 0 if it rings once.
+    due: u8 = 0, every: u8 = 0,
+    rung: bool = false,
+    /// The time for which it rang last, and the last one that the handler was told of.
+    last: u8 = 0, told: u8 = 0,
+    /// What the application asked for: not before this time.
+    from: u8 = 0,
+}
+@derive(Copy, Eq, Hash)
+struct Nap {
+    /// Timer 0 rings once, timer 1 again and again.
+    b0: Bell = Bell {}, b1: Bell = Bell {},
+    time: u8 = 0,
+    /// Which one has rung first, if both have.
+    first: u8 = 0,
+    yields: bool = false,
+    mail: u8 = 0, sent: u8 = 0,
+    /// How many more things the handler may do with its timers before it returns.
+    acts: u8 = 2,
+    /// The deadline that a handler or a worker is about to enter, or 0.
+    arm: u8 = 0, rearm: u8 = 0,
+    /// The deadline that the actor counts on, or 0. How often each one is in the scheduler, four
+    /// bits for each.
+    armed: u8 = 0, bells: u32 = 0,
+    renewed: bool = false, over: bool = false, wrong: bool = false,
+}
+/// `Tell` lets the handler return and tells it the next event.
+@derive(Copy, Eq, Hash)
+enum Nudge { Set(u8), Repeat, Cancel(u8), Arm, Ring(u8), Rearm, Purge(u8), Send, Tell, Renew, End, Tick }
+@derive(Copy, Eq) enum Snag { None, CancelledRings, OldTime, KeepsOnRenew, ToldTwice, NoRearm, NoTurn, IgnoresEarlier,
+    /// Not mistakes, but the code does something else.
+    MessagesFirst, Drifts }
+@derive(Copy) struct Sleeper { snag: Snag = Snag.None,
+    /// The last moment, and how many messages there are.
+    dusk: u8 = 3, letters: u8 = 2 }
+
+fn bell_of(n: Nap, k: u8) -> Bell { if k == 0 { n.b0 } else { n.b1 } }
+fn with_bell_of(n: Nap, k: u8, b: Bell) -> Nap { if k == 0 { Nap { b0: b, ..n } } else { Nap { b1: b, ..n } } }
+fn entries(n: Nap, due: u8) -> u32 { (n.bells >> (due.to_u32() * 4)) & 15 }
+/// The scheduler throws out what is there more than once. Here this happens at the third time.
+fn more_entries(n: Nap, due: u8) -> Nap { if entries(n, due) == 2 { n } else { Nap { bells: n.bells + (1u32 << (due.to_u32() * 4)), ..n } } }
+fn less_entries(n: Nap, due: u8) -> Nap { Nap { bells: n.bells - (1u32 << (due.to_u32() * 4)), ..n } }
+fn sooner(a: u8, b: u8) -> u8 { if a == 0 { b } else if b == 0 || a < b { a } else { b } }
+fn next_bell(n: Nap) -> u8 { sooner(if n.b0.set { n.b0.due } else { 0 }, if n.b1.set { n.b1.due } else { 0 }) }
+/// `first` only means something while both have rung, and `yields` stays.
+fn tidy_nap(n: Nap) -> Nap { if n.b0.rung && n.b1.rung { n } else { Nap { first: 0, ..n } } }
+fn put_bell(m: Sleeper, n: Nap, k: u8, after: u8, every: u8) -> Nap {
+    let old = bell_of(n, k)
+    let due = n.time + after
+    let b = if m.snag == Snag.OldTime && old.set && old.due != 0 { Bell { every, from: due, ..old } } else { Bell { set: true, due, every, from: due } }
+    let x = tidy_nap(with_bell_of(Nap { acts: n.acts - 1, ..n }, k, b))
+    if x.armed == 0 || (due < x.armed && m.snag != Snag.IgnoresEarlier) { Nap { armed: due, arm: due, ..x } } else { x }
+}
+fn ring_bell(m: Sleeper, n: Nap, k: u8) -> Nap {
+    let b = bell_of(n, k)
+    if !b.set || b.due == 0 || b.due > n.time { return n }
+    let steps = if b.every == 0 { 0 } else { (n.time - b.due) / b.every }
+    let last = b.due + steps * b.every
+    let next: u8 = if b.every == 0 { 0 } else if m.snag == Snag.ToldTwice { b.due + 1 } else if m.snag == Snag.Drifts { n.time + b.every + 1 } else { last + b.every }
+    let other = bell_of(n, 1 - k)
+    with_bell_of(if other.rung { Nap { first: if b.rung { n.first } else { 1 - k }, ..n } } else { n }, k, Bell { due: next, rung: true, last, ..b })
+}
+/// The handler is told of timer `k`.
+fn tell_bell(n: Nap, k: u8) -> Nap {
+    let b = bell_of(n, k)
+    // Something new, whose time has come, of a timer that is set.
+    let wrong = !b.set || b.last > n.time || b.last < b.from || b.last <= b.told
+    let x = with_bell_of(Nap { wrong: n.wrong || wrong, yields: true, ..n }, k, if b.every == 0 { Bell {} } else { Bell { rung: false, told: b.last, ..b } })
+    tidy_nap(x)
+}
+
+impl verify.Named<Nudge> for Sleeper {
+    fn action_name(_m: Self, a: Nudge) -> str { match a { .Set(d) => "set for $d", .Repeat => "repeat", .Cancel(k) => "cancel $k", .Arm => "enter the deadline", .Ring(d) => "ring $d", .Rearm => "enter the next deadline", .Purge(d) => "purge $d", .Send => "send", .Tell => "tell", .Renew => "restart", .End => "end", .Tick => "tick" } }
+}
+impl verify.Model<Nap, Nudge> for Sleeper {
+    fn init(_m: Self, mut out: Vec<Nap>) { out.push(Nap {}) }
+    fn actions(m: Self, n: Nap, mut out: Vec<Nudge>) {
+        for a in [Nudge.Set(0), Nudge.Set(1), Nudge.Set(2), Nudge.Repeat, Nudge.Cancel(0), Nudge.Cancel(1), Nudge.Arm, Nudge.Rearm, Nudge.Send, Nudge.Tell, Nudge.Renew, Nudge.End, Nudge.Tick] {
+            if verify.Model.step(m, n, a) is .Some(_) { out.push(a) }
+        }
+        for d: u8 in 0..m.dusk + 3 { for a in [Nudge.Ring(d), Nudge.Purge(d)] { if verify.Model.step(m, n, a) is .Some(_) { out.push(a) } } }
+    }
+    fn step(m: Self, n: Nap, a: Nudge) -> Option<Nap> {
+        let inside = n.acts > 0 && n.arm == 0 && !n.over
+        match a {
+            // Time begins at 1, because 0 stands for never.
+            .Set(after) => if inside && n.time > 0 { .Some(put_bell(m, n, 0, after, 0)) } else { .None }
+            .Repeat => if inside && n.time > 0 { .Some(put_bell(m, n, 1, 1, 1)) } else { .None }
+            .Cancel(k) => {
+                if !inside || !bell_of(n, k).set { return .None }
+                let b = bell_of(n, k)
+                let x = Nap { acts: n.acts - 1, ..n }
+                if m.snag == Snag.CancelledRings && b.rung { return .Some(with_bell_of(x, k, Bell { rung: true, last: b.last })) }
+                .Some(tidy_nap(with_bell_of(x, k, Bell {})))
+            }
+            .Arm => if n.arm != 0 { .Some(Nap { arm: 0, ..more_entries(n, n.arm) }) } else { .None }
+            .Ring(due) => {
+                if entries(n, due) == 0 || due > n.time || n.rearm != 0 { return .None }
+                let x = less_entries(n, due)
+                if n.armed != due || n.over { return .Some(x) }
+                // The earlier one first, and timer 0 if both are due at the same time.
+                let k: u8 = if n.b1.set && n.b1.due != 0 && (!n.b0.set || n.b0.due == 0 || n.b1.due < n.b0.due) { 1 } else { 0 }
+                let y = ring_bell(m, ring_bell(m, x, k), 1 - k)
+                let next = if m.snag == Snag.NoRearm { 0 } else { next_bell(y) }
+                .Some(Nap { armed: next, rearm: next, ..tidy_nap(y) })
+            }
+            .Rearm => if n.rearm != 0 { .Some(Nap { rearm: 0, ..more_entries(n, n.rearm) }) } else { .None }
+            .Purge(due) => if entries(n, due) > 0 && n.armed != due { .Some(less_entries(n, due)) } else { .None }
+            .Send => if n.sent < m.letters && !n.over { .Some(Nap { sent: n.sent + 1, mail: n.mail + 1, ..n }) } else { .None }
+            .Tell => {
+                if n.arm != 0 || n.over { return .None }
+                let some = n.b0.rung || n.b1.rung
+                let k: u8 = if n.b0.rung && n.b1.rung { n.first } else if n.b1.rung { 1 } else { 0 }
+                let turn = n.mail > 0 && ((n.yields && m.snag != Snag.NoTurn) || m.snag == Snag.MessagesFirst)
+                if some && !turn { return .Some(Nap { acts: 1, ..tell_bell(n, k) }) }
+                if n.mail == 0 { return .None }
+                .Some(Nap { acts: 1, mail: n.mail - 1, yields: n.yields && !some, ..n })
+            }
+            .Renew => {
+                if n.arm != 0 || n.renewed || n.over { return .None }
+                let x = Nap { renewed: true, acts: 2, ..n }
+                if m.snag == Snag.KeepsOnRenew { return .Some(Nap { b0: Bell { told: m.dusk, ..n.b0 }, b1: Bell { told: m.dusk, ..n.b1 }, ..x }) }
+                .Some(Nap { b0: Bell {}, b1: Bell {}, armed: 0, first: 0, yields: false, ..x })
+            }
+            .End => if n.arm != 0 || n.over { .None } else { .Some(Nap { b0: Bell {}, b1: Bell {}, armed: 0, first: 0, yields: false, mail: 0, acts: 0, over: true, ..n }) }
+            .Tick => if n.time < m.dusk { .Some(Nap { time: n.time + 1, ..n }) } else { .None }
+        }
+    }
+    fn check(_m: Self, n: Nap, mut broken: Vec<verify.FailureId>) {
+        if n.wrong { flag(mut broken, "told_of_something_else") }
+        if n.over && (n.b0.set || n.b1.set) { flag(mut broken, "a_timer_outlives_its_actor") }
+        for k: u8 in 0..2 {
+            let b = bell_of(n, k)
+            if b.rung && !b.set { flag(mut broken, "a_cancelled_timer_rings") }
+            if b.set && b.due != 0 && n.arm == 0 && n.rearm == 0 && (n.armed == 0 || n.armed > b.due || entries(n, n.armed) == 0) { flag(mut broken, "nobody_watches_the_time") }
+        }
+    }
+}
+
+@derive(Copy, Eq, Hash) enum Wish { Due(u8), Told(u8), Waits, Read }
+impl verify.Temporal<Nap, Nudge, Wish, Fair> for Sleeper {
+    fn holds(_m: Self, w: Wish, n: Nap) -> bool {
+        match w {
+            .Due(k) => { let b = bell_of(n, k); b.rung || (b.set && b.due != 0 && b.due <= n.time) }
+            .Told(k) => { let b = bell_of(n, k); !(b.rung || (b.set && b.due != 0 && b.due <= n.time)) }
+            .Waits => n.mail > 0
+            .Read => n.mail == 0
+        }
+    }
+    /// Time goes on, workers do their work, and handlers return.
+    fn law(_m: Self, a: Nudge) -> Option<Fair> {
+        match a { .Arm => .Some(Fair { who: 0 }), .Tick => .Some(Fair { who: 1 }), .Rearm => .Some(Fair { who: 2 }), .Tell => .Some(Fair { who: 3 }), .Ring(d) => .Some(Fair { who: 4 + d }), _ => .None }
+    }
+    fn law_bit(_m: Self, l: Fair) -> u8 { l.who }
+    fn properties(m: Self, mut props: Vec<verify.Property<Wish>>, mut fair: Vec<verify.Fairness<Fair>>) {
+        props.push(.LeadsTo { trigger: .Due(0), response: .Told(0) })
+        props.push(.LeadsTo { trigger: .Due(1), response: .Told(1) })
+        props.push(.LeadsTo { trigger: .Waits, response: .Read })
+        for i: u8 in 0..4 + m.dusk + 1 { fair.push(.Weak(Fair { who: i })) }
+    }
+}
+fn sleeper(s: Snag) -> verify.Spec<Sleeper, Nap, Nudge, verify.Exact<Sleeper, Nap>> { verify.spec<Sleeper, Nap, Nudge>(Sleeper { snag: s }) }
+
+/// A shorter day, for the checks that take a second look at each step.
+fn napper(s: Snag) -> verify.Spec<Sleeper, Nap, Nudge, verify.Exact<Sleeper, Nap>> { verify.spec<Sleeper, Nap, Nudge>(Sleeper { snag: s, dusk: 2 }) }
+
+test "timers: the handler hears of every timer that is set, and of its messages" {
+    let sp = sleeper(.None)
+    let space = sp.explore(.{ name: "timers" })
+    assert space.states_len() > 1000
+    sp.liveness(space, .{ name: "timers" })
+}
+
+fn snags(name: str, s: Snag) -> verify.BreakVerdict { verify.breaks(name, sleeper(s).try_explore(.{ name: "snag" }).verdict, .{}) }
+
+test "timers: planted mistakes are caught" {
+    let sp = sleeper(.NoTurn)
+    let space = sp.explore(.{ name: "no turn" })
+    verify.assert_all_break([
+        snags("a cancelled timer that still rings", .CancelledRings),
+        snags("a timer that keeps its old time", .OldTime),
+        snags("timers that survive a restart", .KeepsOnRenew),
+        snags("a time that is told twice", .ToldTwice),
+        snags("a deadline that is due, and the next one is forgotten", .NoRearm),
+        snags("an earlier timer that nobody notices", .IgnoresEarlier),
+        verify.breaks("a timer that is always due keeps the messages waiting", sp.try_liveness(space, .{ name: "no turn" }), .{}),
+    ])
+}

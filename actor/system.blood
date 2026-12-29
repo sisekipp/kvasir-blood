@@ -231,12 +231,18 @@ priv fn set_alarm<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.P
     if add_alarm(sys.ready, a) > 2 * sys.config.max_actors { drop_late_alarms(sys) }
 }
 
-/// Forgets the deadlines that no actor counts on any more. Otherwise they would stay until they
-/// are due. An actor counts on one at most. At least half of them are such, so this pays for itself.
+/// Forgets the deadlines that no actor counts on any more, and those that are there twice because an
+/// earlier one of the same actor came in between. Otherwise they would stay until they are due. An
+/// actor counts on one at most. At least half of them are such, so this pays for itself.
 @inline(never)
 priv fn drop_late_alarms<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(sys: System<A, M, F>) {
     let slots = sys.slots.view_linear()
-    for a in take_alarms(sys.ready) {
+    let all = take_alarms(sys.ready)
+    all.sort()
+    let last = Alarm { due: NEVER, slot: 0, gen: 0 }
+    for a in all {
+        if a == last { continue }
+        last = a
         // Adding one wakes a worker if nobody waits for it, as for a new one.
         if slots[a.slot.to_u64()].with({ mut s => s.gen == a.gen && slot_waits(s, a.due) }) { let _ = add_alarm(sys.ready, a) }
     }
