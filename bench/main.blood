@@ -1,6 +1,6 @@
 namespace kvasir.bench
 
-/// The workloads of the design of `actor-core`, on the real library.
+/// The workloads of the designs of `actor-core` and `supervision`, on the real library.
 @derive(Copy) pub enum Job {
     /// Pairs of actors that send each other a ball.
     PingPong { pairs: u64, balls: u64 },
@@ -10,9 +10,13 @@ namespace kvasir.bench
     Spawn { n: u64 },
     /// Actors that only exist, and have processed one message if `awake`.
     Idle { n: u64, awake: bool },
+    /// One child fails with every message and is restarted at once.
+    Restarts { n: u64 },
+    /// All children fail at the same time and are restarted after a second.
+    Storm { n: u64 },
 }
 
-@derive(Copy) enum Msg { Meet(kvasir.actor.Ref<Msg>), Ball(u64), Burst { to: kvasir.actor.Ref<Msg>, n: u64 }, Inc, Halt }
+@derive(Copy) enum Msg { Meet(kvasir.actor.Ref<Msg>), Ball(u64), Burst { to: kvasir.actor.Ref<Msg>, n: u64 }, Inc, Halt, Fail(u64) }
 
 @derive(Copy) struct Root { job: Job, open: u64, seen: u64 }
 
@@ -20,6 +24,8 @@ namespace kvasir.bench
 enum Actor {
     Root(Box<Root>),
     Player { mate: Option<kvasir.actor.Ref<Msg>> },
+    /// Has been restarted in a `Storm`.
+    Back,
 }
 
 impl kvasir.actor.Protocol<Msg> for Msg { fn wrap(move m: Self) -> Msg { move m } }
@@ -33,13 +39,15 @@ fn step(mut a: Actor, move e: kvasir.actor.Event<Msg, u64>, c: kvasir.actor.Cont
             let got = seen
             match move e {
                 .Started => { left = start(job, c) }
+                .WatchedEnded { .. } => {}
                 .ChildEnded { .. } => { if left > 0 { left -= 1; if left == 0 { next = .Stop } } }
                 .Message(m) => if m is .Halt { next = .Stop } else if m is .Inc { got += 1; if job is .FanIn { senders, each } && got == senders * each { next = .Stop } }
             }
             a = .Root(Box.new(Root { job, open: left, seen: got }))
         }
+        .Back => {}
         .Player { mate } => match move e {
-            .Started | .ChildEnded { .. } => {}
+            .Started | .ChildEnded { .. } | .WatchedEnded { .. } => {}
             .Message(m) => match m {
                 .Meet(r) => a = .Player { mate: .Some(r) }
                 .Ball(k) => if k == 0 { next = .Stop } else if mate is .Some(r) {
@@ -48,6 +56,7 @@ fn step(mut a: Actor, move e: kvasir.actor.Event<Msg, u64>, c: kvasir.actor.Cont
                 }
                 .Burst { to, n } => { for _ in 0..n { let _ = c.tell(to, Msg.Inc) } }
                 .Inc => {}
+                .Fail(k) => { return .Err(k) }
                 .Halt => next = .Stop
             }
         }
@@ -78,7 +87,37 @@ fn start(job: Job, c: kvasir.actor.Context<Actor, Msg, u64>) -> u64 {
             0
         }
         .Spawn { n } => { for _ in 0..n { if player(c) is .Some(a) { let _ = c.tell(a, Msg.Halt) } }; n }
+        .Restarts { n } => { if player(c) is .Some(a) { for _ in 0..n { let _ = c.tell(a, Msg.Fail(0)) }; let _ = c.tell(a, Msg.Halt) }; 1 }
+        .Storm { n } => { for _ in 0..n { if player(c) is .Some(a) { let _ = c.tell(a, Msg.Fail(SECOND)) } }; n }
         .Idle { n, awake } => { for _ in 0..n { if player(c) is .Some(a) { if awake { let _ = c.tell(a, Msg.Inc) } } }; let _ = c.tell(c.self_ref<Actor, Msg, u64, Msg>(), Msg.Halt); 0 }
+    }
+}
+
+const SECOND: u64 = 1_000_000_000
+
+/// Like `measure`, with supervision. A failure names its delay in nanoseconds.
+fn measure_supervised(name: str, job: Job, workers: u64, actors: u64, units: u64) needs { std.sys.Stdio, std.tasks.Tasks, std.sys.Clock } {
+    let t0 = std.perf.now_ns()
+    let failed = std.sync.Atomic.new(0u64)
+    let back = std.sync.Atomic.new(0u64)
+    let storm: u64 = if job is .Storm { n } { n } else { 0 }
+    let out: kvasir.actor.Outcome<u64> = kvasir.actor.run_supervised<Actor, Msg, u64>(Actor.Root(Box.new(Root { job, open: 0, seen: 0 })), kvasir.actor.Config { workers: kvasir.actor.Workers(workers), max_actors: kvasir.actor.MaxActors(actors + 1), mailbox: 100000000 },
+        { (mut a: Actor, move e: kvasir.actor.Event<Msg, u64>, c: kvasir.actor.Context<Actor, Msg, u64>) -> Result<kvasir.actor.Next, u64> =>
+            if storm > 0 && e is .Started && a is .Back { if back.fetch_add(1, .AcqRel) + 1 == storm { c.shutdown() } }
+            step(mut a, move e, c) },
+        { (_a: Actor, f: u64, _p: kvasir.actor.Past) -> kvasir.actor.Directive =>
+            if storm > 0 { failed.store(std.perf.now_ns(), .Release) }
+            .Restart { after: std.time.Duration { ns: f.to_i64() } } },
+        { (move a: Actor) -> Actor => if storm > 0 { Actor.Back } else { move a } },
+        { (move _a: Actor, _x: kvasir.actor.Exit<u64>) -> Result<(), u64> => .Ok(()) },
+        { move _m: Msg => () },
+        { _sys: kvasir.actor.System<Actor, Msg, u64> => () })
+    let ns = std.perf.now_ns() - t0
+    if storm > 0 {
+        let late = std.perf.now_ns() - failed.load(.Acquire) - SECOND
+        std.sys.Stdio.eprintln("$name workers=$workers all running and stopped ${late / 1000000} ms after the last deadline, restarts=${out.restarts}")
+    } else {
+        std.sys.Stdio.eprintln("$name workers=$workers ns/unit=${ns / units} million/s=${units.to_f64() * 1000.0 / ns.to_f64()} restarts=${out.restarts}")
     }
 }
 
@@ -93,7 +132,7 @@ fn measure(name: str, job: Job, workers: u64, actors: u64, units: u64) needs { s
 }
 
 /// Runs all workloads, or only the one whose name is the first argument, with 1, 2 and 4 workers.
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock } {
     let args = std.os.args()
     let only: str = if args.len() > 0 { args[0].clone() } else { "" }
     if only == "idle" || only == "awake" || only == "empty" {
@@ -107,6 +146,9 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
         for w in [1u64, 2, 4] {
             if only == "" || only == "pair" { measure("one pair", .PingPong { pairs: 1, balls: 3000000 }, w, 2, 3000000) }
             if only == "" || only == "pairs" { measure("1,000 pairs", .PingPong { pairs: 1000, balls: 10000 }, w, 2000, 10000000) }
+            if only == "" || only == "supervised" { measure_supervised("1,000 pairs, supervised", .PingPong { pairs: 1000, balls: 10000 }, w, 2000, 10000000) }
+            if only == "" || only == "restarts" { measure_supervised("restarts", .Restarts { n: 2000000 }, w, 1, 2000000) }
+            if only == "" || only == "storm" { measure_supervised("100,000 deadlines", .Storm { n: 100000 }, w, 100000, 100000) }
             if only == "" || only == "flood" { measure("100 senders, one receiver", .FanIn { senders: 100, each: 20000 }, w, 100, 2000000) }
             if only == "" || only == "spawn" { measure("spawn and stop", .Spawn { n: 1000000 }, w, 1000000, 1000000) }
         }

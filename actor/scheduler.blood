@@ -22,10 +22,31 @@ priv struct Scheduler {
     watch: std.sync.Atomic<bool>,
     /// One token wakes one worker.
     tokens: std.sync.Channel<u8>,
+    /// Actors that start again later, the next one on top.
+    alarms: Mutex<std.BinaryHeap<std.Reverse<Alarm>>>,
+    times: std.sync.CachePadded<Times>,
 }
 
+/// Actor `gen` in place `slot` starts again at `due`. It is ignored if that actor has ended.
+@derive(Copy, Eq, std.Ord)
+priv struct Alarm { due: u64, slot: u32, gen: u32 }
+
+/// `next` is the earliest deadline. `guard` is the earliest time at which a sleeping worker is
+/// going to wake up by itself. Both are `NEVER` if there is none.
+///
+/// Whoever is about to run an actor makes sure that somebody else waits for `next`, because it may
+/// be busy for long.
+priv struct Times { next: std.sync.Atomic<u64>, guard: std.sync.Atomic<u64> }
+
+priv const NEVER: u64 = std.u64.MAX
+
+/// Stands for `Hunt.alarm` where otherwise an actor is found. No system has that many places.
+priv const RINGS: u32 = 0xFFFF_FFFEu32
+
 /// What a worker remembers between two actors.
-priv struct Hunt { me: u64, turn: u64, searching: bool, loot: Vec<u32> }
+priv struct Hunt { me: u64, turn: u64, searching: bool, loot: Vec<u32>,
+    /// The deadline that has passed, if `RINGS` was found.
+    alarm: Alarm }
 
 /// How often the watch looks around.
 priv const WATCH_NS: u64 = 1_000_000
@@ -38,16 +59,19 @@ priv fn scheduler_new(workers: u64) -> Scheduler {
         idle: std.sync.CachePadded.new(std.sync.Atomic.new(0u64)),
         searching: std.sync.CachePadded.new(std.sync.Atomic.new(0u64)),
         watch: std.sync.Atomic.new(false), tokens: std.sync.Channel.new<u8>(0),
+        alarms: Mutex.new(std.BinaryHeap.new<std.Reverse<Alarm>>()),
+        times: std.sync.CachePadded.new(Times { next: std.sync.Atomic.new(NEVER), guard: std.sync.Atomic.new(NEVER) }),
     }
 }
 
 priv fn scheduler_close(move s: Scheduler) {
-    let Scheduler { queues, tokens, .. } = move s
+    let Scheduler { queues, tokens, alarms, .. } = move s
+    let _ = alarms.into_inner()
     queues.drain_with() { move q => { let _ = q.into_inner().into_inner() } }
     tokens.release()
 }
 
-priv fn hunt_new(me: u64) -> Hunt { Hunt { me, turn: me, searching: false, loot: [] } }
+priv fn hunt_new(me: u64) -> Hunt { Hunt { me, turn: me, searching: false, loot: [], alarm: Alarm { due: 0, slot: 0, gen: 0 } } }
 
 /// Adds an actor to queue `at`, the pushing worker's own one or `workers` for anybody else.
 @inline
@@ -82,57 +106,137 @@ priv fn claim(idle: std.sync.Atomic<u64>) -> bool {
     false
 }
 
-/// Waits for an actor to run. `None` means that the scheduler was closed or the surrounding scope
+/// Adds a deadline and answers how many there are now. If it is the earliest, the sleeping workers
+/// may all plan to wake up later.
+priv fn add_alarm(s: Scheduler, a: Alarm) -> u64 {
+    let (first, n) = s.alarms.with { mut h => h.push(std.Reverse.new(a)); (set_next(s, h) == a.due, h.len()) }
+    if first && !s.watch.load(.SeqCst) && s.times.value.guard.load(.SeqCst) > a.due { wake_one(s) }
+    n
+}
+
+/// Takes all deadlines out.
+priv fn take_alarms(s: Scheduler) -> Vec<Alarm> {
+    let h = s.alarms.with { mut h => let old = std.mem.replace(mut h, std.BinaryHeap.new<std.Reverse<Alarm>>()); let _ = set_next(s, h); old }
+    let out: Vec<Alarm> = []
+    for a in h.into_vec() { out.push(a.value) }
+    out
+}
+
+/// Runs under the lock of `alarms`.
+priv fn set_next(s: Scheduler, h: std.BinaryHeap<std.Reverse<Alarm>>) -> u64 {
+    let due = if h.peek_view() is .Some(a) { a.value.due } else { NEVER }
+    s.times.value.next.store(due, .SeqCst)
+    due
+}
+
+/// Takes the earliest deadline if it has passed.
+@inline
+priv fn take_due(s: Scheduler, mut h: Hunt, now: () -> u64) -> Option<u32> {
+    let due = s.times.value.next.load(.SeqCst)
+    if due == NEVER { return .None }
+    take_alarm(s, mut h, due, now())
+}
+@cold
+priv fn take_alarm(s: Scheduler, mut h: Hunt, due: u64, at: u64) -> Option<u32> {
+    if due > at { return .None }
+    let got = s.alarms.with { mut h =>
+        let a: Option<Alarm> = if h.peek_view() is .Some(x) { if x.value.due <= at { .Some(x.value) } else { .None } } else { .None }
+        if a is .Some(_) { let _ = h.pop(); let _ = set_next(s, h) }
+        a
+    }
+    let .Some(a) = got else { return .None }
+    h.alarm = a
+    .Some(RINGS)
+}
+
+/// Waits for an actor to run, or `RINGS` for a deadline that has passed. `None` means that the scheduler was closed or the surrounding scope
 /// was cancelled, and that no actor was ready.
-priv fn next_actor(s: Scheduler, mut h: Hunt) -> Option<u32> {
+priv fn next_job(s: Scheduler, mut h: Hunt, now: () -> u64) -> Option<u32> {
     h.turn = h.turn.wrapping_add(1)
-    if near(s, h.me, h.turn) is .Some(i) { return .Some(found(s, mut h, i)) }
+    // Deadlines have their turn also when there is always an actor to run.
+    if h.turn % 16 == 0 { if take_due(s, mut h, now) is .Some(i) { found(s, mut h); return .Some(i) } }
+    if near(s, h.me, h.turn) is .Some(i) { found(s, mut h); return .Some(i) }
+    if take_due(s, mut h, now) is .Some(i) { found(s, mut h); return .Some(i) }
     if !h.searching {
         h.searching = true
         let _ = s.searching.value.fetch_add(1, .SeqCst)
     }
     loop {
-        if steal(s, h.me, mut h.loot) is .Some(i) { return .Some(found(s, mut h, i)) }
+        if steal(s, h.me, mut h.loot) is .Some(i) { found(s, mut h); return .Some(i) }
         stop_search(s, mut h)
         // First count as idle, then look once more. A push does it the other way round: first add
         // the actor, then look for idle workers. So at least one of the two sees the other.
         let _ = s.idle.value.fetch_add(1, .SeqCst)
-        if anywhere(s, mut h) is .Some(i) {
+        if look(s, mut h, now) is .Some(j) {
             get_up(s, mut h)
-            return .Some(found(s, mut h, i))
+            found(s, mut h)
+            return .Some(j)
         }
-        match sleep(s, mut h) {
+        match sleep(s, mut h, now) {
             .Token => { h.searching = true }
-            .Found(i) => { return .Some(found(s, mut h, i)) }
+            .Found(j) => { found(s, mut h); return .Some(j) }
             .Closed => { let _ = claim(s.idle.value); return .None }
         }
-        if near(s, h.me, 0) is .Some(i) { return .Some(found(s, mut h, i)) }
+        if near(s, h.me, 0) is .Some(i) { found(s, mut h); return .Some(i) }
+        if take_due(s, mut h, now) is .Some(i) { found(s, mut h); return .Some(i) }
     }
+}
+
+priv fn look(s: Scheduler, mut h: Hunt, now: () -> u64) -> Option<u32> {
+    if anywhere(s, mut h) is .Some(i) { return .Some(i) }
+    take_due(s, mut h, now)
 }
 
 @derive(Copy) priv enum Woken { Token, Found(u32), Closed }
 
-/// Sleeps until there is a token. While other workers run, one of the sleepers keeps watch.
-priv fn sleep(s: Scheduler, mut h: Hunt) -> Woken {
+/// Sleeps until there is a token. While other workers run, one of the sleepers keeps watch. While
+/// all of them sleep, one of them does so only until the next deadline.
+priv fn sleep(s: Scheduler, mut h: Hunt, now: () -> u64) -> Woken {
     loop {
-        if s.idle.value.load(.SeqCst) >= s.workers || s.watch.swap(true, .SeqCst) {
+        let all = s.idle.value.load(.SeqCst) >= s.workers
+        let due = if all { s.times.value.next.load(.SeqCst) } else { NEVER }
+        if if all { due == NEVER || !lower(s.times.value.guard, due) } else { s.watch.swap(true, .SeqCst) } {
             let t = try s.tokens.recv()
             return if t.is_ok() { .Token } else { .Closed }
         }
-        let t = s.tokens.recv_timeout(WATCH_NS)
-        match t {
-            .Ok(_) => { s.watch.store(false, .SeqCst); return .Token }
-            .Err(e) => if e is .Closed { s.watch.store(false, .SeqCst); return .Closed }
+        let nap = if all { due.saturating_sub(now()) } else { nap_of(s.times.value.next.load(.SeqCst), now) }
+        let t = s.tokens.recv_timeout(nap)
+        if t is .Err(.Timeout) {
+            // The watch goes on until this worker has made up its mind. The guard must not: it is
+            // over, and a new deadline has to wake somebody again.
+            if all { relieve(s, true, due) }
+            if look(s, mut h, now) is .Some(j) {
+                get_up(s, mut h)
+                if !all { relieve(s, false, due) }
+                return .Found(j)
+            }
+            // Everybody may be asleep now. Then the watch ends, and the loop checks that again after
+            // it has said so, because a worker may have been woken in between.
+            if !all { relieve(s, false, due) }
+        } else {
+            relieve(s, all, due)
+            return if t.is_ok() { .Token } else { .Closed }
         }
-        if anywhere(s, mut h) is .Some(i) {
-            get_up(s, mut h)
-            s.watch.store(false, .SeqCst)
-            return .Found(i)
-        }
-        // Everybody may be asleep now. Then the watch ends, and the loop checks that again after
-        // it has said so, because a worker may have been woken in between.
-        s.watch.store(false, .SeqCst)
     }
+}
+
+/// How long the watch sleeps.
+priv fn nap_of(due: u64, now: () -> u64) -> u64 { if due == NEVER { WATCH_NS } else { std.num.min(due.saturating_sub(now()), WATCH_NS) } }
+
+/// Ends the watch, or the guard for the deadline `due`.
+priv fn relieve(s: Scheduler, all: bool, due: u64) {
+    if all { let _ = s.times.value.guard.compare_exchange(due, NEVER, .SeqCst, .SeqCst) } else { s.watch.store(false, .SeqCst) }
+}
+
+/// Sets `a` to `to` if that is less, and answers whether it was.
+priv fn lower(a: std.sync.Atomic<u64>, to: u64) -> bool {
+    let seen = a.load(.SeqCst)
+    while seen > to {
+        let (now, ok) = a.compare_exchange(seen, to, .SeqCst, .SeqCst)
+        if ok { return true }
+        seen = now
+    }
+    false
 }
 
 /// Ends the sleep of a worker that has found an actor itself: takes back its count, or the token
@@ -157,13 +261,18 @@ priv fn stop_search(s: Scheduler, mut h: Hunt) {
 }
 
 /// Ends the search. Pushes may have relied on it, so if there is more work, somebody else goes on.
+/// The same goes for the next deadline, which nobody else may be waiting for.
 @inline
-priv fn found(s: Scheduler, mut h: Hunt, i: u32) -> u32 {
+priv fn found(s: Scheduler, mut h: Hunt) {
     if h.searching {
         stop_search(s, mut h)
-        if s.idle.value.load(.SeqCst) > 0 && any_left(s) { wake_one(s) }
+        if s.idle.value.load(.SeqCst) > 0 && (any_left(s) || unguarded(s)) { wake_one(s) }
     }
-    i
+}
+
+priv fn unguarded(s: Scheduler) -> bool {
+    let due = s.times.value.next.load(.SeqCst)
+    due != NEVER && !s.watch.load(.SeqCst) && s.times.value.guard.load(.SeqCst) > due
 }
 
 priv fn any_left(s: Scheduler) -> bool {

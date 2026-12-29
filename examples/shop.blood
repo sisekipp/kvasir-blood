@@ -27,7 +27,7 @@ fn price(item: u64) -> u64 fails { Failure } {
 fn handle(mut a: Actor, move e: kvasir.actor.Event<Msg, Failure>, c: kvasir.actor.Context<Actor, Msg, Failure>) -> Result<kvasir.actor.Next, Failure> {
     match a {
         .Shop { earned, open, lost } => match move e {
-            .Started => {}
+            .Started | .WatchedEnded { .. } => {}
             .Message(m) => match move m {
                 .Shop(s) => match move s {
                     .Visit { customer: _, items } => if visit(c, items) { a = .Shop { earned, open: open + 1, lost } }

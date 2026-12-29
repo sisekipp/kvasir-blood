@@ -1,0 +1,138 @@
+/// A connection that is lost and comes back. The link that owns it fails, is started again after a
+/// growing delay, and keeps its address and its messages. If the server stays away, it gives up.
+namespace kvasir.examples.link
+
+/// A connection has to be closed. The compiler refuses a program that forgets it.
+linear struct Conn { number: u64 }
+
+/// The server, as a service, so that a test can replace it.
+shareable service Net {
+    fn open() -> Option<Conn>
+    /// `false` if the connection is lost.
+    fn send(number: u64, line: u64) -> bool
+    fn close(number: u64) -> ()
+}
+
+enum HubMsg { Send(u64) }
+enum LinkMsg { Line(u64) }
+enum Msg { Hub(HubMsg), Link(LinkMsg) }
+impl kvasir.actor.Protocol<Msg> for HubMsg { fn wrap(move m: Self) -> Msg { .Hub(m) } }
+impl kvasir.actor.Protocol<Msg> for LinkMsg { fn wrap(move m: Self) -> Msg { .Link(m) } }
+
+linear enum Actor {
+    Hub { link: Option<kvasir.actor.Ref<LinkMsg>> },
+    Link { conn: Option<Conn> },
+}
+@derive(Copy, Eq, Show) enum Failure { Unreachable, Lost, NoLink }
+
+/// What to do after a failure. Only the link is worth another try: after 100 ms, 200 ms and so on, at
+/// most five times in a row.
+fn decide(a: Actor, past: kvasir.actor.Past) -> kvasir.actor.Directive {
+    match a {
+        .Link { .. } => kvasir.actor.Backoff.new(std.time.millis(100), std.time.seconds(5), 5).next(past)
+        .Hub { .. } => .Stop
+    }
+}
+
+/// Closes what the old state owned, and returns the new state. Opening the next connection can fail,
+/// so it is left to `Started`.
+fn renew(move a: Actor) -> Actor needs { Net } {
+    match move a {
+        .Link { conn } => { hang_up(move conn); .Link { conn: .None } }
+        .Hub { link } => .Hub { link }
+    }
+}
+
+fn hang_up(move c: Option<Conn>) needs { Net } {
+    if move c is .Some(conn) { let Conn { number } = move conn; Net.close(number) }
+}
+
+fn handle(mut a: Actor, move e: kvasir.actor.Event<Msg, Failure>, c: kvasir.actor.Context<Actor, Msg, Failure>) -> Result<kvasir.actor.Next, Failure> needs { Net } {
+    match a {
+        .Hub { link } => match move e {
+            .Started => {
+                let got: Result<kvasir.actor.Ref<LinkMsg>, kvasir.actor.SpawnRefused<Actor>> = c.spawn(Actor.Link { conn: .None })
+                match move got {
+                    .Ok(r) => become(mut a, Actor.Hub { link: .Some(r) })
+                    .Err(no) => match move no { .LimitReached { state } | .Stopping { state } => { let _ = finish(move state); return .Err(.NoLink) } }
+                }
+            }
+            // The link has given up, and without it the hub is useless. So it fails as well, and
+            // `decide` is asked once more, now for the hub.
+            .ChildEnded { exit: .Failed(_), .. } => { return .Err(.NoLink) }
+            .Message(.Hub(.Send(n))) => if link is .Some(r) { let _ = c.tell(r, LinkMsg.Line(n)) }
+            _ => {}
+        }
+        .Link { conn } => match move e {
+            .Started => {
+                let next = Net.open()
+                if next is .None { hang_up(move next); return .Err(.Unreachable) }
+                become(mut a, Actor.Link { conn: move next })
+            }
+            .Message(.Link(.Line(n))) => if conn is .Some(open) { if !Net.send(open.number, n) { return .Err(.Lost) } }
+            _ => {}
+        }
+    }
+    .Ok(.Continue)
+}
+
+/// Exchanges the state. The old one may own a connection, so it cannot just be overwritten.
+fn become(mut a: Actor, move next: Actor) needs { Net } { finish(std.mem.replace(mut a, move next)) }
+
+fn finish(move a: Actor) needs { Net } {
+    match move a { .Link { conn } => hang_up(move conn), .Hub { .. } => {} }
+}
+
+/// Sends `lines` through the link, one every 50 ms, and ends after `open`.
+fn relay(lines: u64, open: std.time.Duration) -> kvasir.actor.Outcome<Failure> needs { Net, std.tasks.Tasks, std.sys.Clock } {
+    kvasir.actor.run_supervised<Actor, Msg, Failure>(Actor.Hub { link: .None }, .{ workers: 2 },
+        { (mut a: Actor, move e: kvasir.actor.Event<Msg, Failure>, c: kvasir.actor.Context<Actor, Msg, Failure>) -> Result<kvasir.actor.Next, Failure> => handle(mut a, move e, c) },
+        { (a: Actor, _f: Failure, past: kvasir.actor.Past) -> kvasir.actor.Directive => decide(a, past) },
+        { (move a: Actor) -> Actor => renew(move a) },
+        { (move a: Actor, _x: kvasir.actor.Exit<Failure>) -> Result<(), Failure> => { finish(move a); .Ok(()) } },
+        { move _m: Msg => () },
+        { sys: kvasir.actor.System<Actor, Msg, Failure> =>
+            let hub: kvasir.actor.Ref<HubMsg> = sys.root()
+            for n in 0..lines { let _ = sys.tell(hub, HubMsg.Send(n)); let _ = try std.tasks.sleep(std.time.millis(50)) }
+            let _ = try std.tasks.sleep(open)
+            sys.shutdown()
+        })
+}
+
+/// What happened at the pretended server, and when, counted from `began`.
+struct Seen { began: u64, attempts: u64, lines: Vec<str> }
+fn seen_new(began: u64) -> std.sync.Shared<std.sync.Mutex<Seen>> { std.sync.Shared.new_mutex<Seen>(Seen { began, attempts: 0, lines: [] }) }
+fn seen_end(move s: std.sync.Shared<std.sync.Mutex<Seen>>) -> Vec<str> {
+    let out: Vec<str> = []
+    std.sync.Shared.release_with(move s) { move m => out = m.into_inner().lines }
+    out
+}
+fn note(s: std.sync.Shared<std.sync.Mutex<Seen>>, what: str) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    std.sync.Shared.with_mutex<Seen, ()>(s, { mut x: Seen => let ms = (now - x.began) / 1_000_000; x.lines.push("$ms ms: $what") })
+}
+
+/// A server that loses the first connection at its third line, and then cannot be reached for the
+/// next `down` attempts.
+layer Pretended(s: std.sync.Shared<std.sync.Mutex<Seen>>, down: u64): Net needs { std.sys.Clock } {
+    fn open() -> Option<Conn> {
+        let n = std.sync.Shared.with_mutex<Seen, u64>(s, { mut x: Seen => x.attempts += 1; x.attempts })
+        if n > 1 && n <= down + 1 { note(s, "unreachable"); return .None }
+        note(s, "open $n")
+        .Some(Conn { number: n })
+    }
+    fn send(number: u64, line: u64) -> bool {
+        if number == 1 && line == 2 { note(s, "lost"); return false }
+        note(s, "line $line")
+        true
+    }
+    fn close(number: u64) -> () { note(s, "close $number") }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Clock } {
+    let s = seen_new(std.sys.Clock.now())
+    let out = provide { std.tasks.PoolTasks, Pretended(s, 2) } { relay(5, std.time.seconds(1)) }
+    for l in seen_end(move s) { std.sys.Stdio.eprintln(l) }
+    std.sys.Stdio.eprintln("${out.restarts} restarts")
+    0
+}

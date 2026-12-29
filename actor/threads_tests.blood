@@ -73,8 +73,8 @@ test "threads: ten thousand idle actors all answer, and nothing stays behind" {
 test "threads: random trees keep every promise" {
     for k in 0..60 {
         let t = std.tape.fresh(k)
-        let told = Told { full: false, failed_while_stopping: false, reused: false, dropped: false, limit: false }
-        let bad = provide { std.tasks.Tasks = std.tasks.PoolTasks } { run_tree(mut t, mut told) }
+        let told = Told {}
+        let bad = provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock = std.sys.Clock.Live } { run_tree(mut t, mut told) }
         assert bad.unwrap_or("fine") == "fine"
     }
 }

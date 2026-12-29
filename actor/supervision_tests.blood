@@ -1,0 +1,282 @@
+/// Every scenario of the specs about supervision. All of it runs in virtual time, so that a delay is
+/// exact and takes no real time.
+namespace kvasir.actor
+
+fn small() -> Config { Config { workers: 2, max_actors: 16, mailbox: 8 } }
+fn wait_ms(n: i64) needs { std.tasks.Tasks } { let _ = try std.tasks.sleep(std.time.millis(n)) }
+
+/// Runs `script` and stops everything after `ms` milliseconds of virtual time.
+fn trial(l: Lab, script: Vec<Do>, ms: i64) -> Outcome<u64> {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        play_on(l, small(), script, three()) { sys => wait_ms(ms); sys.shutdown() }
+    }
+}
+
+test "supervision: each kind of failure has its own answer" (seed: u64) {
+    let _ = seed
+    let l = lab_new()
+    let out = trial(l, [.Spawn { name: 1, then: [.Fail(30), .Note(1)] }, .Spawn { name: 2, then: [.Fail(1), .Note(2)] }], 50)
+    let log = lab_close(move l)
+    assert times(log, .Started(1)) == 2 && log.contains(.Note(1, 1))
+    assert times(log, .Started(2)) == 1 && log.contains(.Ended(2, .Failed(1))) && !log.contains(.Note(2, 2))
+    assert out.restarts == 1 && out.exit is .Shutdown
+}
+
+test "supervision: without a decision an actor ends" {
+    let l = lab_new()
+    let out = provide { std.tasks.Tasks.Deterministic } {
+        play(l, small(), [.Spawn { name: 1, then: [.Fail(30)] }]) { sys => settle(); sys.shutdown() }
+    }
+    let log = lab_close(move l)
+    assert log.contains(.Ended(1, .Failed(30))) && times(log, .Started(1)) == 1 && out.restarts == 0
+}
+
+test "supervision: the root is restarted" (seed: u64) {
+    let _ = seed
+    let l = lab_new()
+    let out = trial(l, [.Fail(30), .Note(1), .Fail(40), .Note(2), .Halt], 1000)
+    let log = lab_close(move l)
+    assert times(log, .Started(0)) == 3 && times(log, .Renewed(0)) == 2 && times(log, .Finished(0, .Stopped)) == 1
+    assert before(log, .Note(0, 1), .Note(0, 2))
+    assert out.restarts == 2 && out.exit is .Stopped && out.discarded == 0
+}
+
+test "supervision: the restarts of all actors are counted" (seed: u64) {
+    let _ = seed
+    let l = lab_new()
+    let out = provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        play_on(l, small(), [.SpawnWeak { name: 1, starts: 2 }, .SpawnWeak { name: 2, starts: 1 }], three()) { sys => wait_ms(1000); tell_to(l, sys, 0, .Halt) }
+    }
+    let _ = lab_close(move l)
+    assert out.exit is .Stopped && out.restarts == 3
+}
+
+test "supervision: going on keeps state, children and messages" (seed: u64) {
+    let _ = seed
+    let l = lab_new()
+    let out = trial(l, [.Spawn { name: 1, then: [] }, .All([.Note(1), .Fail(20)]), .Kid { name: 1, msg: .Note(2) }], 50)
+    let log = lab_close(move l)
+    assert times(log, .Note(0, 1)) == 1 && log.contains(.Note(1, 2))
+    assert times(log, .Started(0)) == 1 && !log.contains(.Renewed(0)) && out.restarts == 0
+}
+
+test "supervision: queued messages survive a restart" (seed: u64) {
+    let _ = seed
+    let l = lab_new()
+    let out = trial(l, [.Spawn { name: 1, then: [.Fail(30), .Note(1), .Note(2)] }], 50)
+    let log = lab_close(move l)
+    assert before(log, .Note(1, 1), .Note(1, 2)) && before(log, .Renewed(1), .Note(1, 1))
+    assert out.discarded == 0
+}
+
+test "supervision: a restarting actor accepts messages until its mailbox is full" (seed: u64) {
+    let _ = seed
+    let l = lab_new()
+    let out = provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        play_on(l, Config { mailbox: 2, ..small() }, [.Spawn { name: 1, then: [.Fail(40)] }], three()) { sys =>
+            wait_ms(50)
+            let r = ref_of(l, 1)
+            for k: u64 in 1..4 { log_refusal(l, 1, sys.tell(r, Do.Note(k))) }
+            expect(l, !seen(l, .Note(1, 1)))
+            wait_ms(100)
+            sys.shutdown()
+        }
+    }
+    let log = lab_close(move l)
+    assert log.contains(.Full(1, 3)) && before(log, .Note(1, 1), .Note(1, 2)) && out.discarded == 0
+}
+
+test "supervision: three generations end before the restart, and nobody hears of them" (seed: u64) {
+    let _ = seed
+    let l = lab_new()
+    let family: Vec<Do> = [.Spawn { name: 2, then: [.Spawn { name: 3, then: [] }] }, .Spawn { name: 4, then: [] }, .Wait(1), .Fail(30)]
+    let out = provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        play_on(l, small(), [.Spawn { name: 1, then: family }], three()) { sys => settle(); open(l, 1); settle(); sys.shutdown() }
+    }
+    let log = lab_close(move l)
+    assert before(log, .Finished(3, .Stopped), .Finished(2, .Stopped)) && before(log, .Finished(2, .Stopped), .Renewed(1))
+    assert before(log, .Finished(4, .Stopped), .Renewed(1))
+    assert !log.contains(.Ended(2, .Stopped)) && !log.contains(.Ended(4, .Stopped)) && out.restarts == 1
+}
+
+test "supervision: a failure while stopping is not supervised" (seed: u64) {
+    let _ = seed
+    let l = lab_new()
+    let out = provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        play_on(l, small(), [.Spawn { name: 1, then: [.Wait(1), .Fail(30)] }, .SpawnBroken { name: 2 }, .StopKid(1), .StopKid(2)], three()) { sys =>
+            settle(); open(l, 1); settle(); sys.shutdown()
+        }
+    }
+    let log = lab_close(move l)
+    assert times(log, .Started(1)) == 1 && !log.contains(.Renewed(1))
+    assert log.contains(.Ended(2, .Failed(99))) && !log.contains(.Renewed(2)) && out.restarts == 0
+}
+
+test "supervision: an actor that waits starts exactly when it is due, although everybody sleeps" (seed: u64) {
+    let _ = seed
+    let l = lab_new()
+    let _ = trial(l, [.Spawn { name: 1, then: [.Fail(40)] }], 500)
+    assert starts_of(l, 1) == [0, 100]
+    let _ = lab_close(move l)
+}
+
+test "supervision: a resource that stays away is given up" (seed: u64) {
+    let _ = seed
+    let l = lab_new()
+    let out = trial(l, [.SpawnWeak { name: 1, starts: 9 }], 2000)
+    assert starts_of(l, 1) == [0, 100, 300, 700]
+    let log = lab_close(move l)
+    assert times(log, .Renewed(1)) == 3 && times(log, .Finished(1, .Failed(50))) == 1 && log.contains(.Ended(1, .Failed(50)))
+    assert out.restarts == 3
+}
+
+test "supervision: the count starts again after a calm time" (seed: u64) {
+    let _ = seed
+    let l = lab_new()
+    let out = provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        play_on(l, small(), [.SpawnWeak { name: 1, starts: 1 }], three()) { sys =>
+            wait_ms(5000)
+            let r = ref_of(l, 1)
+            // Not calm for long enough: the second failure in a row.
+            let _ = sys.tell(r, Do.Fail(50))
+            wait_ms(20000)
+            let _ = sys.tell(r, Do.Fail(50))
+            wait_ms(1000)
+            sys.shutdown()
+        }
+    }
+    assert starts_of(l, 1) == [0, 100, 5200, 25100]
+    let _ = lab_close(move l)
+    assert out.restarts == 3
+}
+
+test "supervision: a stop ends the wait at once, without another start" (seed: u64) {
+    let _ = seed
+    let l = lab_new()
+    // The first delay is an hour.
+    let hour = Backoff.new(std.time.seconds(3600), std.time.seconds(3600), 3)
+    let took = provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let zero = std.sys.Clock.now()
+        let out = play_on(l, small(), [.Spawn { name: 1, then: [.Fail(50), .Note(1)] }, .Spawn { name: 2, then: [.Fail(50), .Note(2)] }], hour) { sys =>
+            wait_ms(10)
+            let root: Ref<Do> = sys.root()
+            let _ = sys.tell(root, Do.StopKid(1))
+            wait_ms(10)
+            expect(l, seen(l, .Ended(1, .Stopped)))
+            sys.shutdown()
+        }
+        expect(l, out.discarded == 2 && out.restarts == 0)
+        (std.sys.Clock.now() - zero) / 1000000
+    }
+    assert took < 25
+    let log = lab_close(move l)
+    assert times(log, .Started(1)) == 1 && times(log, .Finished(1, .Stopped)) == 1
+    assert times(log, .Started(2)) == 1 && times(log, .Finished(2, .Shutdown)) == 1 && times(log, .Renewed(2)) == 1
+}
+
+test "supervision: a cancelled scope ends the wait" (seed: u64) {
+    let _ = seed
+    let l = lab_new()
+    let hour = Backoff.new(std.time.seconds(3600), std.time.seconds(3600), 3)
+    let took = provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let zero = std.sys.Clock.now()
+        let _ = try { with_timeout(std.time.millis(30)) {
+            let _ = play_on(l, small(), [.Spawn { name: 1, then: [.Fail(50)] }], hour) { _sys => () }
+        } }
+        (std.sys.Clock.now() - zero) / 1000000
+    }
+    assert took < 40
+    let log = lab_close(move l)
+    assert times(log, .Finished(1, .Shutdown)) == 1 && times(log, .Started(1)) == 1
+}
+
+test "supervision: deadlines of actors that were stopped do not pile up" {
+    let l = lab_new()
+    let hour = Backoff.new(std.time.seconds(3600), std.time.seconds(3600), 3)
+    let most = std.sync.Atomic.new(0u64)
+    let _ = provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        play_on(l, Config { max_actors: 4, ..small() }, [.Spawn { name: 1, then: [.Fail(50)] }], hour) { sys =>
+            for _ in 0..40 {
+                tell_to(l, sys, 0, .Spawn { name: 2, then: [.Fail(50)] })
+                settle()
+                tell_to(l, sys, 0, .StopKid(2))
+                settle()
+                let n = sys.ready.alarms.with { mut h => h.len() }
+                if n > most.load(.Acquire) { most.store(n, .Release) }
+            }
+            // The one that still waits has not been forgotten.
+            wait_ms(3600_000)
+            expect(l, starts_of(l, 1).len() == 2)
+            sys.shutdown()
+        }
+    }
+    assert most.load(.Acquire) <= 9
+    let _ = lab_close(move l)
+}
+
+test "supervision: failures move up one level" (seed: u64) {
+    let _ = seed
+    let l = lab_new()
+    let out = provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        run_supervised<bool, Do, u64>(false, small(),
+            { (mut child: bool, move e: Event<Do, u64>, c: Context<bool, Do, u64>) -> Result<Next, u64> =>
+                match move e {
+                    .Started => {
+                        if child { return .Err(1) }
+                        let tries = l.gate.fetch_add(1, .AcqRel)
+                        if tries == 2 { return .Ok(.Stop) }
+                        let _: Result<Ref<Do>, SpawnRefused<bool>> = c.spawn(true)
+                        .Ok(.Continue)
+                    }
+                    .ChildEnded { exit, .. } => if exit is .Failed(f) { .Err(f + 1) } else { .Ok(.Continue) }
+                    _ => .Ok(.Continue)
+                } },
+            { (child: bool, f: u64, _p: Past) -> Directive => expect(l, child == (f == 1)); if child { .Stop } else { .Restart { after: std.time.millis(5) } } },
+            { (move child: bool) -> bool => child },
+            { (move _child: bool, _x: Exit<u64>) -> Result<(), u64> => .Ok(()) },
+            { move _d: Do => () },
+            { _sys: System<bool, Do, u64> => () })
+    }
+    let _ = lab_close(move l)
+    assert out.exit is .Stopped && out.restarts == 2
+}
+
+/// A simple reference: `f64` never overflows, and doubling is exact in it.
+fn slow_next(first: i64, longest: i64, tries: u64, failures: u64) -> Option<i64> {
+    if failures > tries { return .None }
+    let times: f64 = 1.0
+    for _ in 1..failures { times = times * 2.0; if times > 1.0e19 { break } }
+    if first == 0 { return .Some(0) }
+    if first.to_f64() * times >= longest.to_f64() { return .Some(longest) }
+    .Some((first.to_f64() * times).to_i64())
+}
+
+fn after(ms: i64) -> Directive { .Restart { after: std.time.millis(ms) } }
+
+test "backoff: 100, 200 and 400 ms, then the end" {
+    let b = three()
+    let got: Vec<Directive> = []
+    for n: u64 in 1..5 { got.push(b.next(Past { failures: n })) }
+    assert got == [after(100), after(200), after(400), Directive.Stop]
+    assert Backoff.new(std.time.millis(1), std.time.seconds(60), std.u64.MAX).next(Past { failures: std.u64.MAX }) == Directive.Restart { after: std.time.seconds(60) }
+}
+
+@derive(Show) struct Try { first: i64, longest: i64, tries: u64, failures: u64 }
+/// A number of any size up to `bits` bits.
+fn sized(mut t: std.Tape, bits: u64) -> u64 { std.Draw.draw<u64>(mut t) >> (64 - bits + t.pick(bits)) }
+
+test "backoff: agrees with a simple reference" {
+    verify.compare<Try, Option<i64>>(.{ name: "backoff", trials: 5000 },
+        { mut t =>
+            let x = sized(mut t, 50).to_i64()
+            let y = sized(mut t, 50).to_i64()
+            let few = t.pick(2) == 0
+            let failures = if few { 1 + t.pick(60) } else { sized(mut t, 64).saturating_add(1) }
+            Try { first: if x < y { x } else { y }, longest: if x < y { y } else { x }, tries: sized(mut t, 64).saturating_add(1), failures } },
+        { x => match Backoff.new(std.time.Duration { ns: x.first }, std.time.Duration { ns: x.longest }, Tries(x.tries)).next(Past { failures: x.failures }) {
+            .Stop => .None
+            .Restart { after } => .Some(after.ns)
+            .Resume => .Some(-1)
+        } },
+        { x => slow_next(x.first, x.longest, x.tries, x.failures) })
+}

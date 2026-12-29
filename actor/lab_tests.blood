@@ -26,25 +26,39 @@ enum Do {
     Wait(u64),
     /// Like `Spawn`, but the child's `finish` fails.
     SpawnBroken { name: u8 },
+    /// Like `Spawn`, but the child fails at its first `starts` starts.
+    SpawnWeak { name: u8, starts: u64 },
+    /// Watches the last actor that was started under this name, or takes that back.
+    Watch(u8),
+    Unwatch(u8),
 }
 impl Protocol<Do> for Do { fn wrap(move d: Self) -> Do { move d } }
 
-struct Node { name: u8, kids: Vec<(u8, Ref<Do>)>, friend: Option<Ref<Do>>, broken: bool }
-fn node(name: u8) -> Node { Node { name, kids: [], friend: .None, broken: false } }
+struct Node { name: u8, kids: Vec<(u8, Ref<Do>)>, friend: Option<Ref<Do>>, broken: bool, weak: u64 }
+fn node(name: u8) -> Node { Node { name, kids: [], friend: .None, broken: false, weak: 0 } }
 
 @derive(Copy, Eq, Show)
 enum Seen {
     Started(u8), Note(u8, u64), Ended(u8, Exit<u64>), Finished(u8, Exit<u64>), Dropped(u64),
     Full(u8, u64), Stopped(u8, u64), Limit(u8), Stopping(u8), Stranger(u8),
+    /// The state of this actor was exchanged. The first one was told that the second one has ended.
+    Renewed(u8), Lost(u8, u8),
+    /// The first one has started the second one, watches it, or does so no longer.
+    Born(u8, u8), Watches(u8, u8), Unwatches(u8, u8),
+    /// It was told about a child that it does not know.
+    Unknown(u8),
 }
 
-struct Lab { log: Mutex<Vec<Seen>>, gate: std.sync.Atomic<u64>, ids: Mutex<Vec<(u8, Ref<Do>)>>, wrong: std.sync.Atomic<u64> }
-fn lab_new() -> Lab { Lab { log: Mutex.new([]), gate: std.sync.Atomic.new(0u64), ids: Mutex.new([]), wrong: std.sync.Atomic.new(0u64) } }
+struct Lab { log: Mutex<Vec<Seen>>, gate: std.sync.Atomic<u64>, ids: Mutex<Vec<(u8, Ref<Do>)>>, wrong: std.sync.Atomic<u64>,
+    /// When which actor started, in milliseconds, if the system is supervised.
+    starts: Mutex<Vec<(u8, u64)>> }
+fn lab_new() -> Lab { Lab { log: Mutex.new([]), gate: std.sync.Atomic.new(0u64), ids: Mutex.new([]), wrong: std.sync.Atomic.new(0u64), starts: Mutex.new([]) } }
 /// The log, if everything that `expect` was told was true.
 fn lab_close(move l: Lab) -> Vec<Seen> needs { std.test.Asserts } {
     assert l.wrong.load(.Acquire) == 0
-    let Lab { log, ids, .. } = move l
+    let Lab { log, ids, starts, .. } = move l
     let _ = ids.into_inner()
+    let _ = starts.into_inner()
     log.into_inner()
 }
 fn see(l: Lab, s: Seen) { l.log.with { mut v => v.push(s) } }
@@ -54,10 +68,15 @@ fn expect(l: Lab, ok: bool) { if !ok { let _ = l.wrong.fetch_add(1, .AcqRel) } }
 fn open(l: Lab, to: u64) { l.gate.store(to, .Release) }
 /// The address of the last actor that was started under this name.
 fn ref_of(l: Lab, name: u8) -> Ref<Do> {
+    if name == 0 { return Ref<Do> { to: ROOT } }
     let got = l.ids.with { mut v => let r: Option<Ref<Do>> = .None; for (n, x) in v { if n == name { r = .Some(x) } }; r }
     let .Some(r) = got else { return Ref<Do> { to: Id { slot: 0, gen: 0 } } }
     r
 }
+
+fn starts_of(l: Lab, name: u8) -> Vec<u64> { l.starts.with { mut v => let out: Vec<u64> = []; for (n, at) in v { if n == name { out.push(at) } }; out } }
+/// The name under which `id` was started, or 255.
+fn name_of(l: Lab, id: Id) -> u8 { l.ids.with { mut v => let out: u8 = 255; for (n, r) in v { if r.id() == id { out = n } }; out } }
 
 fn payload(d: Do) -> u64 { match d { .Note(k) | .Fail(k) | .Wait(k) => k, _ => 0 } }
 fn log_refusal(l: Lab, name: u8, r: Result<(), Refused<Do>>) {
@@ -72,6 +91,9 @@ fn perform(mut n: Node, d: Do, c: Context<Node, Do, u64>, l: Lab) -> Result<Next
         }
         .Spawn { name, then } => start_kid(mut n, node(name), then, c, l)
         .SpawnBroken { name } => start_kid(mut n, Node { broken: true, ..node(name) }, [], c, l)
+        .SpawnWeak { name, starts } => start_kid(mut n, Node { weak: starts, ..node(name) }, [], c, l)
+        .Watch(name) => { see(l, .Watches(n.name, name)); c.watch(ref_of(l, name).id()) }
+        .Unwatch(name) => { see(l, .Unwatches(n.name, name)); c.unwatch(ref_of(l, name).id()) }
         .Kid { name, msg } => for (k, r) in n.kids { if k == name { log_refusal(l, name, c.tell(r, msg.clone())) } }
         .StopKid(name) => for (k, r) in n.kids { if k == name && c.stop(r.id()).is_err() { see(l, .Stranger(name)) } }
         .StopId(id) => if c.stop(id).is_err() { see(l, .Stranger(n.name)) }
@@ -92,6 +114,7 @@ fn start_kid(mut n: Node, kid: Node, then: Vec<Do>, c: Context<Node, Do, u64>, l
     match got {
         .Ok(r) => {
             n.kids.push((name, r))
+            see(l, .Born(n.name, name))
             l.ids.with { mut v => v.push((name, r)) }
             for m in then { log_refusal(l, name, c.tell(r, m.clone())) }
         }
@@ -99,26 +122,62 @@ fn start_kid(mut n: Node, kid: Node, then: Vec<Do>, c: Context<Node, Do, u64>, l
     }
 }
 
+fn react_to(mut n: Node, move e: Event<Do, u64>, c: Context<Node, Do, u64>, l: Lab) -> Result<Next, u64> needs { std.tasks.Tasks } {
+    match move e {
+        .Started => { see(l, .Started(n.name)); if n.weak > 0 { .Err(50) } else { .Ok(.Continue) } }
+        .Message(d) => perform(mut n, d, c, l)
+        .WatchedEnded { id } => { see(l, .Lost(n.name, name_of(l, id))); .Ok(.Continue) }
+        .ChildEnded { child, exit } => {
+            let known = false
+            for (k, r) in n.kids { if r.id() == child { known = true; see(l, .Ended(k, exit)) } }
+            if !known { see(l, .Unknown(n.name)) }
+            n.kids.retain { x => x.1.id() != child }
+            .Ok(.Continue)
+        }
+    }
+}
+fn finish_of(l: Lab, n: Node, x: Exit<u64>) -> Result<(), u64> { see(l, .Finished(n.name, x)); if n.broken { .Err(99) } else { .Ok(()) } }
+fn begin(l: Lab, sys: System<Node, Do, u64>, script: Vec<Do>) {
+    let root: Ref<Do> = sys.root()
+    for d in script { log_refusal(l, 0, sys.tell(root, d.clone())) }
+}
+
 /// Runs a system whose root, number 0, gets `script`. `beside` runs next to it.
 fn play(l: Lab, config: Config, script: Vec<Do>, beside: (System<Node, Do, u64>) -> ()) -> Outcome<u64> needs { std.tasks.Tasks } {
     run_beside<Node, Do, u64>(node(0), config,
         { (mut n: Node, move e: Event<Do, u64>, c: Context<Node, Do, u64>) -> Result<Next, u64> =>
-            match move e {
-                .Started => { see(l, .Started(n.name)); .Ok(.Continue) }
-                .Message(d) => perform(mut n, d, c, l)
-                .ChildEnded { child, exit } => {
-                    for (k, r) in n.kids { if r.id() == child { see(l, .Ended(k, exit)) } }
-                    n.kids.retain { x => x.1.id() != child }
-                    .Ok(.Continue)
-                }
-            } },
-        { (move n: Node, x: Exit<u64>) -> Result<(), u64> => see(l, .Finished(n.name, x)); if n.broken { .Err(99) } else { .Ok(()) } },
+            react_to(mut n, move e, c, l) },
+        { (move n: Node, x: Exit<u64>) -> Result<(), u64> => finish_of(l, n, x) },
         { move d: Do => see(l, .Dropped(payload(d))) },
-        { sys: System<Node, Do, u64> =>
-            let root: Ref<Do> = sys.root()
-            for d in script { log_refusal(l, 0, sys.tell(root, d.clone())) }
-            beside(sys)
-        })
+        { sys: System<Node, Do, u64> => begin(l, sys, script); beside(sys) })
+}
+
+/// What happens after a failure with this number: 20 to 29 go on, 30 to 39 restart, 40 to 49 restart
+/// after 100 ms, 50 to 59 follow `b`. Everything else ends the actor.
+fn rule_of(f: u64, p: Past, b: Backoff) -> Directive {
+    match f / 10 {
+        2 => .Resume
+        3 => .Restart { after: std.time.millis(0) }
+        4 => .Restart { after: std.time.millis(100) }
+        5 => b.next(p)
+        _ => .Stop
+    }
+}
+/// Three tries, after 100, 200 and 400 ms.
+fn three() -> Backoff { Backoff.new(std.time.millis(100), std.time.seconds(1), 3) }
+
+/// Like `play`, but `rule_of` decides what happens after a failure.
+fn play_on(l: Lab, config: Config, script: Vec<Do>, b: Backoff, beside: (System<Node, Do, u64>) -> ()) -> Outcome<u64> needs { std.tasks.Tasks, std.sys.Clock } {
+    let zero = std.sys.Clock.now()
+    run_supervised<Node, Do, u64>(node(0), config,
+        { (mut n: Node, move e: Event<Do, u64>, c: Context<Node, Do, u64>) -> Result<Next, u64> =>
+            if e is .Started { let at = (std.sys.Clock.now() - zero) / 1000000; l.starts.with { mut v => v.push((n.name, at)) } }
+            react_to(mut n, move e, c, l) },
+        { (_n: Node, f: u64, p: Past) -> Directive => rule_of(f, p, b) },
+        { (move n: Node) -> Node => see(l, .Renewed(n.name)); Node { broken: n.broken, weak: n.weak.saturating_sub(1), ..node(n.name) } },
+        { (move n: Node, x: Exit<u64>) -> Result<(), u64> => finish_of(l, n, x) },
+        { move d: Do => see(l, .Dropped(payload(d))) },
+        { sys: System<Node, Do, u64> => begin(l, sys, script); beside(sys) })
 }
 
 /// Lets everything else happen first. The clock of the deterministic scheduler only moves when all

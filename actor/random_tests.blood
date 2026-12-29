@@ -5,111 +5,178 @@ namespace kvasir.actor
 fn draw_steps(mut t: std.Tape, mut next: (u64, u8), depth: u64, kids: Vec<u8>) -> Vec<Do> {
     let out: Vec<Do> = []
     let mine: Vec<u8> = kids.clone()
-    for _ in 0..1 + t.pick(5) { out.push(draw_step(mut t, mut next, depth, mut mine)) }
+    for _ in 0..1 + t.pick(if depth == 0 { 14 } else { 5 }) { out.push(draw_step(mut t, mut next, depth, mut mine)) }
     out
 }
 fn draw_step(mut t: std.Tape, mut next: (u64, u8), depth: u64, mut kids: Vec<u8>) -> Do {
-    match t.pick(12) {
+    match t.pick(16) {
         0 | 1 | 2 => if depth < 3 && next.1 < 200 {
             next.1 += 1
             let name = next.1
             kids.push(name)
             if t.pick(8) == 0 { return .SpawnBroken { name } }
+            if t.pick(5) == 0 { return .SpawnWeak { name, starts: 1 + t.pick(5) } }
             return .Spawn { name, then: draw_steps(mut t, mut next, depth + 1, []) }
         }
-        3 | 4 => if kids.len() > 0 { let name = kids[t.pick(kids.len())]; return .Kid { name, msg: draw_step(mut t, mut next, 3, mut kids) } }
+        3 | 4 | 15 => if kids.len() > 0 { let name = kids[t.pick(kids.len())]; return .Kid { name, msg: draw_step(mut t, mut next, 3, mut kids) } }
         5 => if kids.len() > 0 { return .StopKid(kids[t.pick(kids.len())]) }
         6 => if t.pick(3) == 0 { return .Halt }
         7 => if t.pick(3) == 0 { return .Fail(1) }
         8 => { return .Wait(1) }
         9 => if t.pick(8) == 0 { return .Shutdown }
+        10 => { return .Fail(20) }
+        11 => { return .Fail(30) }
+        12 => { return .Fail(if t.pick(2) == 0 { 40 } else { 50 }) }
+        13 | 14 => if next.1 > 0 { let name = 1 + t.pick(next.1.to_u64()).to_u8(); return if t.pick(4) == 0 { .Unwatch(name) } else { .Watch(name) } }
         _ => {}
     }
     next.0 += 1
     .Note(next.0)
 }
 
-@derive(Copy, Show) struct Told { full: bool, failed_while_stopping: bool, reused: bool, dropped: bool, limit: bool }
+@derive(Copy, Show)
+struct Told {
+    full: bool = false, failed_while_stopping: bool = false, reused: bool = false, dropped: bool = false, limit: bool = false,
+    restarted: bool = false, stopped_while_waiting: bool = false, failed_again: bool = false, full_while_restarting: bool = false, lost: bool = false,
+}
 
 /// Runs one random tree and answers what is wrong with its log, if anything.
-fn run_tree(mut t: std.Tape, mut told: Told) -> Option<str> needs { std.tasks.Tasks } {
+fn run_tree(mut t: std.Tape, mut told: Told) -> Option<str> needs { std.tasks.Tasks, std.sys.Clock } {
     let next = (1000u64, 0u8)
     let script = draw_steps(mut t, mut next, 0, [])
     let (w, a, m, b) = (1 + t.pick(3), 2 + t.pick(4), 1 + t.pick(4), 1 + t.pick(3))
     let config = Config { workers: Workers(w), max_actors: MaxActors(a), mailbox: MailboxSize(m), budget: Budget(b) }
     let late = t.pick(2) == 0
+    let later = t.pick(4) == 0
     let l = lab_new()
-    let out = play(l, config, script) { sys =>
+    let out = play_on(l, config, script, three()) { sys =>
         if late { settle() }
         open(l, 1)
         if late { settle() }
+        // Long enough for some delays, and in the middle of others.
+        if later {
+            wait_ms(20)
+            // Whoever waits now gets messages from outside, more than its mailbox can hold.
+            for k: u64 in 0..12 { let name = 1 + (k % 3).to_u8(); if born(l, name) { log_refusal(l, name, sys.tell(ref_of(l, name), Do.Note(100000 + k))) } }
+            wait_ms(250)
+        }
         sys.shutdown()
     }
-    let Lab { log: m, ids, .. } = move l
+    let Lab { log: m, ids, starts, .. } = move l
+    let _ = starts.into_inner()
     let log = m.into_inner()
     let places = ids.into_inner()
     for i in 0..places.len() { for j in 0..i { if places[i].1.to.slot == places[j].1.to.slot { told.reused = true } } }
     judge(log, out, mut told)
 }
 
+fn born(l: Lab, name: u8) -> bool { l.ids.with { mut v => let found = false; for (n, _) in v { if n == name { found = true } }; found } }
+
+/// What the log says about one actor.
+@derive(Copy) enum Stage { Unborn, Runs, Renewed, Over }
+struct Trail { stage: Stage, starts: u64, kids: Vec<u8>, watches: Vec<u8>, exit: Exit<u64> }
+
 fn judge(log: Vec<Seen>, out: Outcome<u64>, mut told: Told) -> Option<str> {
-    let started: Vec<u8> = []
-    let finished: Vec<(u8, Exit<u64>)> = []
-    let ended: Vec<(u8, Exit<u64>)> = []
+    let names: u64 = 1
+    for s in log { if s is .Born(_, k) { if k.to_u64() >= names { names = k.to_u64() + 1 } } }
+    let all: Vec<Trail> = []
+    for _ in 0..names { all.push(Trail { stage: .Unborn, starts: 0, kids: [], watches: [], exit: .Stopped }) }
     let notes: Vec<u64> = []
     let dropped: u64 = 0
+    let restarts: u64 = 0
+    let last: u64 = 1000
     for s in log {
         match s {
-            .Started(n) => { if started.contains(n) { return .Some("started twice") }; started.push(n) }
-            .Finished(n, x) => {
-                if !started.contains(n) { return .Some("finished before it started") }
-                for (m, _) in finished { if m == n { return .Some("finished twice") } }
-                finished.push((n, x))
+            .Started(n) => {
+                let i = n.to_u64()
+                match all[i].stage { .Unborn => {}, .Renewed => { restarts += 1; told.restarted = true }, .Runs | .Over => { return .Some("started twice") } }
+                all[i].stage = .Runs
+                all[i].starts += 1
             }
-            .Ended(n, x) => {
-                let fine = false
-                for (m, y) in finished { if m == n { fine = x == y || x == Exit.Failed(99) } }
-                if !fine { return .Some("the parent was told something else") }
-                if x is .Failed(_) { told.failed_while_stopping = told.failed_while_stopping || finished.len() > ended.len() + 1 }
-                for (m, _) in ended { if m == n { return .Some("the parent was told twice") } }
-                ended.push((n, x))
+            .Born(n, k) => all[n.to_u64()].kids.push(k)
+            .Renewed(n) => {
+                let i = n.to_u64()
+                if !(all[i].stage is .Runs) { return .Some("renewed at the wrong time") }
+                for k in all[i].kids { if !(all[k.to_u64()].stage is .Over) { return .Some("renewed before its children had ended") } }
+                told.failed_again = told.failed_again || all[i].starts > 1
+                all[i].stage = .Renewed
+                all[i].kids.clear()
+                all[i].watches.clear()
+            }
+            .Finished(n, x) => {
+                let i = n.to_u64()
+                match all[i].stage { .Runs => {}, .Renewed => told.stopped_while_waiting = true, .Unborn => { return .Some("finished before it started") }, .Over => { return .Some("finished twice") } }
+                // Whoever is left has ended, and the parent was told.
+                if all[i].kids.len() > 0 { return .Some("a parent was not told") }
+                all[i].stage = .Over
+                all[i].exit = x
+                last = i
+            }
+            .Ended(k, x) => {
+                let i = k.to_u64()
+                if !(all[i].stage is .Over) || (all[i].exit != x && x != Exit.Failed(99)) { return .Some("the parent was told something else") }
+                let from: Option<u64> = .None
+                for p in 0..names { if all[p].kids.contains(k) { from = .Some(p) } }
+                let .Some(p) = from else { return .Some("the parent was told twice, or about a child of its old state") }
+                all[p].kids.retain { y => y != k }
+                if x == Exit.Failed(99) { told.failed_while_stopping = true }
+            }
+            .Unknown(_) => { return .Some("told about a child of its old state") }
+            .Watches(n, k) => if !all[n.to_u64()].watches.contains(k) { all[n.to_u64()].watches.push(k) }
+            .Unwatches(n, k) => all[n.to_u64()].watches.retain { y => y != k }
+            // 255 is an actor that was not started before the request.
+            .Lost(n, k) => if k != 255 {
+                told.lost = true
+                if !(all[k.to_u64()].stage is .Over) { return .Some("told about an end that has not happened") }
+                if !all[n.to_u64()].watches.contains(k) { return .Some("told twice, or without asking") }
+                all[n.to_u64()].watches.retain { y => y != k }
             }
             .Note(n, k) => {
-                for (m, _) in finished { if m == n { return .Some("a message after the end") } }
+                if !(all[n.to_u64()].stage is .Runs) { return .Some("a message at the wrong time") }
                 if k > 0 { if notes.contains(k) { return .Some("a message twice") }; notes.push(k) }
             }
             .Dropped(k) => { dropped += 1; told.dropped = true; if k > 1000 { if notes.contains(k) { return .Some("a message twice") }; notes.push(k) } }
-            .Full(_, k) | .Stopped(_, k) => { if s is .Full(_, _) { told.full = true }; if k > 1000 { if notes.contains(k) { return .Some("a refused message was processed") }; notes.push(k) } }
+            .Full(n, k) => {
+                told.full = true
+                if all[n.to_u64()].stage is .Renewed { told.full_while_restarting = true }
+                if k > 1000 { if notes.contains(k) { return .Some("a refused message was processed") }; notes.push(k) }
+            }
+            .Stopped(_, k) => if k > 1000 { if notes.contains(k) { return .Some("a refused message was processed") }; notes.push(k) }
             .Limit(_) => told.limit = true
             .Stopping(_) | .Stranger(_) => {}
         }
     }
-    if started.len() != finished.len() { return .Some("an actor did not finish") }
-    if ended.len() + 1 != finished.len() { return .Some("a parent was not told") }
-    if finished[finished.len() - 1].0 != 0 { return .Some("the root was not the last") }
+    for x in all { if x.stage is .Runs | .Renewed { return .Some("an actor did not finish") } }
+    if last != 0 { return .Some("the root was not the last") }
     if dropped != out.discarded { return .Some("wrong number of discarded messages") }
+    if restarts != out.restarts { return .Some("wrong number of restarts") }
     .None
 }
 
 /// On the VM, where every seed is another schedule. `dbg` would move the test to the native engine,
 /// which runs every fork inline, so the workers would never take turns.
 test "random trees keep every promise" (seed: u64, mut t: std.Tape) {
-    let told = Told { full: false, failed_while_stopping: false, reused: false, dropped: false, limit: false }
-    let bad = provide { std.tasks.Tasks.Deterministic } { run_tree(mut t, mut told) }
+    let told = Told {}
+    let bad = provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } { run_tree(mut t, mut told) }
     let _ = seed
     assert bad.unwrap_or("fine") == "fine"
 }
 
 test "random trees reach the rare situations" {
     let rt = verify.ReachTracker.new()
-    verify.property(.{ name: "trees", trials: 150 }) { mut t =>
-        let told = Told { full: false, failed_while_stopping: false, reused: false, dropped: false, limit: false }
-        let bad = provide { std.tasks.Tasks.Deterministic } { run_tree(mut t, mut told) }
+    verify.property(.{ name: "trees", trials: 300 }) { mut t =>
+        let told = Told {}
+        let bad = provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } { run_tree(mut t, mut told) }
         let _ = rt.sometimes("a mailbox was full", told.full)
         let _ = rt.sometimes("an actor failed during a stop", told.failed_while_stopping)
         let _ = rt.sometimes("a place was used again", told.reused)
         let _ = rt.sometimes("a message was discarded", told.dropped)
         let _ = rt.sometimes("there was no place left", told.limit)
+        let _ = rt.sometimes("an actor was restarted", told.restarted)
+        let _ = rt.sometimes("an actor was stopped while it waited", told.stopped_while_waiting)
+        let _ = rt.sometimes("an actor failed again after a restart", told.failed_again)
+        let _ = rt.sometimes("a mailbox was full during a restart", told.full_while_restarting)
+        let _ = rt.sometimes("a watcher was told", told.lost)
         bad is .None
     }
     rt.assert_all()

@@ -13,7 +13,7 @@ Checked against **Blood 0.0.26** on Linux x86-64 with a small program that is no
 | Can a worker read a clock inside a fork? | Yes, `std.sys.Clock` is a shareable service |
 | What does a queue of deadlines cost? | A binary heap behind a lock: 28 to 142 ns to add one, 53 to 301 ns to take the earliest, with 1,000 to 1 million entries |
 
-Not tested yet: deadlines inside the real scheduler, and watching.
+This was the state before the change was written. Decision 9 has the numbers of the finished code.
 
 ## Goals / Non-Goals
 
@@ -75,21 +75,23 @@ struct Backoff { first: Duration, longest: Duration, tries: u64 }
 fn Backoff.next(b: Backoff, p: Past) -> Directive
 ```
 
-The delay doubles from `first` up to `longest`, and after `tries` restarts in a row the answer is `Stop`.
+The delay doubles from `first` up to `longest`, and after `tries` restarts in a row the answer is `Stop`. The fields are private and `Backoff.new` checks the limits: `tries` has a refined type, and `longest >= first` is a `requires`, because Blood 0.0.26 does not support a refined struct.
 
 *Different from Pekko:* a limit there counts restarts within a time window. One rule for "in a row" serves both the limit and the delay, and needs one counter and one time instead of two mechanisms. Pekko can also add a random part to a delay. Here `decide` is ordinary code that may use a service for random numbers, so the library does not need its own.
 
 ### 4. Where it is stored
 
-`Slot.failure` is already an optional `Box`. It becomes a box with the reason, the count and the time of the last failure, and is created at the first failure. Watchers and watched actors go into the box that already holds the children. An idle actor that never fails and watches nobody stays at about 160 bytes.
+`Slot.failure` is already an optional `Box`. It becomes a box with the reason, the count and the time of the last failure, and is created at the first failure. Watchers and watched actors go into the box that already holds the children. Whether an actor still has to start or has news is one byte, `todo`, in the place of the former `started`. An idle actor that never fails and watches nobody stays at about 160 bytes.
 
 ### 5. Deadlines in the scheduler
 
-Waiting actors are kept in one binary heap behind a lock, ordered by time. A worker that looks for work first takes what is due. Of the sleeping workers, one already keeps a watch (decision 1a of `actor-core`). It now sleeps until the earliest deadline, or for a millisecond while others run, whichever is shorter. While all workers are idle and nothing waits, everybody sleeps without a time limit, as today.
+Waiting actors are kept in one binary heap behind a lock, ordered by time. A worker that looks for work takes what is due when its own queue is empty, and on every 16th turn in any case. Of the sleeping workers, one already keeps a watch (decision 1a of `actor-core`). It now sleeps until the earliest deadline, or for a millisecond while others run, whichever is shorter. While all workers are idle and nothing waits, everybody sleeps without a time limit, as today.
 
 If a new deadline is earlier than all others, the worker that adds it wakes a sleeper, because the one on watch may have chosen a later time. This is the kind of rule in which `verify` found two mistakes last time, so it goes into the scheduler's model before it goes into the code.
 
-An actor that is stopped while it waits is woken directly. Its entry stays in the heap and is ignored when it is due, because a number in the entry no longer matches. A restart within a restart cannot confuse the two for the same reason.
+A worker that keeps watch may have to run an actor itself, and then nobody would wait for the next deadline. So whoever is about to run an actor makes sure that somebody else does. The first draft gave this duty to the worker that ended its watch. The model showed that two workers could then hand it back and forth forever.
+
+An actor that is stopped while it waits is woken directly. Its entry stays in the heap and is ignored when it is due, because the generation in it no longer matches or the actor does not wait. An actor has at most one entry that is still valid, so it needs no number of its own. When there are more than twice as many entries as places, at least half of them are of this kind, and they are thrown out.
 
 The clock comes from the caller: `run_supervised` needs `std.sys.Clock`, and `run` and `run_beside` do not.
 
@@ -118,7 +120,7 @@ Watching oneself has no effect. Watching one's own child has none either, becaus
 | Ownership and `linear` types | `renew` must consume the old state |
 | Effects | `decide` and `renew` can use the caller's services; the clock is one, so tests replace it |
 | Virtual time (`SimClock`) | Exact tests of delays that take no real time |
-| Refined types | A `Backoff` with zero `tries` or with `longest` shorter than `first` is refused |
+| Refined types, `requires` | A `Backoff` with zero `tries` or with `longest` shorter than `first` is refused |
 | `verify`: `explore`, `liveness`, `breaks`, `conform`, `linearizable`, `property`, `ReachTracker` | See decision 9 |
 | `@budget` | A message that does not fail allocates nothing, with supervision switched on |
 | `@derive(verify.Statechart)` | The diagram in the guide, now with `Restarting` for real |
@@ -127,14 +129,21 @@ Left out: `Unsafe`, FFI and stored closures, for the same reasons as in `actor-c
 
 ### 9. Performance
 
-| Case | Today | Target |
-| --- | --- | --- |
-| 1,000 pairs, one worker and four | 6.1 to 6.6 and 23 to 24 million messages/s | No more than 3% slower, with and without supervision |
-| Idle actor with 16 bytes of state | 157 to 175 bytes | No change |
-| Restart without a delay | In the prototype of `actor-core`, with one worker: 1 million restarts in 2 million messages cost about 3% | At least 1 million restarts per second with one worker |
-| 100,000 actors that restart at the same time after a delay | - | All running within 0.5 s of the deadline, with four workers |
+Measured on 4 virtual Xeon cores at 2.1 GHz with Blood 0.0.26, old and new version in turns. The old version differs from itself by about 3% in such a comparison.
 
-The two last targets are estimates from prototypes, not measurements of this library.
+| Case | Target | Result |
+| --- | --- | --- |
+| 1,000 pairs, with one, two and four workers | No more than 3% slower | 6.6, 12.8 and 23.2 million messages/s. Between 3% slower and 6% faster than before |
+| The same with supervision | No more than 3% slower | No difference: 6.6, 12.9 and 24.6 million messages/s |
+| Idle actor with 16 bytes of state | No change | 159 bytes |
+| Restart without a delay | At least 1 million/s with one worker | 2.7 million/s, and 1.6 to 2.0 million/s with several |
+| 100,000 actors that restart at the same time after a delay | All running within 0.5 s of the deadline, with four workers | 0.17 to 0.21 s, including their end |
+| 100 senders, one receiver | None | One worker: no difference. Two workers: 4.1 instead of 5.0 million/s. Four: 4.1 instead of 4.4 |
+| Start and stop an actor | None | One worker: 3% slower, which is within the noise. More workers: varies by 10% in both directions |
+
+A message is fast because its slot stays in registers. `Mutex.with` moves the whole slot out and back, so the first version, which decided about restarts and news in the same function, made every message 8 to 17% slower. Now that function only knows four answers, and everything rare takes the lock a second time. A fifth small field in the slot cost another 3 to 5%, which is why `todo` shares a byte.
+
+Many senders to one receiver got slower with several workers. The critical sections are the same as before, but the threads get in each other's way more often. The remedy is to take several messages out under one lock. That changes the protocol and belongs into a change of its own.
 
 ## Risks / Trade-offs
 

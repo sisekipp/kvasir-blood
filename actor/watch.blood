@@ -1,0 +1,130 @@
+namespace kvasir.actor
+
+/// Watches, on both sides. Each side is only changed under its own actor's lock, and no two locks
+/// are held together. The model in `watch_model_tests.blood` describes the steps.
+priv struct Watch {
+    /// Who wants to know when this actor has ended.
+    watchers: std.Set<Id>,
+    /// Whose end this actor waits for. News about anybody else is dropped.
+    watching: std.Set<Id>,
+    /// Ended actors that the handler has not been told about.
+    gone: Vec<Id>,
+}
+
+/// Lets `use` change the watches of an actor, which come into being when they are needed.
+priv fn with_watch<A: ?Discard, M: ?Discard, F: std.Portable + std.Storable, R>(mut s: Slot<A, M, F>, change: (mut Watch) -> R) -> R {
+    let f = match std.mem.take(mut s.family) { .Some(f) => move f, .None => Box.new(family_new<F>()) }
+    let all = f.view_of_mut()
+    let w = match std.mem.take(mut all[0].watch) { .Some(w) => move w, .None => Box.new(Watch { watchers: std.Set.new(), watching: std.Set.new(), gone: [] }) }
+    let one = w.view_of_mut()
+    let r = change(mut one[0])
+    all[0].watch = .Some(move w)
+    s.family = .Some(move f)
+    r
+}
+@inline
+priv fn has_watch<A: ?Discard, M: ?Discard, F>(s: Slot<A, M, F>) -> bool { if s.family is .Some(f) { f.view().watch is .Some(_) } else { false } }
+
+/// The watcher's side of `watch`. False if there is nothing left to do.
+priv fn slot_expect<A: ?Discard, M: ?Discard, F: std.Portable + std.Storable>(mut s: Slot<A, M, F>, id: Id) -> bool {
+    if s.phase != Phase.Running { return false }
+    // A child that has ended, but whose parent has not handled that yet.
+    if s.family is .Some(f) { for n in f.view().ended { if n.child == id { return false } } }
+    with_watch(mut s) { mut w => !w.gone.contains(id) && w.watching.insert(id) }
+}
+
+@derive(Copy, Eq) priv enum Listed { Yes, Ended, OwnChild }
+
+/// The other side of `watch`.
+priv fn slot_enlist<A: ?Discard, M: ?Discard, F: std.Portable + std.Storable>(mut s: Slot<A, M, F>, id: Id, watcher: Id) -> Listed {
+    if s.gen != id.gen || s.phase == Phase.Free { return .Ended }
+    if s.parent == watcher.slot { return .OwnChild }
+    with_watch(mut s) { mut w => { let _ = w.watchers.insert(watcher) } }
+    .Yes
+}
+
+/// Tells `watcher` that `id` has ended, if it still wants to know. True if it has to be put into a
+/// queue.
+priv fn slot_hear<A: ?Discard, M: ?Discard, F: std.Portable + std.Storable>(mut s: Slot<A, M, F>, watcher: Id, id: Id) -> bool {
+    if s.gen != watcher.gen || s.phase != Phase.Running || !has_watch(s) { return false }
+    let new = with_watch(mut s) { mut w => if w.watching.remove(id) { w.gone.push(id); true } else { false } }
+    if !new { return false }
+    if s.todo == Todo.Nothing { s.todo = .News }
+    slot_schedule(mut s)
+}
+
+/// The watcher's side of `unwatch`. News that has not been handled yet is dropped as well.
+priv fn slot_ignore<A: ?Discard, M: ?Discard, F: std.Portable + std.Storable>(mut s: Slot<A, M, F>, id: Id) -> bool {
+    if !has_watch(s) { return false }
+    with_watch(mut s) { mut w => w.gone.retain { x => x != id }; w.watching.remove(id) }
+}
+
+/// The other side of `unwatch`.
+priv fn slot_delist<A: ?Discard, M: ?Discard, F: std.Portable + std.Storable>(mut s: Slot<A, M, F>, id: Id, watcher: Id) {
+    if s.gen != id.gen || !has_watch(s) { return }
+    with_watch(mut s) { mut w => { let _ = w.watchers.remove(watcher) } }
+}
+
+/// Ends all watches of this actor and answers whom it was watching.
+priv fn slot_blind<A: ?Discard, M: ?Discard, F: std.Portable + std.Storable>(mut s: Slot<A, M, F>) -> Vec<Id> {
+    if !has_watch(s) { return [] }
+    with_watch(mut s) { mut w =>
+        let out: Vec<Id> = w.watching.items_view().to_vec()
+        w.watching.clear()
+        w.gone.clear()
+        out
+    }
+}
+
+/// Takes one piece of news for the handler. A stopping actor does not need it any more.
+@inline
+priv fn slot_news<A: ?Discard, M: ?Discard, F: std.Portable + std.Storable>(mut s: Slot<A, M, F>) -> Option<Id> {
+    if !has_watch(s) || s.phase != Phase.Running { return .None }
+    with_watch(mut s) { mut w => (try w.gone.pop()).ok() }
+}
+
+/// Asks to be told when `id` has ended. Does nothing for the actor itself or for its own child,
+/// whose end is reported anyway.
+pub fn Context.watch<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(
+    c: Context<A, M, F>, id: Id,
+) {
+    if id == c.me { return }
+    let sys = c.sys
+    let v = sys.slots.view_linear()
+    let mine = c.me.slot.to_u64()
+    // First expect the news, then ask for it, so that it cannot arrive too early.
+    if !v[mine].with({ mut s => slot_expect(mut s, id) }) { return }
+    let there = if id.slot.to_u64() < sys.config.max_actors { v[id.slot.to_u64()].with { mut s => slot_enlist(mut s, id, c.me) } } else { Listed.Ended }
+    match there {
+        .Yes => {}
+        // This actor is running, so it does not have to be put into a queue.
+        .Ended => { let _ = v[mine].with { mut s => slot_hear(mut s, c.me, id) } }
+        .OwnChild => { let _ = v[mine].with { mut s => slot_ignore(mut s, id) } }
+    }
+}
+
+/// Takes back `watch`. Afterwards there is no `WatchedEnded` for `id`, even if it has already ended.
+pub fn Context.unwatch<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(
+    c: Context<A, M, F>, id: Id,
+) {
+    let v = c.sys.slots.view_linear()
+    if v[c.me.slot.to_u64()].with({ mut s => slot_ignore(mut s, id) }) { delist(c.sys, [id], c.me) }
+}
+
+/// Takes `watcher` off the lists of the actors it was watching.
+priv fn delist<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(
+    sys: System<A, M, F>, ids: [Id], watcher: Id,
+) {
+    let v = sys.slots.view_linear()
+    for id in ids { if id.slot.to_u64() < sys.config.max_actors { v[id.slot.to_u64()].with { mut s => slot_delist(mut s, id, watcher) } } }
+}
+
+/// Tells `watchers` that `id` has ended.
+priv fn spread<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(
+    sys: System<A, M, F>, at: u64, watchers: [Id], id: Id,
+) {
+    let v = sys.slots.view_linear()
+    for w in watchers {
+        if v[w.slot.to_u64()].with({ mut s => slot_hear(mut s, w, id) }) { push_actor(sys.ready, at, w.slot) }
+    }
+}

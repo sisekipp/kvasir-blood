@@ -4,25 +4,27 @@
 namespace kvasir.actor
 
 /// What a message makes its actor do.
-@derive(Copy, Eq, Hash) enum Cmd { Nop, Spawn, StopKid, Halt, Fail }
+/// The last four fail. The decision is then: stop, go on, restart now, restart after a delay.
+@derive(Copy, Eq, Hash) enum Cmd { Nop, Spawn, StopKid, Halt, Fail, On, Again, Later }
 
 /// How an actor ended, without the reason.
 @derive(Copy, Eq, Hash) enum End { None, Stopped, Failed, Shutdown }
 
-/// The phases as the documentation shows them. `Restarting` is not in the code yet: it is what
-/// `supervision` will add at the decision point.
+/// The phases as the documentation shows them.
 @derive(Copy, Eq, Hash, verify.Statechart)
 enum Life {
     @verify.Statechart(initial: true, to: "Running", via: "spawn")
     Free,
-    @verify.Statechart(to: "Stopping", via: "stop or failure")
+    @verify.Statechart(to: "Stopping, Restarting", via: "stop, or failure and decision")
     Running,
     @verify.Statechart(to: "Closed", via: "discard messages, stop children")
     Stopping,
     @verify.Statechart(to: "Free", via: "all children ended, finish")
     Closed,
-    @verify.Statechart(to: "Running", via: "restart, planned for supervision")
+    @verify.Statechart(to: "Running, Waiting, Stopping", via: "all children ended, renew, or stop")
     Restarting,
+    @verify.Statechart(to: "Running, Stopping", via: "delay is over, or stop")
+    Waiting,
 }
 
 @derive(Copy, Eq, Hash)
@@ -31,6 +33,10 @@ struct Unit {
     a: Cmd = Cmd.Nop, b: Cmd = Cmd.Nop, n: u8 = 0,
     /// News about the child that the handler has not seen yet.
     note: End = End.None,
+    /// Restarts after a delay.
+    later: bool = false,
+    /// Deadlines of actors that lived in this place and were stopped while they waited.
+    stale: u8 = 0,
 }
 
 @derive(Copy, Eq, Hash)
@@ -40,8 +46,10 @@ struct World {
     told: u8 = 0, done: u8 = 0, dropped: u8 = 0,
     /// How often a child was started in place 1 and 2, and how many ends its parent was told.
     born1: u8 = 0, born2: u8 = 0, heard1: u8 = 0, heard2: u8 = 0,
-    /// An old reference has reached a new actor.
+    /// An old reference or an old deadline has reached a new actor.
     crossed: bool = false,
+    /// How many states the application has made and got back, and whether it got one too early.
+    made: u8 = 1, given: u8 = 0, early: bool = false,
     end: End = End.None,
 }
 
@@ -51,11 +59,17 @@ enum Act {
     /// Sends through a reference to the first actor that lived in this place.
     TellOld(u8),
     Turn(u8),
+    /// The delay of this actor is over.
+    Ring(u8),
+    /// The delay of an actor is over that has ended.
+    RingOld(u8),
     Shutdown,
 }
 
 /// Mistakes planted to show that the checks can fail.
-@derive(Copy, Eq) enum Plant { None, NoWake, OldGeneration, ParentFirst, LostOnRestart, TwiceOnRestart }
+@derive(Copy, Eq) enum Plant { None, NoWake, OldGeneration, ParentFirst, LostOnRestart, TwiceOnRestart, RenewEarly, WakesWaiting,
+    /// Consistent in itself, but not what the code does.
+    NoDelay }
 
 @derive(Copy) struct Tree { plant: Plant = Plant.None, restart: bool = false, tells: u8 = 3 }
 
@@ -64,20 +78,25 @@ fn with_unit(w: World, i: u8, u: Unit) -> World {
     if i == 0 { World { u0: u, ..w } } else if i == 1 { World { u1: u, ..w } } else { World { u2: u, ..w } }
 }
 fn fresh() -> Unit { Unit { life: Life.Running, scheduled: true } }
-fn halted(u: Unit, end: End) -> Unit { if u.life == Life.Running || u.life == Life.Restarting { Unit { life: Life.Stopping, end, scheduled: true, ..u } } else { u } }
+/// Neither stopping nor ended.
+fn goes_on(u: Unit) -> bool { u.life is .Running | .Restarting | .Waiting }
+fn halted(u: Unit, end: End) -> Unit {
+    if !goes_on(u) { return u }
+    Unit { life: Life.Stopping, end, scheduled: true, later: false, stale: u.stale + one(u.life == Life.Waiting), ..u }
+}
 fn kid_alive(w: World, i: u8) -> bool { i < 2 && unit(w, i + 1).life != Life.Free }
 
 fn told(m: Tree, w: World, to: u8, cmd: Cmd) -> Option<World> {
     let u = unit(w, to)
-    if (u.life != Life.Running && u.life != Life.Restarting) || u.n == 2 || w.told == m.tells { return .None }
+    if !goes_on(u) || u.n == 2 || w.told == m.tells { return .None }
     let v = if u.n == 0 { Unit { a: cmd, n: 1, ..u } } else { Unit { b: cmd, n: 2, ..u } }
-    let awake = u.scheduled || (m.plant != Plant.NoWake && u.life == Life.Running)
+    let awake = u.scheduled || (m.plant != Plant.NoWake && u.life == Life.Running) || m.plant == Plant.WakesWaiting
     .Some(with_unit(World { told: w.told + 1, ..w }, to, Unit { scheduled: awake, ..v }))
 }
 
 /// The end of actor `i`: its place is free and its parent has news.
 fn ended(w: World, i: u8, end: End) -> World {
-    let x = with_unit(w, i, Unit {})
+    let x = with_unit(World { given: w.given + 1, ..w }, i, Unit { stale: unit(w, i).stale })
     if i == 0 { return World { end, ..x } }
     let p = unit(x, i - 1)
     with_unit(x, i - 1, Unit { note: end, scheduled: true, ..p })
@@ -91,13 +110,14 @@ fn turn(m: Tree, w0: World, i: u8) -> Option<World> {
     if !u.started { return .Some(with_unit(w, i, Unit { started: true, ..u })) }
     if u.note != End.None {
         w = if i == 0 { World { heard1: w.heard1 + 1, ..w } } else { World { heard2: w.heard2 + 1, ..w } }
+    }
+    // The new state does not know the children of the old one.
+    if u.life == Life.Restarting { return .Some(restarting(m, w, i, Unit { note: End.None, ..u })) }
+    if u.life == Life.Waiting { return .Some(with_unit(World { early: true, ..w }, i, u)) }
+    if u.note != End.None {
         return .Some(with_unit(w, i, Unit { note: End.None, ..u }))
     }
     if u.life == Life.Running { return .Some(if u.n == 0 { with_unit(w, i, Unit { scheduled: false, ..u }) } else { process(m, w, i, u) }) }
-    if u.life == Life.Restarting {
-        if kid_alive(w, i) { return .Some(with_unit(w, i, Unit { scheduled: false, ..u })) }
-        return .Some(with_unit(w, i, Unit { life: Life.Running, started: false, ..u }))
-    }
     if u.life == Life.Stopping {
         w = World { dropped: w.dropped + u.n, ..w }
         u = Unit { life: Life.Closed, a: Cmd.Nop, b: Cmd.Nop, n: 0, ..u }
@@ -107,32 +127,47 @@ fn turn(m: Tree, w0: World, i: u8) -> Option<World> {
     .Some(ended(w, i, u.end))
 }
 
+/// Exchanges the state when the children have ended, and starts the actor or its delay.
+fn restarting(m: Tree, w: World, i: u8, u: Unit) -> World {
+    let kid = kid_alive(w, i)
+    if kid && m.plant != Plant.RenewEarly { return with_unit(w, i, Unit { scheduled: false, ..u }) }
+    let x = World { made: w.made + 1, given: w.given + 1, early: w.early || kid, ..w }
+    with_unit(x, i, if u.later && m.plant != Plant.NoDelay { Unit { life: Life.Waiting, later: false, scheduled: false, ..u } } else { Unit { life: Life.Running, later: false, ..u } })
+}
+
+/// Ends the delay of actor `i`.
+fn rung(w: World, i: u8) -> World {
+    let u = unit(w, i)
+    with_unit(w, i, if w.shutting { Unit { stale: u.stale, ..halted(u, .Shutdown) } } else { Unit { life: Life.Running, started: false, scheduled: true, ..u } })
+}
+
 /// Processes the oldest message.
 fn process(m: Tree, w0: World, i: u8, u0: Unit) -> World {
     let cmd = u0.a
     let u = Unit { a: u0.b, b: Cmd.Nop, n: u0.n - 1, ..u0 }
     let w = World { done: w0.done + 1, ..w0 }
     match cmd {
-        .Nop => {}
+        .Nop | .On => {}
         .Spawn => if i < 2 && !kid_alive(w, i) {
-            w = with_unit(w, i + 1, fresh())
+            w = with_unit(World { made: w.made + 1, ..w }, i + 1, Unit { stale: unit(w, i + 1).stale, ..fresh() })
             w = if i == 0 { World { born1: w.born1 + 1, ..w } } else { World { born2: w.born2 + 1, ..w } }
         }
         .StopKid => if kid_alive(w, i) { w = with_unit(w, i + 1, halted(unit(w, i + 1), .Stopped)) }
         .Halt => u = halted(u, .Stopped)
-        .Fail => if m.restart {
-            u = Unit { life: Life.Restarting, ..u }
+        .Fail => u = halted(u, .Failed)
+        .Again | .Later => {
+            u = Unit { life: Life.Restarting, later: cmd == Cmd.Later, ..u }
             if m.plant == Plant.LostOnRestart { u = Unit { n: 0, a: Cmd.Nop, ..u } }
             if m.plant == Plant.TwiceOnRestart { u = Unit { n: u.n + 1, b: u.a, a: Cmd.Nop, ..u } }
             if i < 2 { w = with_unit(w, i + 1, halted(unit(w, i + 1), .Stopped)) }
-        } else { u = halted(u, .Failed) }
+        }
     }
     with_unit(w, i, u)
 }
 
 impl verify.Named<Act> for Tree {
     fn action_name(_m: Self, a: Act) -> str {
-        match a { .Tell { to, .. } => "tell $to", .TellOld(i) => "tell old $i", .Turn(i) => "turn $i", .Shutdown => "shutdown" }
+        match a { .Tell { to, .. } => "tell $to", .TellOld(i) => "tell old $i", .Turn(i) => "turn $i", .Ring(i) => "ring $i", .RingOld(i) => "ring old $i", .Shutdown => "shutdown" }
     }
 }
 
@@ -140,10 +175,12 @@ impl verify.Model<World, Act> for Tree {
     fn init(_m: Self, mut out: Vec<World>) { out.push(World { u0: fresh() }) }
     fn actions(m: Self, w: World, mut out: Vec<Act>) {
         for i: u8 in 0..3 {
-            for cmd in [Cmd.Nop, Cmd.Spawn, Cmd.StopKid, Cmd.Halt, Cmd.Fail] {
+            for cmd in if m.restart { [Cmd.On, Cmd.Spawn, Cmd.Halt, Cmd.Again, Cmd.Later] } else { [Cmd.Nop, Cmd.Spawn, Cmd.StopKid, Cmd.Halt, Cmd.Fail] } {
                 if told(m, w, i, cmd) is .Some(_) { out.push(.Tell { to: i, cmd }) }
             }
             if turn(m, w, i) is .Some(_) { out.push(.Turn(i)) }
+            if unit(w, i).life == Life.Waiting { out.push(.Ring(i)) }
+            if unit(w, i).stale > 0 { out.push(.RingOld(i)) }
         }
         if w.born1 > 1 && w.u1.life == Life.Running { out.push(.TellOld(1)) }
         if w.born2 > 1 && w.u2.life == Life.Running { out.push(.TellOld(2)) }
@@ -154,13 +191,23 @@ impl verify.Model<World, Act> for Tree {
             .Tell { to, cmd } => told(m, w, to, cmd)
             .TellOld(i) => if m.plant == Plant.OldGeneration { if told(m, w, i, .Nop) is .Some(x) { .Some(World { crossed: true, ..x }) } else { .None } } else { .None }
             .Turn(i) => turn(m, w, i)
+            .Ring(i) => if unit(w, i).life == Life.Waiting { .Some(rung(w, i)) } else { .None }
+            .RingOld(i) => {
+                let u = unit(w, i)
+                if u.stale == 0 { return .None }
+                let x = with_unit(w, i, Unit { stale: u.stale - 1, ..u })
+                .Some(if m.plant == Plant.OldGeneration && u.life == Life.Waiting { World { crossed: true, ..rung(x, i) } } else { x })
+            }
             .Shutdown => .Some(World { shutting: true, u0: halted(w.u0, .Shutdown), ..w })
         }
     }
     fn check(_m: Self, w: World, mut broken: Vec<verify.FailureId>) {
         let queued = w.u0.n + w.u1.n + w.u2.n
         if w.told != w.done + w.dropped + queued { flag(mut broken, "message_lost_or_twice") }
+        if w.made != w.given + one(w.u0.life != Life.Free) + one(w.u1.life != Life.Free) + one(w.u2.life != Life.Free) { flag(mut broken, "state_lost_or_twice") }
+        if w.early { flag(mut broken, "renewed_or_run_too_early") }
         for i: u8 in 0..2 {
+            if kid_alive(w, i) && unit(w, i).life == Life.Waiting { flag(mut broken, "waits_with_children") }
             if kid_alive(w, i) && unit(w, i).life == Life.Free { flag(mut broken, "child_outlives_parent") }
         }
         let owed1 = w.born1 - w.heard1
@@ -170,7 +217,7 @@ impl verify.Model<World, Act> for Tree {
         for i: u8 in 0..3 {
             let u = unit(w, i)
             if !u.scheduled && (u.note != End.None || (u.life == Life.Running && u.n > 0) || u.life == Life.Stopping
-                || (u.life == Life.Closed && !kid_alive(w, i)) || (u.life != Life.Free && !u.started)) { flag(mut broken, "asleep_with_work") }
+                || ((u.life == Life.Closed || u.life == Life.Restarting) && !kid_alive(w, i)) || (u.life != Life.Free && !u.started)) { flag(mut broken, "asleep_with_work") }
             if u.life == Life.Closed && u.n > 0 { flag(mut broken, "closed_with_messages") }
         }
         if w.crossed { flag(mut broken, "old_reference_accepted") }
@@ -179,8 +226,8 @@ impl verify.Model<World, Act> for Tree {
 fn one(b: bool) -> u8 { if b { 1 } else { 0 } }
 fn flag(mut broken: Vec<verify.FailureId>, what: str) { broken.push(verify.FailureId.invariant("tree", .Custom(what.clone()))) }
 
-@derive(Copy, Eq, Hash) enum Fact { Told, Settled, RootStopping, AllEnded }
-/// Every actor gets its turn: one fairness law for each of them.
+@derive(Copy, Eq, Hash) enum Fact { Told, Settled, RootStopping, AllEnded, Restarts(u8), Settles(u8) }
+/// Every actor gets its turn, and every delay ends: two fairness laws for each of them.
 @derive(Copy, Eq, Hash) struct Fair { who: u8 }
 
 impl verify.Temporal<World, Act, Fact, Fair> for Tree {
@@ -189,15 +236,18 @@ impl verify.Temporal<World, Act, Fact, Fair> for Tree {
             .Told => w.told > w.done + w.dropped
             .Settled => w.told == w.done + w.dropped
             .RootStopping => w.u0.life == Life.Stopping
+            .Restarts(i) => unit(w, i).life is .Restarting | .Waiting
+            .Settles(i) => unit(w, i).life is .Running | .Free
             .AllEnded => w.end != End.None && w.u1.life == Life.Free && w.u2.life == Life.Free
         }
     }
-    fn law(_m: Self, a: Act) -> Option<Fair> { match a { .Turn(i) => .Some(Fair { who: i }), _ => .None } }
+    fn law(_m: Self, a: Act) -> Option<Fair> { match a { .Turn(i) => .Some(Fair { who: i }), .Ring(i) => .Some(Fair { who: i + 3 }), _ => .None } }
     fn law_bit(_m: Self, l: Fair) -> u8 { l.who }
     fn properties(_m: Self, mut props: Vec<verify.Property<Fact>>, mut fair: Vec<verify.Fairness<Fair>>) {
         props.push(.LeadsTo { trigger: .Told, response: .Settled })
         props.push(.LeadsTo { trigger: .RootStopping, response: .AllEnded })
-        for i: u8 in 0..3 { fair.push(.Weak(Fair { who: i })) }
+        for i: u8 in 0..3 { props.push(.LeadsTo { trigger: .Restarts(i), response: .Settles(i) }) }
+        for i: u8 in 0..6 { fair.push(.Weak(Fair { who: i })) }
     }
 }
 
@@ -211,7 +261,7 @@ test "lifecycle: safe in every state, and every stop and message comes to an end
 }
 
 test "lifecycle with restarts: the mailbox survives" {
-    let sp = spec_of(Tree { restart: true })
+    let sp = spec_of(Tree { restart: true, tells: 5 })
     let space = sp.explore(.{ name: "restart" })
     let _ = dbg(space.states_len())
     sp.liveness(space, .{ name: "restart" })
@@ -226,5 +276,8 @@ test "lifecycle: planted mistakes are caught" {
         caught("a parent that ends before its child", Tree { plant: .ParentFirst }),
         caught("a restart that loses the mailbox", Tree { restart: true, plant: .LostOnRestart }),
         caught("a restart that repeats the failed message", Tree { restart: true, plant: .TwiceOnRestart }),
+        caught("a renewal while children are still alive", Tree { restart: true, plant: .RenewEarly }),
+        caught("a message that wakes an actor before its delay is over", Tree { restart: true, plant: .WakesWaiting }),
+        caught("a deadline that reaches the next actor in the same place", Tree { restart: true, plant: .OldGeneration, tells: 5 }),
     ])
 }

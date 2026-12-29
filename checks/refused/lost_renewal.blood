@@ -1,0 +1,17 @@
+// refused: linear_not_consumed
+// `renew` owns the old state of an actor that is restarted, and must release a linear one.
+namespace kvasir.bench
+
+linear struct Ticket { n: u64 }
+impl kvasir.actor.Protocol<Ticket> for Ticket { fn wrap(move p: Self) -> Ticket { move p } }
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Clock } {
+    let _ = provide { std.tasks.PoolTasks } { kvasir.actor.run_supervised<Ticket, u64, u64>(Ticket { n: 1 }, .{},
+        { (mut _a: Ticket, move _e: kvasir.actor.Event<u64, u64>, _c: kvasir.actor.Context<Ticket, u64, u64>) -> Result<kvasir.actor.Next, u64> => .Ok(.Stop) },
+        { (_a: Ticket, _f: u64, _p: kvasir.actor.Past) -> kvasir.actor.Directive => .Restart { after: std.time.millis(0) } },
+        { (move _a: Ticket) -> Ticket => Ticket { n: 2 } },
+        { (move a: Ticket, _x: kvasir.actor.Exit<u64>) -> Result<(), u64> => { let Ticket { n: _ } = move a; .Ok(()) } },
+        { move _m: u64 => () },
+        { _sys: kvasir.actor.System<Ticket, u64, u64> => () })
+    }
+    0
+}
