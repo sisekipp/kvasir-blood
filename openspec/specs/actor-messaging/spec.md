@@ -46,7 +46,7 @@ A send that cannot be accepted SHALL be refused with a reason, "full" or "stoppe
 - **THEN** the sender gets "stopped", and the new actor receives nothing
 
 ### Requirement: Accepted messages are processed at most once
-An accepted message SHALL be processed at most once. It SHALL be discarded only if its recipient stops or fails before reaching it.
+An accepted message SHALL be processed at most once. It SHALL be discarded only if its recipient ends before reaching it.
 
 #### Scenario: Recipient keeps running
 - **WHEN** a message is accepted and the recipient neither stops nor fails
@@ -56,6 +56,11 @@ An accepted message SHALL be processed at most once. It SHALL be discarded only 
 - **GIVEN** a recipient with three queued messages
 - **WHEN** it fails on the first
 - **THEN** the other two are not processed
+
+#### Scenario: Recipient is restarted
+- **GIVEN** a recipient with three queued messages
+- **WHEN** it fails on the first and is restarted
+- **THEN** the other two are processed once each, and the first is not processed again
 
 ### Requirement: Discarded messages are handed over
 Every discarded message SHALL be handed to the application exactly once, and the run's result SHALL state how many there were. This SHALL also hold for messages that the language does not allow a program to drop.

@@ -62,8 +62,8 @@ blood run kvasir.examples.account.main
 |---|---|---|
 | **Són** | | |
 | [`actor-core`](openspec/changes/archive/2026-12-29-actor-core/proposal.md) | [Spawn, tell, mailboxes, life cycle](actor/README.md) | Works |
-| [`supervision`](openspec/changes/supervision/proposal.md) | [Restart, delays](actor/README.md#supervision), [watching other actors](actor/README.md#watching) | Works |
-| `ask-pattern` | Questions with a time limit | Planned |
+| [`supervision`](openspec/changes/archive/2026-12-29-supervision/proposal.md) | [Restart, delays](actor/README.md#supervision), [watching other actors](actor/README.md#watching) | Works |
+| [`ask-pattern`](openspec/changes/ask-pattern/proposal.md) | Questions with a time limit | Proposed |
 | `testkit` | Deterministic tests for your actors | Planned |
 | **Óðrerir** | Streams, persistence | Later |
 | **Boðn** | Remoting, cluster, sharding | Later |
@@ -83,7 +83,7 @@ an actor that starts very many children.
 are running again after about 0.2 seconds. Supervision costs nothing measurable as long as nobody fails.
 
 The designs of [the core](openspec/changes/archive/2026-12-29-actor-core/design.md) and of
-[supervision](openspec/changes/supervision/design.md#9-performance) have all numbers, and [`bench`](bench/main.blood) is the program.
+[supervision](openspec/changes/archive/2026-12-29-supervision/design.md#9-performance) have all numbers, and [`bench`](bench/main.blood) is the program.
 
 ## How it is tested
 
@@ -115,7 +115,7 @@ Every change starts as a plan, with [OpenSpec](https://github.com/Fission-AI/Ope
 ```sh
 npm install -g @fission-ai/openspec
 openspec list                                   # the changes in progress
-openspec show supervision                       # one of them
+openspec show ask-pattern                       # one of them
 openspec validate --all --strict
 ```
 
