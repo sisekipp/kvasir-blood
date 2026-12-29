@@ -37,6 +37,10 @@ The system SHALL accept a shutdown request from inside and outside its actors. A
 - **WHEN** a shutdown is requested twice
 - **THEN** the second request has no further effect
 
+#### Scenario: Requests at the same time
+- **WHEN** several threads request a shutdown at the same time
+- **THEN** the root accepts no message after any of these requests has returned
+
 ### Requirement: Shut down when the caller is cancelled
 Cancelling the surrounding work SHALL have the same effect as a shutdown request, including the stop notification to every actor.
 

@@ -1,0 +1,70 @@
+namespace kvasir.actor
+
+/// What a handler can do besides changing its own state.
+pub struct Context<A, M, F> { priv sys: view System<A, M, F>, priv worker: u64, priv me: Id }
+
+/// The running actor.
+pub fn Context.id<A: ?Discard, M: ?Discard, F>(c: Context<A, M, F>) -> Id { c.me }
+
+/// The running actor's own address, for messages of type `P`.
+pub fn Context.self_ref<A: ?Discard, M: ?Discard, F, P: ?Discard + std.Portable + std.Storable + Protocol<M>>(c: Context<A, M, F>) -> Ref<P> {
+    Ref { to: c.me }
+}
+
+/// Sends `msg`. Never waits. A refused message comes back.
+pub fn Context.tell<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable, P: ?Discard + std.Portable + std.Storable + Protocol<M>>(
+    c: Context<A, M, F>, to: Ref<P>, move msg: P,
+) -> Result<(), Refused<P>> { deliver(c.sys, c.worker, to, move msg) }
+
+/// Starts a child that begins with `state` and takes messages of type `P`. It can be sent
+/// messages at once. A refused spawn gives the state back.
+pub fn Context.spawn<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable, P: ?Discard + std.Portable + std.Storable + Protocol<M>>(
+    c: Context<A, M, F>, move state: A,
+) -> Result<Ref<P>, SpawnRefused<A>> {
+    let sys = c.sys
+    let slots = sys.slots.view_linear()
+    let rank = sys.rank.view_linear()
+    // Under the parent's lock, so that a refused spawn never holds a place that somebody else could
+    // have used. Nobody but this handler can reach the child before `spawn` returns.
+    let got = slots[c.me.slot.to_u64()].with { mut p => adopt_free(mut p, sys.free, rank) }
+    match got {
+        .Place(k) => {
+            let parent = c.me.slot
+            let gen = slots[k.to_u64()].with { mut s => slot_settle(mut s, parent, move state) }
+            push_actor(sys.ready, c.worker, k)
+            .Ok(Ref { to: Id { slot: k, gen } })
+        }
+        .NoPlace => .Err(.LimitReached { state: move state })
+        .Stops => .Err(.Stopping { state: move state })
+    }
+}
+
+@derive(Copy) priv enum Adopted { Place(u32), NoPlace, Stops }
+
+priv fn adopt_free<A: ?Discard, M: ?Discard, F: std.Portable + std.Storable>(
+    mut p: Slot<A, M, F>, free: Mutex<Vec<u32>>, rank: [std.sync.Atomic<u32>],
+) -> Adopted {
+    if p.phase != Phase.Running { return .Stops }
+    let got = free.with { mut v => (try v.pop()).ok() }
+    let .Some(k) = got else { return .NoPlace }
+    slot_adopt(mut p, k, rank)
+    .Place(k)
+}
+
+/// Asks a child to stop. It finishes the message it is processing, and its own children end before
+/// it. Does nothing if `child` has already ended.
+pub fn Context.stop<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(
+    c: Context<A, M, F>, child: Id,
+) -> Result<(), NotAChild> {
+    let sys = c.sys
+    if child.slot.to_u64() >= sys.config.max_actors { return .Err(NotAChild {}) }
+    let v = sys.slots.view_linear()
+    let (answer, wake) = v[child.slot.to_u64()].with { mut s => slot_stop_child(mut s, child, c.me.slot) }
+    if wake { push_actor(sys.ready, c.worker, child.slot) }
+    answer
+}
+
+/// Asks the whole system to shut down, as `System.shutdown` does from outside.
+pub fn Context.shutdown<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(c: Context<A, M, F>) {
+    c.sys.shutdown()
+}

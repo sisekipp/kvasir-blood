@@ -5,13 +5,13 @@
   <img src="docs/assets/banner-light.svg" alt="Kvasir. Actors for the Blood language. One blood, many vessels." width="860">
 </picture>
 
-[Plan](#the-plan) · [How fast](#how-fast) · [Design](openspec/changes/actor-core/design.md) · [Working on it](#working-on-it)
+[Guide](actor/README.md) · [Plan](#the-plan) · [How fast](#how-fast) · [Design](openspec/changes/actor-core/design.md) · [Working on it](#working-on-it)
 
 </div>
 
 > [!WARNING]
-> **There is nothing to install yet.** This repository holds the plan for Kvasir and no code. The numbers below come
-> from small prototypes. Blood itself is early pre-alpha.
+> **This is a first version.** The core works and is tested thoroughly, but its API may still change, and Blood itself is early
+> pre-alpha.
 
 Kvasir is an actor toolkit for [Blood](https://github.com/anomalyco/blood). It takes the ideas of
 [Apache Pekko](https://github.com/apache/pekko), such as typed actors, supervision and mailboxes, and builds them on what
@@ -25,12 +25,15 @@ Blood is good at: ownership, effects and structured concurrency.
 - **The rules are checked by a machine.** Kvasir's protocols are explored completely with Blood's own
   [`verify`](https://github.com/anomalyco/blood/tree/HEAD/pkg/verify), before and after they are written.
 
-This is what an actor will look like. The code around it may still change:
+An actor is a state, its messages and a function:
 
 ```rust
 struct Account { balance: u64 }
-enum Msg { Deposit(u64), Withdraw(u64) }
-@derive(Copy, Show) struct Overdrawn { missing: u64 }
+enum Msg { Deposit(u64), Withdraw(u64), Close }
+@derive(Copy, Eq, Show) struct Overdrawn { missing: u64 }
+
+/// The application's message type, here with a single kind of actor.
+impl kvasir.actor.Protocol<Msg> for Msg { fn wrap(move m: Self) -> Msg { m } }
 
 fn receive(mut a: Account, m: Msg) -> kvasir.actor.Next fails { Overdrawn } {
     match m {
@@ -39,9 +42,17 @@ fn receive(mut a: Account, m: Msg) -> kvasir.actor.Next fails { Overdrawn } {
             if n > a.balance { fail Overdrawn { missing: n - a.balance } }
             a.balance -= n
         }
+        .Close => { return .Stop }
     }
     .Continue
 }
+```
+
+`run` starts it and returns when it has ended. [The guide](actor/README.md) shows how, and [`examples`](examples) has whole
+programs. You need Blood 0.0.26:
+
+```sh
+blood run kvasir.examples.account.main
 ```
 
 ## The plan
@@ -49,7 +60,7 @@ fn receive(mut a: Account, m: Msg) -> kvasir.actor.Next fails { Overdrawn } {
 | | What | State |
 |---|---|---|
 | **Són** | | |
-| [`actor-core`](openspec/changes/actor-core/proposal.md) | Spawn, tell, mailboxes, life cycle | Proposed |
+| [`actor-core`](openspec/changes/actor-core/proposal.md) | [Spawn, tell, mailboxes, life cycle](actor/README.md) | Works |
 | `supervision` | Restart, escalation | Next |
 | `ask-pattern` | Questions with a time limit | Planned |
 | `testkit` | Deterministic tests for your actors | Planned |
@@ -58,14 +69,22 @@ fn receive(mut a: Account, m: Msg) -> kvasir.actor.Next fails { Overdrawn } {
 
 ## How fast
 
-<img src="docs/assets/bench.svg" alt="25 million messages per second with a local queue per worker, 1.4 million with one shared queue, 0.72 million with one task per actor. An idle actor takes 151 bytes, 742 in Pekko and 750 in Akka" width="760">
+<img src="docs/assets/bench.svg" alt="23 million messages per second with four workers, 12 million with two, 6 million with one. An idle actor takes 160 bytes, 742 in Pekko and 750 in Akka" width="760">
 
 Measured on 4 virtual Xeon cores at 2.1 GHz with Blood 0.0.26 and Java 21. Throughput is 1,000 pairs of actors playing
-ping-pong, for three ways to build Kvasir. Memory is for a million idle actors with 16 bytes of state each.
+ping-pong. Memory is for a million idle actors with 16 bytes of state each.
 
-**What the chart leaves out.** The prototypes do not have mailbox limits or a hierarchy yet, so Kvasir will be slower than
-this. After its first message an actor takes about 220 bytes, against 844 in Pekko. When a hundred actors flood a single one,
-four cores are slower than one. [The design](openspec/changes/actor-core/design.md) has all of it.
+**What the chart leaves out.** After its first message an actor takes about 300 bytes, against 844 in Pekko. When a hundred
+actors flood a single one, four workers are slower than one: 3.8 against 9.5 million messages per second. The same is true for
+an actor that starts very many children. [The design](openspec/changes/actor-core/design.md) has all numbers, and
+[`bench`](bench/main.blood) the program.
+
+## How it is tested
+
+Blood's [`verify`](https://github.com/anomalyco/blood/tree/HEAD/pkg/verify) explores every reachable state of three models, the
+life cycle, the delivery of messages and the scheduler, and checks the code against the first one in 34,216 steps. Calls from several threads at once
+have to fit some order. Random trees of actors run on many seeds, on real threads and under fuzzing. This found four mistakes
+that ordinary tests had missed. They are described in the design.
 
 ## What it will not do
 
@@ -78,6 +97,12 @@ In Norse mythology Kvasir is made when two peoples at war, the Æsir and the Van
 kept in three vessels, [Són, Boðn and Óðrerir](https://en.wikipedia.org/wiki/Kvasir). They give the three phases their names.
 
 ## Working on it
+
+```sh
+blood check && blood lint && blood test
+checks/run.sh                                   # programs that must not compile, or must end in a certain way
+python3 checks/docs.py                          # the code in the documentation is the code of the examples
+```
 
 Every change starts as a plan, with [OpenSpec](https://github.com/Fission-AI/OpenSpec). You need Node.js 22.20 or newer:
 

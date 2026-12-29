@@ -1,0 +1,214 @@
+namespace kvasir.actor
+
+/// A running tree of actors. `run_beside` lends it to the code that runs beside the actors, and
+/// `Context` uses it on behalf of a handler.
+pub struct System<A, M, F> {
+    priv slots: Vec<Mutex<Slot<A, M, F>>>,
+    /// Places without an actor.
+    priv free: Mutex<Vec<u32>>,
+    /// Where each actor stands in its parent's `kids`. Only used under the parent's lock.
+    priv rank: Vec<std.sync.Atomic<u32>>,
+    priv ready: Scheduler,
+    priv shutting: std.sync.Atomic<bool>,
+    priv over: std.sync.Atomic<bool>,
+    priv discarded: std.sync.Atomic<u64>,
+    priv result: Mutex<Option<Exit<F>>>,
+    priv config: Config,
+}
+
+/// The root lives in the first place.
+priv const ROOT: Id = Id { slot: 0, gen: 1 }
+
+priv fn system_new<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(
+    move root: A, config: Config,
+) -> System<A, M, F> {
+    let slots: Vec<Mutex<Slot<A, M, F>>> = Vec.new_linear()
+    let rank: Vec<std.sync.Atomic<u32>> = Vec.new_linear()
+    let free: Vec<u32> = Vec.with_capacity(config.max_actors)
+    slots.push_linear(Mutex.new(Slot<A, M, F> {
+        state: .Some(move root), mail: mail_new(), family: .None, failure: .None,
+        gen: ROOT.gen, parent: NOBODY, phase: .Running, started: false, scheduled: true, shutdown: false,
+    }))
+    rank.push_linear(std.sync.Atomic.new(0u32))
+    for _ in 1..config.max_actors {
+        slots.push_linear(Mutex.new(Slot<A, M, F> {
+            state: .None, mail: mail_new(), family: .None, failure: .None,
+            gen: 1, parent: NOBODY, phase: .Free, started: false, scheduled: false, shutdown: false,
+        }))
+        rank.push_linear(std.sync.Atomic.new(0u32))
+    }
+    for i in 1..config.max_actors { free.push((config.max_actors - i).to_u32()) }
+    let sys = System<A, M, F> {
+        slots, free: Mutex.new(move free), rank, ready: scheduler_new(config.workers),
+        shutting: std.sync.Atomic.new(false), over: std.sync.Atomic.new(false),
+        discarded: std.sync.Atomic.new(0u64), result: Mutex.new(Option<Exit<F>>.None), config,
+    }
+    push_actor(sys.ready, config.workers, ROOT.slot)
+    sys
+}
+
+/// Takes an ended system apart. Every state and message has been handed over by then.
+priv fn system_close<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(
+    move sys: System<A, M, F>,
+) -> Outcome<F> {
+    let System { slots, free, rank, ready, discarded, result, .. } = move sys
+    slots.drain_with() { move m => {
+        let Slot { state, mail, .. } = move m.into_inner()
+        gone(move state)
+        let _ = mail_drain(move mail) { move x => stuck(move x) }
+    } }
+    let _ = free.into_inner()
+    rank.drain_with() { move r => { let _ = r.into_inner() } }
+    scheduler_close(move ready)
+    let exit: Exit<F> = match move result.into_inner() { .Some(e) => move e, .None => .Shutdown }
+    Outcome { exit, discarded: discarded.into_inner() }
+}
+
+/// Runs actors until the root has ended. Returns early only if the surrounding scope is cancelled
+/// and no actor is ready; `run_beside` does the rest then.
+priv fn work<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(
+    sys: System<A, M, F>, me: u64,
+    handle: (mut A, move Event<M, F>, Context<A, M, F>) -> Result<Next, F>,
+    finish: (move A, Exit<F>) -> Result<(), F>,
+    discard: (move M) -> (),
+) {
+    let hunt = hunt_new(me)
+    while !sys.over.load(.Acquire) {
+        if std.tasks.scope_cancelled() { sys.shutdown() }
+        match next_actor(sys.ready, mut hunt) {
+            .Some(i) => take_turn(sys, me, i, handle, finish, discard)
+            // The root has ended, or the scope was cancelled. After the first time there is one more
+            // round, for the actors that the shutdown has woken.
+            .None => { if sys.shutting.load(.Acquire) { return }; sys.shutdown() }
+        }
+    }
+}
+
+/// Runs one actor until it has nothing to do or its budget is used up.
+priv fn take_turn<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(
+    sys: System<A, M, F>, me: u64, i: u32,
+    handle: (mut A, move Event<M, F>, Context<A, M, F>) -> Result<Next, F>,
+    finish: (move A, Exit<F>) -> Result<(), F>,
+    discard: (move M) -> (),
+) {
+    let slots = sys.slots.view_linear()
+    let place = i.to_u64()
+    let gen: u32 = 0
+    loop (held: Option<A> = .None, verdict: Verdict<F> = .Go, left: u64 = sys.config.budget) {
+        let shutting = sys.shutting.load(.Acquire)
+        let (step, state) = slots[place].with { mut s => gen = s.gen; slot_next(mut s, move held, move verdict, left, shutting) }
+        match move step {
+            .Rest => { gone(move state); return }
+            .Yield => { gone(move state); push_actor(sys.ready, me, i); return }
+            .Handle(event) => {
+                let .Some(a) = move state else { stuck(move event); return }
+                let st = move a
+                let ctx = Context<A, M, F> { sys, worker: me, me: Id { slot: i, gen } }
+                let next: Verdict<F> = match move handle(mut st, move event, ctx) {
+                    .Ok(n) => if n == Next.Stop { .Halt } else { .Go }
+                    .Err(f) => .Broke(move f)
+                }
+                continue(.Some(move st), move next, left - 1)
+            }
+            .Close => {
+                let (mail, kids, shutdown) = slots[place].with { mut s => slot_strip(mut s) }
+                let n = mail_drain(move mail, discard)
+                if n > 0 { let _ = sys.discarded.fetch_add(n, .AcqRel) }
+                for k in kids { stop_kid(sys, me, k, i, shutdown) }
+                continue(move state, .Go, left)
+            }
+            .Finish => {
+                let .Some(a) = move state else { return }
+                let why = slots[place].with { mut s => slot_exit(mut s) }
+                match move finish(move a, why) {
+                    .Ok(_) => {}
+                    .Err(f) => if !(why is .Failed(_)) { why = .Failed(move f) }
+                }
+                retire(sys, me, i, move why)
+                return
+            }
+        }
+    }
+}
+
+/// Asks child `k` of `parent` to stop. Does nothing if that child has ended in the meantime: its
+/// place may have a new actor by now, but never one with the same parent, which no longer spawns.
+priv fn stop_kid<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(
+    sys: System<A, M, F>, at: u64, k: u32, parent: u32, shutdown: bool,
+) {
+    let v = sys.slots.view_linear()
+    let wake = v[k.to_u64()].with { mut s => if s.parent == parent { slot_halt(mut s, shutdown) } else { false } }
+    if wake { push_actor(sys.ready, at, k) }
+}
+
+/// Frees the place of an ended actor and tells its parent, or ends the run if it was the root.
+priv fn retire<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(
+    sys: System<A, M, F>, at: u64, i: u32, move exit: Exit<F>,
+) {
+    let slots = sys.slots.view_linear()
+    let (parent, gen) = slots[i.to_u64()].with { mut s =>
+        let old = s.gen
+        s.phase = .Free
+        s.family = .None
+        s.failure = .None
+        s.scheduled = false
+        s.gen = if old == std.u32.MAX { old } else { old + 1 }
+        (s.parent, old)
+    }
+    if parent == NOBODY {
+        sys.result.with { mut r => r = .Some(move exit) }
+        sys.over.store(true, .Release)
+        sys.ready.tokens.close()
+        return
+    }
+    // A place whose generations are used up is never taken again.
+    let again = gen < std.u32.MAX
+    let note = Note<F> { child: Id { slot: i, gen }, exit: move exit }
+    let wake = slots[parent.to_u64()].with { mut p => bury(sys, mut p, move note, again) }
+    if wake { push_actor(sys.ready, at, parent) }
+}
+
+/// Runs under the parent's lock, so that the place is not taken before the parent forgot it.
+priv fn bury<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(
+    sys: System<A, M, F>, mut p: Slot<A, M, F>, move note: Note<F>, again: bool,
+) -> bool {
+    let i = note.child.slot
+    let wake = slot_bereave(mut p, move note, sys.rank.view_linear())
+    if again { sys.free.with { mut v => v.push(i) } }
+    wake
+}
+
+/// Puts a message into the mailbox of `to`, or gives it back.
+priv fn deliver<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable, P: ?Discard + std.Portable + std.Storable + Protocol<M>>(
+    sys: System<A, M, F>, at: u64, r: Ref<P>, move msg: P,
+) -> Result<(), Refused<P>> {
+    let i = r.to.slot.to_u64()
+    if i >= sys.config.max_actors { return .Err(.Stopped { msg: move msg }) }
+    let v = sys.slots.view_linear()
+    let limit: u64 = sys.config.mailbox
+    let (answer, wake) = v[i].with { mut s => slot_offer(mut s, r, move msg, limit) }
+    if wake { push_actor(sys.ready, at, r.to.slot) }
+    move answer
+}
+
+/// Sends `msg` from outside the actors. Never waits. A refused message comes back.
+pub fn System.tell<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable, P: ?Discard + std.Portable + std.Storable + Protocol<M>>(
+    sys: System<A, M, F>, to: Ref<P>, move msg: P,
+) -> Result<(), Refused<P>> { deliver(sys, sys.config.workers, to, move msg) }
+
+/// The address of the root actor.
+pub fn System.root<A: ?Discard, M: ?Discard, F, P: ?Discard>(sys: System<A, M, F>) -> Ref<P> {
+    Ref { to: ROOT }
+}
+
+/// Asks every actor to finish what it is doing and to end. Asking again changes nothing.
+pub fn System.shutdown<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(
+    sys: System<A, M, F>,
+) {
+    sys.shutting.store(true, .Release)
+    // Also if somebody else was first, who may not have got to the root yet. When any call returns,
+    // the root accepts nothing more.
+    let v = sys.slots.view_linear()
+    let wake = v[0].with { mut s => if s.gen == ROOT.gen { slot_halt(mut s, true) } else { false } }
+    if wake { push_actor(sys.ready, sys.config.workers, ROOT.slot) }
+}

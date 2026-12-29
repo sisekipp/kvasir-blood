@@ -1,0 +1,126 @@
+/// Calls from several real threads at once. Everything they answered must also be possible one
+/// after the other, in an order that fits the times of the calls.
+namespace kvasir.actor
+
+@derive(Eq, Ord, Hash, Copy, Show) enum Got { Ok, Full, Stopped, Limit }
+/// The root stands above actor `One`. Both spawn, and the root stops `One`.
+@derive(Eq, Ord, Hash, Copy, Show)
+enum Call { TellRoot(Got), TellOne(Got), SpawnRoot(Got), SpawnOne(Got), StopOne, Shutdown }
+
+@derive(Eq, Hash, Copy) struct Plain { root: u8, one: u8, places: u8, root_stops: bool, one_stops: bool }
+@derive(Copy) struct Calls { mailbox: u8 }
+
+fn may_tell(n: u8, stops: bool, mailbox: u8) -> Got { if stops { .Stopped } else if n >= mailbox { .Full } else { .Ok } }
+/// When two reasons apply, being stopped counts more than the limit.
+fn may_spawn(places: u8, stops: bool) -> Got { if stops { .Stopped } else if places == 0 { .Limit } else { .Ok } }
+
+fn call_name(a: Call) -> str { "${a}" }
+
+impl verify.Model<Plain, Call> for Calls {
+    fn init(_m: Self, mut out: Vec<Plain>) { out.push(Plain { root: 0, one: 0, places: 2, root_stops: false, one_stops: false }) }
+    fn actions(_m: Self, _s: Plain, mut _out: Vec<Call>) {}
+    fn step(m: Self, s: Plain, a: Call) -> Option<Plain> {
+        match a {
+            .TellRoot(g) => if g != may_tell(s.root, s.root_stops, m.mailbox) { .None } else { .Some(Plain { root: s.root + (if g == Got.Ok { 1u8 } else { 0 }), ..s }) }
+            .TellOne(g) => if g != may_tell(s.one, s.one_stops, m.mailbox) { .None } else { .Some(Plain { one: s.one + (if g == Got.Ok { 1u8 } else { 0 }), ..s }) }
+            .SpawnRoot(g) => if g != may_spawn(s.places, s.root_stops) { .None } else { .Some(Plain { places: s.places - (if g == Got.Ok { 1u8 } else { 0 }), ..s }) }
+            .SpawnOne(g) => if g != may_spawn(s.places, s.one_stops) { .None } else { .Some(Plain { places: s.places - (if g == Got.Ok { 1u8 } else { 0 }), ..s }) }
+            .StopOne => .Some(Plain { one_stops: true, ..s })
+            .Shutdown => .Some(Plain { root_stops: true, ..s })
+        }
+    }
+}
+impl verify.Named<Call> for Calls { fn action_name(_m: Self, a: Call) -> str { call_name(a) } }
+
+fn got_tell(r: Result<(), Refused<u64>>) -> Got { match r { .Ok(_) => .Ok, .Err(e) => match e { .Full { .. } => .Full, .Stopped { .. } => .Stopped } } }
+fn got_spawn(r: Result<Ref<u64>, SpawnRefused<u8>>) -> Got { match r { .Ok(_) => .Ok, .Err(e) => match e { .LimitReached { .. } => .Limit, .Stopping { .. } => .Stopped } } }
+
+/// What thread `w` does in step `i`. Thread 0 is the root's handler, 1 is the handler of `One`, and
+/// the others are outside.
+fn call(sys: System<u8, u64, u64>, one: Ref<u64>, w: u64, i: u64, round: u64) -> Call {
+    let pick = (std.rand.splitmix_mix(round * 1000 + w * 100 + i)) % 8
+    if w == 0 {
+        let c: Context<u8, u64, u64> = Context { sys, worker: 0, me: ROOT }
+        if pick < 4 { return .SpawnRoot(got_spawn(c.spawn(0u8))) }
+        if pick < 6 { let _ = c.stop(one.id()); return .StopOne }
+        return .TellOne(got_tell(c.tell(one, 1u64)))
+    }
+    if w == 1 {
+        let c: Context<u8, u64, u64> = Context { sys, worker: 1, me: one.id() }
+        if pick < 5 { return .SpawnOne(got_spawn(c.spawn(0u8))) }
+        return .TellRoot(got_tell(c.tell(Ref<u64> { to: ROOT }, 1u64)))
+    }
+    // In every fourth round both threads outside shut down at once. The second one must not return
+    // while the root still accepts messages.
+    if pick == 0 || (round % 4 == 0 && i == 1) { sys.shutdown(); return .Shutdown }
+    if pick < 4 { return .TellRoot(got_tell(sys.tell(Ref<u64> { to: ROOT }, 1u64))) }
+    .TellOne(got_tell(sys.tell(one, 1u64)))
+}
+
+fn history(round: u64) -> Vec<verify.Call<Call>> needs { std.tasks.Tasks } {
+    let sys = system_new<u8, u64, u64>(0u8, .{ workers: 2, max_actors: 4, mailbox: 2, budget: 1 })
+    let c: Context<u8, u64, u64> = Context { sys, worker: 0, me: ROOT }
+    let first: Result<Ref<u64>, SpawnRefused<u8>> = c.spawn(0u8)
+    let one = first.unwrap_or(Ref<u64> { to: ROOT })
+    let clock = std.sync.Atomic.new(1u64)
+    let gate = std.sync.Barrier.new(4)
+    let parts = std.tasks.run_workers(4) { w =>
+        let log: Vec<verify.Call<Call>> = []
+        let _ = gate.wait()
+        for i in 0..4 {
+            let from = clock.fetch_add(1, .SeqCst)
+            let op = call(sys, one, w, i, round)
+            log.push(verify.Call.completed<Call>(w.to_u16(), from, clock.fetch_add(1, .SeqCst), 0, op))
+        }
+        log
+    }
+    scrap(move sys)
+    let all: Vec<verify.Call<Call>> = []
+    for p in move parts { all.append_move(move p) }
+    all
+}
+
+@timeout(ms: 30000)
+test "concurrent: tell, spawn, stop and shutdown fit some order" {
+    for round in 0..3000 {
+        let calls = provide { std.tasks.Tasks = std.tasks.PoolTasks } { history(round) }
+        verify.spec<Calls, Plain, Call>(Calls { mailbox: 2 }).linearizable(calls, .{ name: "calls" })
+    }
+}
+
+test "concurrent: a wrong answer is noticed" {
+    let calls: Vec<verify.Call<Call>> = [
+        verify.Call.completed<Call>(0, 1, 2, 0, Call.StopOne),
+        verify.Call.completed<Call>(2, 3, 4, 0, Call.TellOne(.Ok)),
+    ]
+    let p = verify.spec<Calls, Plain, Call>(Calls { mailbox: 2 }).try_linearizable(calls, .{ name: "wrong" })
+    verify.assert_all_break([verify.breaks("accepted after the stop", p, .{})])
+}
+
+/// Found by `verify` under ThreadSanitizer: the second of two calls returned while the first had
+/// not stopped the root yet.
+@timeout(ms: 30000)
+test "concurrent: after any shutdown the root accepts nothing" {
+    let late: u64 = provide { std.tasks.Tasks = std.tasks.PoolTasks } { shut_often(5000) }
+    assert late == 0
+}
+/// Counts the messages that were accepted after a shutdown.
+fn shut_often(rounds: u64) -> u64 needs { std.tasks.Tasks } {
+    let all: Vec<System<u8, u64, u64>> = Vec.new_linear()
+    for _ in 0..rounds { all.push_linear(system_new<u8, u64, u64>(0u8, .{ workers: 1, max_actors: 1, mailbox: 8, budget: 1 })) }
+    let at = std.sync.Atomic.new(0u64)
+    let v = all.view_linear()
+    let late = std.tasks.run_workers(3) { _w =>
+        let n: u64 = 0
+        for i in 0..rounds {
+            // All threads meet before each round, without going to sleep.
+            let _ = at.fetch_add(1, .AcqRel)
+            while at.load(.Acquire) < (i + 1) * 3 {}
+            v[i].shutdown()
+            if v[i].tell(Ref<u64> { to: ROOT }, 1u64).is_ok() { n += 1 }
+        }
+        n
+    }
+    all.drain_with() { move s => scrap(move s) }
+    late[0] + late[1] + late[2]
+}

@@ -23,7 +23,7 @@ A spawn that cannot succeed SHALL be refused with a reason and SHALL give the in
 
 #### Scenario: Spawn while stopping
 - **WHEN** an actor that is stopping tries to spawn a child
-- **THEN** the spawn is refused with "stopping"
+- **THEN** the spawn is refused with "stopping", also when the system is at its limit
 
 ### Requirement: Start and stop notifications
 Every actor SHALL be notified exactly once before its first message, and exactly once after its last message, when all of its children have stopped. The stop notification SHALL also arrive after a failure.

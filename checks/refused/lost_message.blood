@@ -1,0 +1,8 @@
+// refused: linear_not_consumed
+// A refused message comes back, and a linear one must not be dropped.
+namespace kvasir.bench
+
+linear struct Ticket { n: u64 }
+impl kvasir.actor.Protocol<Ticket> for Ticket { fn wrap(move p: Self) -> Ticket { move p } }
+fn send(c: kvasir.actor.Context<u64, Ticket, u64>, to: kvasir.actor.Ref<Ticket>) { let _ = c.tell(to, Ticket { n: 1 }) }
+pub fn main() -> u8 { 0 }

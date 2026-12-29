@@ -1,0 +1,17 @@
+// exits: 101
+// A trap in a handler, here a division by zero, ends the whole process.
+namespace kvasir.bench
+
+fn share(parts: u64) -> Result<kvasir.actor.Next, u64> {
+    if 100 / parts > 1 { .Ok(.Stop) } else { .Ok(.Continue) }
+}
+
+pub fn main() -> u8 needs { std.sys.Env } {
+    let parts = std.os.args().len()
+    let out: kvasir.actor.Outcome<u64> = provide { std.tasks.PoolTasks } { kvasir.actor.run<u64, u64, u64>(parts, .{},
+        { (mut a: u64, move _e: kvasir.actor.Event<u64, u64>, _c: kvasir.actor.Context<u64, u64, u64>) -> Result<kvasir.actor.Next, u64> => share(a) },
+        { (move _a: u64, _x: kvasir.actor.Exit<u64>) -> Result<(), u64> => .Ok(()) },
+        { move _m: u64 => () })
+    }
+    if out.exit is .Failed(7) { 3 } else { 0 }
+}

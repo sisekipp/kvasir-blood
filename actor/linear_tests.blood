@@ -1,0 +1,65 @@
+/// States and messages that the compiler refuses to lose, each counted when it is given back.
+namespace kvasir.actor
+
+linear struct Conn { id: u64 }
+linear struct Job { id: u64 }
+fn Conn.close(move c: Conn, l: Ledger) { let Conn { id: _ } = move c; let _ = l.closed.fetch_add(1, .AcqRel) }
+fn Job.done(move j: Job, l: Ledger) { let Job { id: _ } = move j; let _ = l.jobs.fetch_add(1, .AcqRel) }
+
+linear enum Work { Do(Job), Hire, Fail, Quit }
+impl Protocol<Work> for Work { fn wrap(move w: Self) -> Work { move w } }
+struct Ledger { closed: std.sync.Atomic<u64>, jobs: std.sync.Atomic<u64>, refused: std.sync.Atomic<u64> }
+
+fn settle_work(move w: Work, l: Ledger) { match move w { .Do(j) => j.done(l), .Hire | .Fail | .Quit => {} } }
+
+fn handle_work(mut _c: Conn, move e: Event<Work, u64>, c: Context<Conn, Work, u64>, l: Ledger) -> Result<Next, u64> {
+    match move e {
+        .Started | .ChildEnded { .. } => .Ok(.Continue)
+        .Message(w) => match move w {
+            .Do(j) => { j.done(l); .Ok(.Continue) }
+            .Hire => {
+                for k in 0u64..3 {
+                    let got: Result<Ref<Work>, SpawnRefused<Conn>> = c.spawn(Conn { id: k })
+                    match move got {
+                        .Ok(r) => {
+                            for j in 0u64..5 { take_back(move c.tell(r, Work.Do(Job { id: j })), l) }
+                            if k == 0 { take_back(move c.tell(r, Work.Fail), l) }
+                            if k == 1 { take_back(move c.tell(r, Work.Quit), l) }
+                            for j in 5u64..8 { take_back(move c.tell(r, Work.Do(Job { id: j })), l) }
+                        }
+                        .Err(no) => match move no { .LimitReached { state } | .Stopping { state } => { let _ = l.refused.fetch_add(1, .AcqRel); state.close(l) } }
+                    }
+                }
+                .Ok(.Continue)
+            }
+            .Fail => .Err(1)
+            .Quit => .Ok(.Stop)
+        }
+    }
+}
+fn take_back(move r: Result<(), Refused<Work>>, l: Ledger) {
+    match move r { .Ok(_) => {}, .Err(e) => match move e { .Full { msg } | .Stopped { msg } => settle_work(move msg, l) } }
+}
+
+test "linear: every state and every message is given back exactly once" (seed: u64) {
+    let l = Ledger { closed: std.sync.Atomic.new(0u64), jobs: std.sync.Atomic.new(0u64), refused: std.sync.Atomic.new(0u64) }
+    let out: Outcome<u64> = provide { std.tasks.Tasks.Deterministic } {
+        run_beside<Conn, Work, u64>(Conn { id: 9 }, .{ workers: 2, max_actors: 3, mailbox: 6 },
+            { (mut a: Conn, move e: Event<Work, u64>, c: Context<Conn, Work, u64>) -> Result<Next, u64> => handle_work(mut a, move e, c, l) },
+            { (move a: Conn, _x: Exit<u64>) -> Result<(), u64> => a.close(l); .Ok(()) },
+            { move w: Work => settle_work(move w, l) },
+            { sys: System<Conn, Work, u64> =>
+                let root: Ref<Work> = sys.root()
+                take_back(move sys.tell(root, Work.Hire), l)
+                // No waiting: the shutdown meets every state of affairs.
+                if seed % 2 == 0 { let _ = try std.tasks.sleep(std.time.millis(20)) }
+                sys.shutdown()
+            })
+    }
+    assert out.exit == Exit.Shutdown
+    let hired = l.closed.load(.Acquire) - 1
+    assert hired == 0 || hired == 3
+    // Two of the three find a place, unless an early one has ended by then. A refused child has no jobs.
+    let refused = l.refused.load(.Acquire)
+    assert l.jobs.load(.Acquire) == (hired - refused) * 8
+}

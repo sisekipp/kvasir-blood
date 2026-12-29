@@ -1,0 +1,259 @@
+/// The scenarios of `specs/actor-lifecycle` and `specs/actor-system` on the real code, under the
+/// deterministic scheduler.
+namespace kvasir.actor
+
+fn root_of(sys: System<Node, Do, u64>) -> Ref<Do> { sys.root() }
+fn say(sys: System<Node, Do, u64>, d: Do) { let _ = sys.tell(root_of(sys), d.clone()) }
+
+test "lifecycle: a new child starts before its first message" (seed: u64) {
+    let l = lab_new()
+    let out = provide { std.tasks.Tasks.Deterministic } {
+        play(l, .{ workers: 2 }, [.Spawn { name: 1, then: [.Note(1)] }]) { sys => settle(); sys.shutdown() }
+    }
+    let log = lab_close(move l)
+    assert before(log, .Started(1), .Note(1, 1))
+    assert out.exit == Exit.Shutdown
+}
+
+test "lifecycle: a refused spawn gives the state back, and a free place is used again" (seed: u64) {
+    let l = lab_new()
+    let _ = provide { std.tasks.Tasks.Deterministic } {
+        play(l, .{ workers: 2, max_actors: 2 }, [.Spawn { name: 1, then: [] }, .Spawn { name: 2, then: [] }]) { sys =>
+            settle()
+            expect(l, seen(l, .Limit(2)))
+            say(sys, .StopKid(1))
+            settle()
+            say(sys, .Spawn { name: 3, then: [.Note(3)] })
+            settle()
+            sys.shutdown()
+        }
+    }
+    let log = lab_close(move l)
+    assert times(log, .Started(2)) == 0 && times(log, .Finished(2, .Stopped)) == 0
+    assert times(log, .Note(3, 3)) == 1 && times(log, .Limit(3)) == 0
+}
+
+test "lifecycle: an actor that is stopping cannot spawn" (seed: u64) {
+    let l = lab_new()
+    let _ = provide { std.tasks.Tasks.Deterministic } {
+        // The child is told to stop while it processes a message, and spawns afterwards.
+        play(l, .{ workers: 2 }, [.Spawn { name: 1, then: [.All([.Wait(1), .Spawn { name: 2, then: [] }])] }]) { sys =>
+            settle()
+            say(sys, .StopKid(1))
+            settle()
+            open(l, 1)
+            settle()
+            sys.shutdown()
+        }
+    }
+    let log = lab_close(move l)
+    assert times(log, .Stopping(2)) == 1 && times(log, .Started(2)) == 0
+    assert times(log, .Finished(1, .Stopped)) == 1
+}
+
+test "lifecycle: stopped before it ran" (seed: u64) {
+    let l = lab_new()
+    let _ = provide { std.tasks.Tasks.Deterministic } {
+        play(l, .{ workers: 2 }, [.All([.Spawn { name: 1, then: [.Note(1)] }, .StopKid(1)])]) { sys => settle(); sys.shutdown() }
+    }
+    let log = lab_close(move l)
+    assert before(log, .Started(1), .Finished(1, .Stopped))
+    assert before(log, .Finished(1, .Stopped), .Ended(1, .Stopped))
+    assert times(log, .Note(1, 1)) + times(log, .Dropped(1)) == 1
+}
+
+test "lifecycle: an actor that stops itself processes nothing more" (seed: u64) {
+    let l = lab_new()
+    let out = provide { std.tasks.Tasks.Deterministic } {
+        play(l, .{ workers: 2 }, [.All([.Spawn { name: 1, then: [.Wait(1)] }, .Kid { name: 1, msg: .Halt }, .Kid { name: 1, msg: .Note(2) }])]) { sys =>
+            settle()
+            open(l, 1)
+            settle()
+            sys.shutdown()
+        }
+    }
+    let log = lab_close(move l)
+    assert times(log, .Note(1, 2)) == 0 && times(log, .Dropped(2)) == 1 && out.discarded == 1
+    assert times(log, .Ended(1, .Stopped)) == 1
+}
+
+test "lifecycle: a busy child finishes its message before it stops" (seed: u64) {
+    let l = lab_new()
+    let _ = provide { std.tasks.Tasks.Deterministic } {
+        play(l, .{ workers: 2 }, [.Spawn { name: 1, then: [.All([.Wait(1), .Note(1)]), .Note(2)] }]) { sys =>
+            settle()
+            say(sys, .StopKid(1))
+            settle()
+            expect(l, !seen(l, .Finished(1, .Stopped)))
+            open(l, 1)
+            settle()
+            // It has ended, but the root still knows its address.
+            sys.shutdown()
+        }
+    }
+    let log = lab_close(move l)
+    assert before(log, .Note(1, 1), .Finished(1, .Stopped))
+    assert times(log, .Note(1, 2)) == 0 && times(log, .Dropped(2)) == 1
+}
+
+test "lifecycle: only the parent can stop an actor" (seed: u64) {
+    let l = lab_new()
+    let _ = provide { std.tasks.Tasks.Deterministic } {
+        play(l, .{ workers: 2 }, [.Spawn { name: 1, then: [] }, .Spawn { name: 2, then: [] }]) { sys =>
+            settle()
+            let one = ref_of(l, 1)
+            let _ = sys.tell(ref_of(l, 2), Do.StopId(one.id()))
+            settle()
+            expect(l, seen(l, .Stranger(2)))
+            let _ = sys.tell(one, Do.Note(1))
+            settle()
+            say(sys, .StopId(one.id()))
+            settle()
+            // Twice does nothing.
+            say(sys, .StopId(one.id()))
+            settle()
+            sys.shutdown()
+        }
+    }
+    let log = lab_close(move l)
+    assert before(log, .Note(1, 1), .Finished(1, .Stopped))
+    assert times(log, .Ended(1, .Stopped)) == 1 && times(log, .Stranger(0)) == 0
+}
+
+test "lifecycle: grandchild, child, parent" (seed: u64) {
+    let l = lab_new()
+    let out = provide { std.tasks.Tasks.Deterministic } {
+        play(l, .{ workers: 3 }, [.Spawn { name: 1, then: [.Spawn { name: 2, then: [] }] }]) { sys => settle(); say(sys, .Halt) }
+    }
+    let log = lab_close(move l)
+    assert before(log, .Finished(2, .Stopped), .Finished(1, .Stopped))
+    assert before(log, .Finished(1, .Stopped), .Finished(0, .Stopped))
+    assert out.exit == Exit.Stopped
+}
+
+test "lifecycle: a failure ends one subtree, and the sibling goes on" (seed: u64) {
+    let l = lab_new()
+    let _ = provide { std.tasks.Tasks.Deterministic } {
+        play(l, .{ workers: 3 }, [.Spawn { name: 1, then: [.Spawn { name: 3, then: [] }] }, .Spawn { name: 2, then: [] }]) { sys =>
+            settle()
+            let _ = sys.tell(ref_of(l, 1), Do.Fail(7))
+            settle()
+            let _ = sys.tell(ref_of(l, 2), Do.Note(2))
+            settle()
+            expect(l, seen(l, .Note(2, 2)))
+            sys.shutdown()
+        }
+    }
+    let log = lab_close(move l)
+    assert before(log, .Finished(3, .Stopped), .Finished(1, .Failed(7)))
+    assert before(log, .Finished(1, .Failed(7)), .Ended(1, .Failed(7)))
+}
+
+test "lifecycle: a failure while finishing reaches the parent, even one that is stopping" (seed: u64) {
+    let l = lab_new()
+    let out = provide { std.tasks.Tasks.Deterministic } {
+        play(l, .{ workers: 2 }, [.SpawnBroken { name: 1 }, .SpawnBroken { name: 2 }]) { sys => settle(); say(sys, .StopKid(1)); settle(); say(sys, .Halt) }
+    }
+    let log = lab_close(move l)
+    assert times(log, .Ended(1, .Failed(99))) == 1 && times(log, .Ended(2, .Failed(99))) == 1
+    assert out.exit == Exit.Stopped
+}
+
+test "lifecycle: a full mailbox does not hold up the news of a child" (seed: u64) {
+    let l = lab_new()
+    let _ = provide { std.tasks.Tasks.Deterministic } {
+        play(l, .{ workers: 2, mailbox: 2 }, [.Spawn { name: 1, then: [] }, .Wait(1)]) { sys =>
+            settle()
+            for k in 1u64..4 { log_refusal(l, 0, sys.tell(root_of(sys), Do.Note(k))) }
+            let _ = sys.tell(ref_of(l, 1), Do.Fail(4))
+            settle()
+            open(l, 1)
+            settle()
+            sys.shutdown()
+        }
+    }
+    let log = lab_close(move l)
+    assert times(log, .Full(0, 3)) == 1
+    // News comes before messages.
+    assert before(log, .Ended(1, .Failed(4)), .Note(0, 1))
+}
+
+test "system: it waits while it is idle, and the root's failure is the result" (seed: u64) {
+    let l = lab_new()
+    let out = provide { std.tasks.Tasks.Deterministic } {
+        play(l, .{ workers: 2 }, [.Spawn { name: 1, then: [] }]) { sys => settle(); settle(); expect(l, !seen(l, .Finished(0, .Stopped))); say(sys, .Fail(5)) }
+    }
+    assert out.exit == Exit.Failed(5)
+    assert before(lab_close(move l), .Finished(1, .Stopped), .Finished(0, .Failed(5)))
+}
+
+test "system: a shutdown finishes the current message and hands over the rest" (seed: u64) {
+    let l = lab_new()
+    let out = provide { std.tasks.Tasks.Deterministic } {
+        play(l, .{ workers: 2 }, [.Spawn { name: 1, then: [.All([.Wait(1), .Note(1)]), .Note(2), .Note(3), .Note(4)] }]) { sys =>
+            settle()
+            sys.shutdown()
+            sys.shutdown()
+            settle()
+            open(l, 1)
+        }
+    }
+    let log = lab_close(move l)
+    assert before(log, .Note(1, 1), .Dropped(2)) && before(log, .Dropped(3), .Dropped(4))
+    assert before(log, .Finished(1, .Shutdown), .Finished(0, .Shutdown))
+    assert out.exit == Exit.Shutdown && out.discarded == 3
+}
+
+test "system: an actor can ask for the shutdown" (seed: u64) {
+    let l = lab_new()
+    let out = provide { std.tasks.Tasks.Deterministic } {
+        play(l, .{ workers: 2 }, [.Spawn { name: 1, then: [.Shutdown, .Note(1)] }]) { _sys => () }
+    }
+    let log = lab_close(move l)
+    assert out.exit == Exit.Shutdown
+    assert times(log, .Note(1, 1)) == 0 && times(log, .Finished(0, .Shutdown)) == 1
+}
+
+test "system: a cancelled caller shuts it down, and every actor is told" (seed: u64) {
+    let l = lab_new()
+    provide { std.tasks.Tasks.Deterministic } {
+        let late = try { with_timeout(std.time.millis(20)) {
+            let _ = play(l, .{ workers: 2 }, [.Spawn { name: 1, then: [.Spawn { name: 2, then: [] }] }]) { _sys => () }
+        } }
+        expect(l, late.is_err())
+    }
+    let log = lab_close(move l)
+    assert before(log, .Finished(2, .Shutdown), .Finished(1, .Shutdown))
+    assert before(log, .Finished(1, .Shutdown), .Finished(0, .Shutdown))
+}
+
+test "system: one busy actor does not hold up another" (seed: u64) {
+    let l = lab_new()
+    let _ = provide { std.tasks.Tasks.Deterministic } {
+        // 1 has forty messages when 2 gets its only one. 2 waits for one turn of 1, which is four.
+        play(l, .{ workers: 1, budget: 4 }, [.All([.Spawn { name: 1, then: [.Note(k) for k in 0u64..40] }, .Spawn { name: 2, then: [.Note(100)] }])]) { sys => settle(); sys.shutdown() }
+    }
+    let log = lab_close(move l)
+    let at = index_of(log, .Note(2, 100))
+    let first: u64 = 0
+    for i in 0..at { if log[i] is .Note(1, _) { first += 1 } }
+    assert first <= 8 && times(log, .Note(1, 39)) == 1
+}
+
+test "system: a blocked handler does not hold up others while a worker is free" (seed: u64) {
+    let l = lab_new()
+    let _ = provide { std.tasks.Tasks.Deterministic } {
+        // 1 wakes 2, which then waits in the queue of 1's worker, and blocks.
+        play(l, .{ workers: 2 }, [.Spawn { name: 2, then: [] }, .Spawn { name: 1, then: [] }]) { sys =>
+            settle()
+            let _ = sys.tell(ref_of(l, 1), Do.Meet(ref_of(l, 2)))
+            let _ = sys.tell(ref_of(l, 1), Do.All([.ToFriend(.Note(1)), .Wait(1)]))
+            settle()
+            expect(l, seen(l, .Note(2, 1)))
+            open(l, 1)
+            sys.shutdown()
+        }
+    }
+    let log = lab_close(move l)
+    assert times(log, .Note(2, 1)) == 1
+}

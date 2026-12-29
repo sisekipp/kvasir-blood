@@ -1,0 +1,96 @@
+/// The system on real threads.
+namespace kvasir.actor
+
+@derive(Copy) struct Count { sum: u64 }
+
+fn count_app(sys_config: Config, total: std.sync.Atomic<u64>, beside: (System<Count, u64, u64>) -> ()) -> Outcome<u64> needs { std.tasks.Tasks } {
+    run_beside<Count, u64, u64>(Count { sum: 0 }, sys_config,
+        { (mut a: Count, move e: Event<u64, u64>, _c: Context<Count, u64, u64>) -> Result<Next, u64> =>
+            if e is .Message(k) { if k == 0 { return .Ok(.Stop) }; a.sum += k }
+            .Ok(.Continue) },
+        { (move a: Count, _x: Exit<u64>) -> Result<(), u64> => { total.store(a.sum, .Release); .Ok(()) } },
+        { move _m: u64 => () }, beside)
+}
+
+@timeout(ms: 20000)
+test "threads: a thousand messages from four threads are counted exactly" {
+    for _ in 0..50 {
+        let total = std.sync.Atomic.new(0u64)
+        let out = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            count_app(.{ workers: 4 }, total) { sys =>
+                let root: Ref<u64> = sys.root()
+                let _ = std.tasks.run_workers(4) { w =>
+                    for i in 0..250 { while sys.tell(root, w * 250 + i + 1).is_err() {} }
+                    w
+                }
+                while sys.tell(root, 0u64).is_err() {}
+            }
+        }
+        assert total.load(.Acquire) == 500500
+        assert out.exit == Exit.Stopped
+        assert out.discarded == 0
+    }
+}
+
+@derive(Copy) enum Idle { Ask, Fill(u64), Pong }
+impl Protocol<Idle> for Idle { fn wrap(move p: Self) -> Idle { move p } }
+struct Many { kids: Vec<Ref<Idle>>, boss: Option<Ref<Idle>>, heard: u64 }
+
+fn many(mut a: Many, e: Event<Idle, u64>, c: Context<Many, Idle, u64>, n: u64) -> Result<Next, u64> {
+    if e is .Message(m) {
+        match m {
+            .Fill(k) => {
+                let me: Ref<Idle> = c.self_ref()
+                for _ in 0..k {
+                    let got: Result<Ref<Idle>, SpawnRefused<Many>> = c.spawn(Many { kids: [], boss: .Some(me), heard: 0 })
+                    match move got { .Ok(r) => a.kids.push(r), .Err(_) => { return .Err(1) } }
+                }
+                for r in a.kids { if c.tell(r, Idle.Ask).is_err() { return .Err(2) } }
+            }
+            .Ask => if a.boss is .Some(b) { if c.tell(b, Idle.Pong).is_err() { return .Err(3) } }
+            .Pong => { a.heard += 1; if a.heard == n { return .Ok(.Stop) } }
+        }
+    }
+    .Ok(.Continue)
+}
+
+@timeout(ms: 20000)
+test "threads: ten thousand idle actors all answer, and nothing stays behind" {
+    let ended = std.sync.Atomic.new(0u64)
+    let out = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        run_beside<Many, Idle, u64>(Many { kids: [], boss: .None, heard: 0 }, .{ workers: 4, max_actors: 10001, mailbox: 20000 },
+            { (mut a: Many, move e: Event<Idle, u64>, c: Context<Many, Idle, u64>) -> Result<Next, u64> => many(mut a, e, c, 10000) },
+            { (move _a: Many, _x: Exit<u64>) -> Result<(), u64> => { let _ = ended.fetch_add(1, .AcqRel); .Ok(()) } },
+            { move _m: Idle => () },
+            { sys: System<Many, Idle, u64> => { let r: Ref<Idle> = sys.root(); let _ = sys.tell(r, Idle.Fill(10000)) } })
+    }
+    assert out.exit == Exit.Stopped
+    assert out.discarded == 0
+    assert ended.load(.Acquire) == 10001
+}
+
+@timeout(ms: 20000)
+test "threads: random trees keep every promise" {
+    for k in 0..60 {
+        let t = std.tape.fresh(k)
+        let told = Told { full: false, failed_while_stopping: false, reused: false, dropped: false, limit: false }
+        let bad = provide { std.tasks.Tasks = std.tasks.PoolTasks } { run_tree(mut t, mut told) }
+        assert bad.unwrap_or("fine") == "fine"
+    }
+}
+
+@timeout(ms: 20000)
+test "threads: a cancelled caller shuts the system down, and every actor is told" {
+    for _ in 0..20 {
+        let l = lab_new()
+        provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            let late = try { with_timeout(std.time.millis(20)) {
+                let _ = play(l, .{ workers: 3 }, [.Spawn { name: 1, then: [.Spawn { name: 2, then: [] }] }]) { _sys => () }
+            } }
+            expect(l, late.is_err())
+        }
+        let log = lab_close(move l)
+        assert before(log, .Finished(2, .Shutdown), .Finished(1, .Shutdown))
+        assert before(log, .Finished(1, .Shutdown), .Finished(0, .Shutdown))
+    }
+}
