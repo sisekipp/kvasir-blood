@@ -57,7 +57,7 @@ They are kept with the children and watches in the box that an actor only gets w
 
 Each open question has a place in a list, and `Reply` knows the number of the question and its place. Places are used again, numbers never are, not even after a restart. So finding a question takes one look, and a million answered questions leave no more behind than the few that were open at once. The time limits are in a heap of their own. Limits of answered questions stay there until they are due, and are thrown out when they are most of it.
 
-The answer waits in the mailbox behind the messages that were there before. It takes no more room than a message, because the mark for an answer fits into the space that every place in a mailbox already has. The mailbox limit does not apply to it. The numbers of the questions that waiting answers belong to are kept in a second list, in the same order. Questions without an answer are told before anything else, like the end of a child.
+The answer waits in the mailbox behind the messages that were there before, and the mailbox limit does not apply to it. It looks like any other message there. A second list says which places hold answers, and to which questions. As long as it is not empty, the messages of this actor take the path for rare events, which counts them. So all other actors notice nothing, and an asker pays with one more turn of its lock for each message in front of an answer. Questions without an answer are told before anything else, like the end of a child.
 
 The question is entered before it is sent, because the answer may be faster than the return of `ask`. If sending is refused, the entry is removed again. Two actors' locks are never held at once.
 
@@ -66,6 +66,8 @@ An actor can have as many open questions, outcomes that wait included, as its ma
 A restart and an end empty the list. Answers that wait go to `discard`, because they were accepted. The messages between them stay in their order.
 
 *Tried first: a numbered list in which a question is found by counting.* One question that stays open for long would have kept the thousands behind it that were answered long ago.
+
+*Tried first: a mark at every message that says whether it is an answer.* It needs no more room, but it made all messages 4 to 5% slower with one worker.
 
 *Tried first: a second mailbox for answers.* The compiler does not allow a `linear` message in the box with the rarely used parts, and a new field in every actor would slow down all messages, as `supervision` has shown.
 
@@ -117,9 +119,26 @@ Left out: `Unsafe`, FFI and stored closures, for the same reasons as in `actor-c
 | Question and answer, 1,000 pairs, one worker | Two messages without a time limit take about 300 ns | At least 2 million questions/s |
 | Entries in the scheduler with 1 million questions/s | - | At most two per asking actor |
 
-The third target is an estimate: two messages, two more turns of the asker's lock and one look at the clock. It is measured before the rest is built, and the design changes if it is far off.
+The third target is an estimate: two messages, two more turns of the asker's lock and one look at the clock.
+
+**Result**, on 4 virtual Xeon cores at 2.1 GHz, old and new version in turns:
+
+| Case | Result |
+| --- | --- |
+| 1,000 pairs | 1 to 2% slower with one worker. With two and four, no difference beyond the noise |
+| Idle actor with 16 bytes of state | Between 156 and 177 bytes, before and after |
+| Question and answer, 1,000 pairs | 2.0 million/s with one worker, 3.8 with two, 7 with four |
+| Entries in the scheduler | At most two, over a million questions with one that stays open |
+| Restarts, 100 senders to one receiver, spawn and stop | No difference beyond the noise of about 10% |
 
 As the correction in the design of `supervision` shows, a comparison needs the same benchmark program on both sides, and the old version against itself as a control.
+
+### 10. Found while building
+
+- **A refused question could still be reported as unanswered.** If its time limit passed after it was entered and before it was taken back, the outcome was already waiting. No ordinary test found this. `conform` did, by doing every step of the model on the real code.
+- **A silent copy.** `let k = f.view().asks` copies the whole list, and `f.view().asks[0]` does not. This made questions a quarter slower, and only a profile showed it.
+
+Nine mistakes were planted in the finished code, one at a time. The tests noticed seven. For the eighth, deadlines that pile up, a test was added. The ninth makes no difference that anybody can see: an answer that arrives in the short moment after a failure is discarded instead of returned.
 
 ## Risks / Trade-offs
 

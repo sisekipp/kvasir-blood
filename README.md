@@ -18,6 +18,8 @@ Kvasir is an actor toolkit for [Blood](https://github.com/anomalyco/blood). It t
 Blood is good at: ownership, effects and structured concurrency.
 
 - **A message is never lost in silence.** If a mailbox is full or the actor is gone, the sender gets the message back.
+- **A question always has an outcome.** An actor that asks another one is told exactly once: the answer, or that there was none in
+  time.
 - **Actors can own things.** A connection or an open file can be part of an actor or a message, and Blood's compiler refuses
   a program that forgets to release it.
 - **No actor is left behind.** A system returns when its last actor has stopped, and children always stop before their parent.
@@ -63,7 +65,7 @@ blood run kvasir.examples.account.main
 | **Són** | | |
 | [`actor-core`](openspec/changes/archive/2026-12-29-actor-core/proposal.md) | [Spawn, tell, mailboxes, life cycle](actor/README.md) | Works |
 | [`supervision`](openspec/changes/archive/2026-12-29-supervision/proposal.md) | [Restart, delays](actor/README.md#supervision), [watching other actors](actor/README.md#watching) | Works |
-| [`ask-pattern`](openspec/changes/ask-pattern/proposal.md) | Questions with a time limit | Proposed |
+| [`ask-pattern`](openspec/changes/ask-pattern/proposal.md) | [Questions with a time limit](actor/README.md#asking) | Works |
 | `testkit` | Deterministic tests for your actors | Planned |
 | **Óðrerir** | Streams, persistence | Later |
 | **Boðn** | Remoting, cluster, sharding | Later |
@@ -79,18 +81,23 @@ ping-pong. Memory is for a million idle actors with 16 bytes of state each.
 actors flood a single one, four workers are slower than one: 4.1 against 9 million messages per second. The same is true for
 an actor that starts very many children.
 
+**Questions.** One worker manages about 2 million questions with their answers per second, four workers about 7 million. Every
+question has a time limit.
+
 **Restarts.** One worker manages 2.7 million restarts per second. When 100,000 delays end at the same moment, all of these actors
 are running again after about 0.2 seconds. Supervision costs nothing measurable as long as nobody fails.
 
-The designs of [the core](openspec/changes/archive/2026-12-29-actor-core/design.md) and of
-[supervision](openspec/changes/archive/2026-12-29-supervision/design.md#9-performance) have all numbers, and [`bench`](bench/main.blood) is the program.
+The designs of [the core](openspec/changes/archive/2026-12-29-actor-core/design.md), of
+[supervision](openspec/changes/archive/2026-12-29-supervision/design.md#9-performance) and of
+[asking](openspec/changes/ask-pattern/design.md#9-performance) have all numbers, and [`bench`](bench/main.blood) is the program.
 
 ## How it is tested
 
-Blood's [`verify`](https://github.com/anomalyco/blood/tree/HEAD/pkg/verify) explores every reachable state of three models,
-up to 403,187 of them: the life cycle, the scheduler and watching. It checks the code against the first one in 82,085 steps.
+Blood's [`verify`](https://github.com/anomalyco/blood/tree/HEAD/pkg/verify) explores every reachable state of four models,
+up to 403,187 of them: the life cycle, the scheduler, watching and asking. It checks the code against the first one in 82,085
+steps, and against the last one in 62,931.
 Calls from several threads at once have to fit some order. Random trees of actors run on many seeds, on real threads and under
-fuzzing. In the core this found four mistakes that ordinary tests had missed. They are described in its design.
+fuzzing. In the core this found four mistakes that ordinary tests had missed, and one more in asking. They are described in the designs.
 
 ## What it will not do
 

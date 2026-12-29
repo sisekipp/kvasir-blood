@@ -7,7 +7,7 @@ fn ring(ops: Vec<BoxOp>) -> Vec<u64> {
     let b: Mailbox<u64> = mail_new()
     let out: Vec<u64> = []
     for o in ops {
-        match o { .Push(k) => mail_push(mut b, .Msg(k)), .Pop => out.push(match mail_pop(mut b) { .Msg(k) | .Answer(k) => k, .Empty => 999 }) }
+        match o { .Push(k) => mail_push(mut b, k), .Pop => out.push(mail_pop(mut b) ?? 999) }
         out.push(b.len.to_u64())
     }
     let _ = mail_drain(move b) { move x => out.push(x) }
@@ -40,7 +40,7 @@ fn send_and_take(sys: System<u64, u64, u64>, r: Ref<u64>, k: u64) -> bool {
     let ok = sys.tell(r, k).is_ok()
     let slots = sys.slots.view_linear()
     let got = slots[0].with { mut s => mail_pop(mut s.mail) }
-    ok && got is .Msg(x) && x == k
+    ok && got is .Some(x) && x == k
 }
 impl Protocol<u64> for u64 { fn wrap(move p: Self) -> u64 { p } }
 

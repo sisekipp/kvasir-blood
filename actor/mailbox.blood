@@ -1,12 +1,8 @@
 namespace kvasir.actor
 
-/// A place in a mailbox. An answer to a question of this actor looks like a message and takes no
-/// more room. Which question it belongs to stands in `Asks.told`, in the same order.
-priv enum Cell<M> { Empty, Msg(M), Answer(M) }
-
 /// A first-in, first-out queue that also holds `linear` messages. It allocates only to grow, and
 /// `cells` always has a power of two of places.
-priv struct Mailbox<M> { cells: Vec<Cell<M>>, head: u32, len: u32 }
+priv struct Mailbox<M> { cells: Vec<Option<M>>, head: u32, len: u32 }
 
 @inline
 priv fn mail_new<M: ?Discard + std.Portable + std.Storable>() -> Mailbox<M> {
@@ -14,20 +10,19 @@ priv fn mail_new<M: ?Discard + std.Portable + std.Storable>() -> Mailbox<M> {
 }
 
 @inline
-priv fn mail_push<M: ?Discard + std.Portable + std.Storable>(mut b: Mailbox<M>, move c: Cell<M>) {
+priv fn mail_push<M: ?Discard + std.Portable + std.Storable>(mut b: Mailbox<M>, move m: M) {
     if b.len.to_u64() == b.cells.len_linear() { mail_grow(mut b) }
     let at = (b.head.to_u64() + b.len.to_u64()) & (b.cells.len_linear() - 1)
-    let one = move c
+    let one: Option<M> = .Some(move m)
     std.mem.swap(mut b.cells[at], mut one)
-    vacant(move one)
+    gone(move one)
     b.len += 1
 }
 
-/// `Empty` if there is none.
 @inline
-priv fn mail_pop<M: ?Discard + std.Portable + std.Storable>(mut b: Mailbox<M>) -> Cell<M> {
-    if b.len == 0 { return .Empty }
-    let one: Cell<M> = .Empty
+priv fn mail_pop<M: ?Discard + std.Portable + std.Storable>(mut b: Mailbox<M>) -> Option<M> {
+    if b.len == 0 { return .None }
+    let one: Option<M> = .None
     let at = b.head.to_u64()
     std.mem.swap(mut b.cells[at], mut one)
     b.head = ((at + 1) & (b.cells.len_linear() - 1)).to_u32()
@@ -40,7 +35,7 @@ priv fn mail_pop<M: ?Discard + std.Portable + std.Storable>(mut b: Mailbox<M>) -
 priv fn mail_grow<M: ?Discard + std.Portable + std.Storable>(mut b: Mailbox<M>) {
     let old = b.cells.len_linear()
     let more = if old == 0 { 4 } else { old }
-    for _ in 0..more { b.cells.push_linear(.Empty) }
+    for _ in 0..more { b.cells.push_linear(.None) }
     for i in 0..b.head.to_u64() { b.cells.swap(i, old + i) }
 }
 
@@ -49,28 +44,29 @@ priv fn mail_grow<M: ?Discard + std.Portable + std.Storable>(mut b: Mailbox<M>) 
 priv fn gone<T: ?Discard>(move x: Option<T>) {
     match move x { .None => {}, .Some(v) => stuck(move v) }
 }
-@inline
-priv fn vacant<M: ?Discard>(move c: Cell<M>) {
-    match move c { .Empty => {}, .Msg(m) | .Answer(m) => stuck(move m) }
-}
 priv fn stuck<T: ?Discard>(move v: T) requires false { stuck(move v) }
+
+/// Takes out the messages with these numbers, counted from the oldest one, which is 0. The others
+/// stay in their order.
+priv fn mail_split<M: ?Discard + std.Portable + std.Storable>(mut b: Mailbox<M>, mut which: std.VecDeque<u64>) -> Mailbox<M> {
+    let out: Mailbox<M> = mail_new()
+    let next = which.pop_front()
+    for i in 0..b.len.to_u64() {
+        match move mail_pop(mut b) {
+            .Some(m) => if next == .Some(i) { mail_push(mut out, move m); next = which.pop_front() } else { mail_push(mut b, move m) }
+            .None => {}
+        }
+    }
+    move out
+}
 
 /// Hands over everything that is left, oldest first, and answers how many there were.
 priv fn mail_drain<M: ?Discard + std.Portable + std.Storable>(move b: Mailbox<M>, discard: (move M) -> ()) -> u64 {
     let n: u64 = 0
     while true {
-        match move mail_pop(mut b) { .Msg(m) | .Answer(m) => { discard(move m); n += 1 }, .Empty => { break } }
+        match move mail_pop(mut b) { .Some(m) => { discard(move m); n += 1 }, .None => { break } }
     }
     let Mailbox { cells, .. } = move b
-    cells.drain_with() { move c => vacant(move c) }
+    cells.drain_with() { move c => gone(move c) }
     n
-}
-
-/// Takes the answers out and leaves the messages in their order.
-priv fn mail_split<M: ?Discard + std.Portable + std.Storable>(mut b: Mailbox<M>) -> Mailbox<M> {
-    let out: Mailbox<M> = mail_new()
-    for _ in 0..b.len {
-        match move mail_pop(mut b) { .Msg(m) => mail_push(mut b, .Msg(move m)), .Answer(m) => mail_push(mut out, .Answer(move m)), .Empty => {} }
-    }
-    move out
 }

@@ -128,7 +128,9 @@ fn office_look(sys: System<u64, u64, u64>, known: Desk) -> Desk {
     slots[1].with { mut s => if s.gen == ASKER.gen && s.phase == Phase.Running && has_asks(s) {
         with_asks(mut s) { mut k =>
             for p in k.places { if p.number != 0 { let q = (p.number - 1).to_u8(); d = with_quest(d, q, Quest { open: true, ..quest(d, q) }) } }
-            let told = numbers(k.told)
+            let told: Vec<u64> = []
+            let answers = k.told.clone()
+            while answers.pop_front() is .Some(x) { told.push(x.number) }
             if told.len() > 0 { d.first = (told[0] - 1).to_u8() }
             for n in told { let q = (n - 1).to_u8(); d = with_quest(d, q, Quest { ready: 1, ..quest(d, q) }) }
             for n in numbers(k.missed) { let q = (n - 1).to_u8(); d = with_quest(d, q, Quest { ready: 2, ..quest(d, q) }) }

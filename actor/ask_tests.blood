@@ -251,7 +251,7 @@ fn ask_often(sys: System<u64, u64, u64>) -> (u64, u64, u64) needs { std.sys.Cloc
         let _ = c.ask(me, std.time.seconds(1), { move r: Reply<u64> => right.with { mut v => v.push(r) }; 0u64 })
         for r in right.into_inner() { let mine = r; let _ = c.answer(move mine, k) }
         // Its own question and the answer.
-        slots[0].with { mut s => for _ in 0..s.mail.len { if mail_pop(mut s.mail) is .Answer(_) { let _ = slot_asked(mut s) } } }
+        slots[0].with { mut s => while mail_pop(mut s.mail) is .Some(_) { let _ = slot_asked(mut s) } }
         if k % 64 == 0 {
             let n = sys.ready.alarms.with { mut h => h.len() }
             let (a, b) = slots[0].with { mut s => with_asks(mut s) { mut q => (q.limits.len(), q.places.len()) } }

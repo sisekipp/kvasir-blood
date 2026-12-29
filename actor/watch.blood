@@ -13,9 +13,9 @@ priv struct Watch {
 
 /// Lets `use` change the watches of an actor, which come into being when they are needed.
 priv fn with_watch<A: ?Discard, M: ?Discard, F: std.Portable + std.Storable, R>(mut s: Slot<A, M, F>, change: (mut Watch) -> R) -> R {
-    let f = match std.mem.take(mut s.family) { .Some(f) => move f, .None => Box.new(family_new<F>()) }
+    let f = match move std.mem.take(mut s.family) { .Some(f) => move f, .None => Box.new(family_new<F>()) }
     let all = f.view_of_mut()
-    let w = match std.mem.take(mut all[0].watch) { .Some(w) => move w, .None => Box.new(Watch { watchers: std.Set.new(), watching: std.Set.new(), gone: [] }) }
+    let w = match move std.mem.take(mut all[0].watch) { .Some(w) => move w, .None => Box.new(Watch { watchers: std.Set.new(), watching: std.Set.new(), gone: [] }) }
     let one = w.view_of_mut()
     let r = change(mut one[0])
     all[0].watch = .Some(move w)

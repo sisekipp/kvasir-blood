@@ -152,6 +152,10 @@ test "linear: every question is dealt with once, and so is every answer" (seed: 
             { move d: Deal => deal_over(move d, s) },
             { sys: System<u64, Deal, u64> =>
                 let me: Ref<Deal> = sys.root()
+                // One that is answered in time, whatever comes after it.
+                let first: Deal = .Buy { from: me, limit: 5 }
+                match move sys.tell(me, move first) { .Ok(_) => {}, .Err(no) => match move no { .Full { msg } | .Stopped { msg } => deal_over(move msg, s) } }
+                let _ = try std.tasks.sleep(std.time.millis(2))
                 for k: u64 in 0..24 {
                     let next: Deal = if (seed + k) % 5 == 4 { .Close } else { .Buy { from: me, limit: (k % 3).to_i64() } }
                     match move sys.tell(me, move next) { .Ok(_) => {}, .Err(no) => match move no { .Full { msg } | .Stopped { msg } => deal_over(move msg, s) } }

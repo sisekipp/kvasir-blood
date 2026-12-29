@@ -116,35 +116,31 @@ priv fn take_turn<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.P
     while true {
         let shutting = sys.shutting.load(.Acquire)
         // New for every message. If it lived longer, its unused bytes would be carried along.
-        let mail: Cell<M> = .Empty
+        let mail: Option<M> = .None
         let step: Step = if rare && left > 0 { .Rare } else {
             slots[place].with { mut s => gen = s.gen; slot_next(mut s, mut mine, mut mail, halt, left, shutting) }
         }
         match step {
             .Handle => {
-                let event: Event<M, F> = match move mail {
-                    .Msg(m) => .Message(move m)
-                    .Answer(m) => .Answered { ask: slots[place].with({ mut s => slot_asked(mut s) }), msg: move m }
-                    .Empty => { break }
-                }
+                let .Some(m) = move mail else { break }
                 match move mine {
                     .Some(a) => {
                         let st = move a
-                        halt = match move handle(mut st, move event, Context<A, M, F> { sys, worker: me, me: Id { slot: i, gen } }) {
+                        halt = match move handle(mut st, .Message(move m), Context<A, M, F> { sys, worker: me, me: Id { slot: i, gen } }) {
                             .Ok(n) => n == Next.Stop
                             .Err(f) => { fail_actor(sys, me, Id { slot: i, gen }, st, move f, decide, discard, now); false }
                         }
                         mine = .Some(move st)
                     }
-                    .None => { stuck(move event); mine = .None }
+                    .None => { stuck(move m); mine = .None }
                 }
                 rare = halt
                 left -= 1
             }
-            .Rest => { vacant(move mail); break }
-            .Yield => { vacant(move mail); push_actor(sys.ready, me, i); break }
+            .Rest => { gone(move mail); break }
+            .Yield => { gone(move mail); push_actor(sys.ready, me, i); break }
             .Rare => {
-                vacant(move mail)
+                gone(move mail)
                 let (after, back) = rare_step(sys, me, Id { slot: i, gen }, move mine, halt, shutting, handle, decide, renew, finish, discard, now)
                 mine = move back
                 match after {
