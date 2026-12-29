@@ -81,8 +81,8 @@ an actor that starts very many children. [The design](openspec/changes/actor-cor
 
 ## How it is tested
 
-Blood's [`verify`](https://github.com/anomalyco/blood/tree/HEAD/pkg/verify) explores every reachable state of two models, the
-life cycle and the scheduler, and checks the code against the first one in 34,216 steps. Calls from several threads at once
+Blood's [`verify`](https://github.com/anomalyco/blood/tree/HEAD/pkg/verify) explores every reachable state of three models, the
+life cycle, the delivery of messages and the scheduler, and checks the code against the first one in 34,216 steps. Calls from several threads at once
 have to fit some order. Random trees of actors run on many seeds, on real threads and under fuzzing. This found four mistakes
 that ordinary tests had missed. They are described in the design.
 

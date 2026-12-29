@@ -1,0 +1,125 @@
+/// The mailbox and its lock as a model: two senders with three messages each, one actor, and two
+/// workers that may both find it in a queue. `lifecycle_tests.blood` treats a whole turn as one step.
+/// Here every critical section and every push into a queue is a step of its own.
+namespace kvasir.actor
+
+/// What a worker is doing. `left` is what remains of the budget of two.
+@derive(Copy, Eq, Hash) enum Hand {
+    Free,
+    /// Has taken the actor out of a queue and asks for the next message.
+    Asks { left: u8 },
+    Handles { msg: u8, left: u8 },
+    /// The budget is used up, and the actor has to go back into a queue.
+    PutsBack,
+    /// Only with the planted mistake: has seen an empty mailbox and has not said so yet.
+    Leaves,
+}
+/// Messages 1 to 3 are from the first sender, and 4 to 6 from the second.
+@derive(Copy, Eq, Hash) struct Post {
+    sent0: u8 = 0, sent1: u8 = 0,
+    /// A sender has added a message and must still push the actor.
+    owes0: bool = false, owes1: bool = false,
+    a: u8 = 0, b: u8 = 0, n: u8 = 0,
+    scheduled: bool = false, queued: u8 = 0,
+    w0: Hand = Hand.Free, w1: Hand = Hand.Free,
+    /// The last message of each sender that was processed, and how many in all.
+    last0: u8 = 0, last1: u8 = 0, done: u8 = 0,
+    wrong: bool = false,
+}
+@derive(Copy, Eq, Hash) enum Deed { Send(u8), Push(u8), Work(u8) }
+@derive(Copy, Eq) enum Fault { None, AlwaysPush, LeaveLate, NewestFirst }
+/// The mailbox holds two messages.
+@derive(Copy) struct Mailman { fault: Fault = Fault.None }
+
+fn hand(p: Post, w: u8) -> Hand { if w == 0 { p.w0 } else { p.w1 } }
+fn with_hand(p: Post, w: u8, h: Hand) -> Post { if w == 0 { Post { w0: h, ..p } } else { Post { w1: h, ..p } } }
+
+fn post_send(m: Mailman, p: Post, who: u8) -> Option<Post> {
+    let sent = if who == 0 { p.sent0 } else { p.sent1 }
+    let owes = if who == 0 { p.owes0 } else { p.owes1 }
+    if owes || sent == 3 || p.n == 2 { return .None }
+    let msg = who * 3 + sent + 1
+    let wakes = !p.scheduled || m.fault == Fault.AlwaysPush
+    let q = if p.n == 0 { Post { a: msg, n: 1, ..p } } else if m.fault == Fault.NewestFirst { Post { a: msg, b: p.a, n: 2, ..p } } else { Post { b: msg, n: 2, ..p } }
+    .Some(if who == 0 { Post { sent0: sent + 1, owes0: wakes, scheduled: true, ..q } } else { Post { sent1: sent + 1, owes1: wakes, scheduled: true, ..q } })
+}
+
+fn post_work(m: Mailman, p: Post, w: u8) -> Option<Post> {
+    match hand(p, w) {
+        .Free => if p.queued == 0 { .None } else { .Some(with_hand(Post { queued: p.queued - 1, ..p }, w, .Asks { left: 2 })) }
+        .Asks { left } => {
+            if left == 0 { return .Some(with_hand(p, w, .PutsBack)) }
+            if p.n > 0 { return .Some(with_hand(Post { a: p.b, b: 0, n: p.n - 1, ..p }, w, .Handles { msg: p.a, left: left - 1 })) }
+            if m.fault == Fault.LeaveLate { return .Some(with_hand(p, w, .Leaves)) }
+            .Some(with_hand(Post { scheduled: false, ..p }, w, .Free))
+        }
+        .Handles { msg, left } => {
+            let first = msg <= 3
+            let k = if first { msg } else { msg - 3 }
+            let last = if first { p.last0 } else { p.last1 }
+            let q = Post { done: p.done + 1, wrong: p.wrong || k != last + 1, ..p }
+            .Some(with_hand(if first { Post { last0: k, ..q } } else { Post { last1: k, ..q } }, w, .Asks { left }))
+        }
+        .PutsBack => .Some(with_hand(Post { queued: p.queued + 1, ..p }, w, .Free))
+        .Leaves => .Some(with_hand(Post { scheduled: false, ..p }, w, .Free))
+    }
+}
+
+impl verify.Named<Deed> for Mailman {
+    fn action_name(_m: Self, a: Deed) -> str { match a { .Send(i) => "send $i", .Push(i) => "push $i", .Work(i) => "work $i" } }
+}
+impl verify.Model<Post, Deed> for Mailman {
+    fn init(_m: Self, mut out: Vec<Post>) { out.push(Post {}) }
+    fn actions(m: Self, p: Post, mut out: Vec<Deed>) {
+        for i: u8 in 0..2 {
+            if post_send(m, p, i) is .Some(_) { out.push(.Send(i)) }
+            if (if i == 0 { p.owes0 } else { p.owes1 }) { out.push(.Push(i)) }
+            if post_work(m, p, i) is .Some(_) { out.push(.Work(i)) }
+        }
+    }
+    fn step(m: Self, p: Post, a: Deed) -> Option<Post> {
+        match a {
+            .Send(i) => post_send(m, p, i)
+            .Push(i) => {
+                if !(if i == 0 { p.owes0 } else { p.owes1 }) { return .None }
+                .Some(if i == 0 { Post { owes0: false, queued: p.queued + 1, ..p } } else { Post { owes1: false, queued: p.queued + 1, ..p } })
+            }
+            .Work(i) => post_work(m, p, i)
+        }
+    }
+    fn check(_m: Self, p: Post, mut broken: Vec<verify.FailureId>) {
+        if p.w0 != Hand.Free && p.w1 != Hand.Free { flag(mut broken, "two_at_a_time") }
+        if p.wrong { flag(mut broken, "order_of_a_sender") }
+    }
+}
+@derive(Copy, Eq, Hash) enum Mail { Waits, Empty }
+@derive(Copy, Eq, Hash) struct Turns { who: u8 }
+impl verify.Temporal<Post, Deed, Mail, Turns> for Mailman {
+    fn holds(_m: Self, f: Mail, p: Post) -> bool { let open = p.sent0 + p.sent1 != p.done; match f { .Waits => open, .Empty => !open } }
+    /// Workers and pushes go on. Nobody has to send.
+    fn law(_m: Self, a: Deed) -> Option<Turns> { match a { .Work(i) => .Some(Turns { who: i }), .Push(i) => .Some(Turns { who: 2 + i }), .Send(_) => .None } }
+    fn law_bit(_m: Self, l: Turns) -> u8 { l.who }
+    fn properties(_m: Self, mut props: Vec<verify.Property<Mail>>, mut fair: Vec<verify.Fairness<Turns>>) {
+        props.push(.LeadsTo { trigger: .Waits, response: .Empty })
+        for i: u8 in 0..4 { fair.push(.Weak(Turns { who: i })) }
+    }
+}
+
+fn mailman(fault: Fault) -> verify.Spec<Mailman, Post, Deed, verify.Exact<Mailman, Post>> { verify.spec<Mailman, Post, Deed>(Mailman { fault }) }
+
+test "delivery: in order, one at a time, and nothing is left behind" {
+    let sp = mailman(.None)
+    let space = sp.explore(.{ name: "delivery" })
+    let _ = dbg(space.states_len())
+    sp.liveness(space, .{ name: "delivery" })
+}
+
+test "delivery: planted mistakes are caught" {
+    let late = mailman(.LeaveLate)
+    let seen = late.try_explore(.{ name: "late" })
+    verify.assert_all_break([
+        verify.breaks("an actor that is pushed although it is scheduled", mailman(.AlwaysPush).try_explore(.{ name: "plant" }).verdict, .{}),
+        verify.breaks("a mailbox that gives back the newest message", mailman(.NewestFirst).try_explore(.{ name: "plant" }).verdict, .{}),
+        verify.breaks("a worker that looks into the mailbox and leaves in two steps", late.try_liveness(seen.space, .{ name: "late" }), .{}),
+    ])
+}

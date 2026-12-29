@@ -203,6 +203,7 @@ Left out: `Unsafe` and FFI, because nothing here needs them. A `@derive` that ge
 | `ReachTracker` | Rare cases, such as "full" during a stop, really occur in the random tests |
 | Seeded VM tests, `--fuzz`, `--replay` | Many interleavings, and failures that can be repeated exactly |
 | Test layers such as `Clock.Test` and `Stdio.Capture` | Handlers with effects, without the real outside world |
+| `checks/run.sh`, `checks/docs.py` | Programs that must not compile, a trap that ends the process, and documentation that shows real code |
 | `--tsan`, `--asan`, `--release` | Real threads and optimised builds, which the VM does not cover |
 | `blood bench`, `blood profile --heap-live` | Cost per message, and nothing left on the heap after a run |
 
