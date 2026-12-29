@@ -1,0 +1,26 @@
+/// A handler reaches the outside world only through the services of the caller, so that a test can
+/// replace them. Handlers run on several threads, so the service has to be `shareable`.
+namespace kvasir.actor
+
+shareable service Rates { fn rate(currency: u64) -> u64 }
+layer FixedRates: Rates { fn rate(currency: u64) -> u64 { currency * 10 } }
+layer OtherRates: Rates { fn rate(currency: u64) -> u64 { currency * 100 } }
+
+/// Asks for one rate and stops with it as its failure, so that the caller sees the answer.
+fn ask() -> Exit<u64> needs { std.tasks.Tasks, Rates } {
+    let out = run_beside<u8, u64, u64>(0u8, .{ workers: 2 },
+        { (mut _a: u8, move e: Event<u64, u64>, _c: Context<u8, u64, u64>) -> Result<Next, u64> =>
+            match e { .Message(k) => .Err(Rates.rate(k)), _ => .Ok(.Continue) } },
+        { (move _a: u8, _x: Exit<u64>) -> Result<(), u64> => .Ok(()) },
+        { move _m: u64 => () },
+        { sys: System<u8, u64, u64> => { let r: Ref<u64> = sys.root(); let _ = sys.tell(r, 7u64) } })
+    out.exit
+}
+
+test "services: the handler uses those of the caller" (seed: u64) {
+    let _ = seed
+    let a = provide { std.tasks.Tasks.Deterministic, FixedRates } { ask() }
+    let b = provide { std.tasks.Tasks.Deterministic, OtherRates } { ask() }
+    assert a == Exit.Failed(70)
+    assert b == Exit.Failed(700)
+}

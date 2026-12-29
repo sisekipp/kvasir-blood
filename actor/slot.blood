@@ -172,18 +172,16 @@ priv fn slot_halt<A: ?Discard, M: ?Discard, F>(mut s: Slot<A, M, F>, shutdown: b
     slot_schedule(mut s)
 }
 
-/// Adds the child in place `kid` unless the actor is stopping.
+/// Adds the child in place `kid`.
 priv fn slot_adopt<A: ?Discard, M: ?Discard, F: std.Portable + std.Storable>(
     mut s: Slot<A, M, F>, kid: u32, rank: [std.sync.Atomic<u32>],
-) -> bool {
-    if s.phase != Phase.Running { return false }
+) {
     let fam = std.mem.take(mut s.family)
     let f = match move fam { .Some(f) => move f, .None => Box.new(Family<F> { kids: [], ended: [] }) }
     let all = f.view_of_mut()
     rank[kid.to_u64()].store(all[0].kids.len().to_u32(), .Relaxed)
     all[0].kids.push(kid)
     s.family = .Some(move f)
-    true
 }
 
 /// Removes the ended child `note.child` and keeps the news for the handler.

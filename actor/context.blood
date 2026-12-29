@@ -23,29 +23,33 @@ pub fn Context.spawn<A: ?Discard + std.Portable + std.Storable, M: ?Discard + st
 ) -> Result<Ref<P>, SpawnRefused<A>> {
     let sys = c.sys
     let slots = sys.slots.view_linear()
-    let got = sys.free.with { mut v => (try v.pop()).ok() }
-    let .Some(k) = got else { return .Err(.LimitReached { state: move state }) }
-    let place = k.to_u64()
-    let parent = c.me.slot
-    let gen = slots[place].with { mut s => slot_settle(mut s, parent, move state) }
     let rank = sys.rank.view_linear()
-    let linked = slots[c.me.slot.to_u64()].with { mut p => slot_adopt(mut p, k, rank) }
-    if linked {
-        push_actor(sys.ready, c.worker, k)
-        return .Ok(Ref { to: Id { slot: k, gen } })
+    // Under the parent's lock, so that a refused spawn never holds a place that somebody else could
+    // have used. Nobody but this handler can reach the child before `spawn` returns.
+    let got = slots[c.me.slot.to_u64()].with { mut p => adopt_free(mut p, sys.free, rank) }
+    match got {
+        .Place(k) => {
+            let parent = c.me.slot
+            let gen = slots[k.to_u64()].with { mut s => slot_settle(mut s, parent, move state) }
+            push_actor(sys.ready, c.worker, k)
+            .Ok(Ref { to: Id { slot: k, gen } })
+        }
+        .NoPlace => .Err(.LimitReached { state: move state })
+        .Stops => .Err(.Stopping { state: move state })
     }
-    // The parent was told to stop in the meantime. Nobody has seen the new actor yet.
-    let back = slots[place].with { mut s =>
-        s.phase = .Free
-        s.scheduled = false
-        let out: Option<A> = .None
-        std.mem.swap(mut s.state, mut out)
-        move out
-    }
-    sys.free.with { mut v => v.push(k) }
-    match move back { .Some(a) => .Err(.Stopping { state: move a }), .None => stuck_spawn() }
 }
-priv fn stuck_spawn<A: ?Discard, P: ?Discard>() -> Result<Ref<P>, SpawnRefused<A>> requires false { stuck_spawn() }
+
+@derive(Copy) priv enum Adopted { Place(u32), NoPlace, Stops }
+
+priv fn adopt_free<A: ?Discard, M: ?Discard, F: std.Portable + std.Storable>(
+    mut p: Slot<A, M, F>, free: Mutex<Vec<u32>>, rank: [std.sync.Atomic<u32>],
+) -> Adopted {
+    if p.phase != Phase.Running { return .Stops }
+    let got = free.with { mut v => (try v.pop()).ok() }
+    let .Some(k) = got else { return .NoPlace }
+    slot_adopt(mut p, k, rank)
+    .Place(k)
+}
 
 /// Asks a child to stop. It finishes the message it is processing, and its own children end before
 /// it. Does nothing if `child` has already ended.

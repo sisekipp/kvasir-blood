@@ -99,3 +99,18 @@ test "random trees keep every promise" (seed: u64, mut t: std.Tape) {
     let _ = seed
     assert bad.unwrap_or("fine") == "fine"
 }
+
+test "random trees reach the rare situations" {
+    let rt = verify.ReachTracker.new()
+    verify.property(.{ name: "trees", trials: 150 }) { mut t =>
+        let told = Told { full: false, failed_while_stopping: false, reused: false, dropped: false, limit: false }
+        let bad = provide { std.tasks.Tasks.Deterministic } { run_tree(mut t, mut told) }
+        let _ = rt.sometimes("a mailbox was full", told.full)
+        let _ = rt.sometimes("an actor failed during a stop", told.failed_while_stopping)
+        let _ = rt.sometimes("a place was used again", told.reused)
+        let _ = rt.sometimes("a message was discarded", told.dropped)
+        let _ = rt.sometimes("there was no place left", told.limit)
+        bad is .None
+    }
+    rt.assert_all()
+}
