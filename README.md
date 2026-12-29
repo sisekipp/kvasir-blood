@@ -1,8 +1,9 @@
 <div align="center">
 
-<img src="docs/assets/kvasir.svg" alt="Kvasir" width="380">
-
-**Actors for Blood. One blood, many vessels.**
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-dark.svg">
+  <img src="docs/assets/banner-light.svg" alt="Kvasir. Actors for the Blood language. One blood, many vessels." width="860">
+</picture>
 
 [Plan](#the-plan) · [How fast](#how-fast) · [Design](openspec/changes/actor-core/design.md) · [Working on it](#working-on-it)
 
