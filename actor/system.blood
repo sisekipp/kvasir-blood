@@ -205,7 +205,9 @@ pub fn System.root<A: ?Discard, M: ?Discard, F, P: ?Discard>(sys: System<A, M, F
 pub fn System.shutdown<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(
     sys: System<A, M, F>,
 ) {
-    if sys.shutting.swap(true, .AcqRel) { return }
+    sys.shutting.store(true, .Release)
+    // Also if somebody else was first, who may not have got to the root yet. When any call returns,
+    // the root accepts nothing more.
     let v = sys.slots.view_linear()
     let wake = v[0].with { mut s => if s.gen == ROOT.gen { slot_halt(mut s, true) } else { false } }
     if wake { push_actor(sys.ready, sys.config.workers, ROOT.slot) }
