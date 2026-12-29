@@ -1,7 +1,7 @@
 # kvasir.actor
 
 Actors for [Blood](https://github.com/anomalyco/blood): each one owns a state, takes one message at a time, and ends before
-its parent does. This is the guide. [The design](../openspec/changes/actor-core/design.md) explains why it is built this way.
+its parent does. This is the guide. [The design](../openspec/changes/archive/2026-12-29-actor-core/design.md) explains why it is built this way.
 
 [An actor](#an-actor) · [Several kinds](#several-kinds-of-actors) · [Sending](#sending) · [Life cycle](#life-cycle) ·
 [Failures](#failures-and-traps) · [Beside other work](#beside-other-work) · [Limits](#limits) · [Testing](#testing)

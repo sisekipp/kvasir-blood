@@ -5,7 +5,7 @@
   <img src="docs/assets/banner-light.svg" alt="Kvasir. Actors for the Blood language. One blood, many vessels." width="860">
 </picture>
 
-[Guide](actor/README.md) · [Plan](#the-plan) · [How fast](#how-fast) · [Design](openspec/changes/actor-core/design.md) · [Working on it](#working-on-it)
+[Guide](actor/README.md) · [Plan](#the-plan) · [How fast](#how-fast) · [Design](openspec/changes/archive/2026-12-29-actor-core/design.md) · [Working on it](#working-on-it)
 
 </div>
 
@@ -60,8 +60,8 @@ blood run kvasir.examples.account.main
 | | What | State |
 |---|---|---|
 | **Són** | | |
-| [`actor-core`](openspec/changes/actor-core/proposal.md) | [Spawn, tell, mailboxes, life cycle](actor/README.md) | Works |
-| `supervision` | Restart, escalation | Next |
+| [`actor-core`](openspec/changes/archive/2026-12-29-actor-core/proposal.md) | [Spawn, tell, mailboxes, life cycle](actor/README.md) | Works |
+| [`supervision`](openspec/changes/supervision/proposal.md) | Restart, delays, watching other actors | Proposed |
 | `ask-pattern` | Questions with a time limit | Planned |
 | `testkit` | Deterministic tests for your actors | Planned |
 | **Óðrerir** | Streams, persistence | Later |
@@ -76,7 +76,7 @@ ping-pong. Memory is for a million idle actors with 16 bytes of state each.
 
 **What the chart leaves out.** After its first message an actor takes about 300 bytes, against 844 in Pekko. When a hundred
 actors flood a single one, four workers are slower than one: 3.8 against 9.5 million messages per second. The same is true for
-an actor that starts very many children. [The design](openspec/changes/actor-core/design.md) has all numbers, and
+an actor that starts very many children. [The design](openspec/changes/archive/2026-12-29-actor-core/design.md) has all numbers, and
 [`bench`](bench/main.blood) the program.
 
 ## How it is tested
@@ -109,7 +109,7 @@ Every change starts as a plan, with [OpenSpec](https://github.com/Fission-AI/Ope
 ```sh
 npm install -g @fission-ai/openspec
 openspec list                                   # the changes in progress
-openspec show actor-core                        # one of them
+openspec show supervision                       # one of them
 openspec validate --all --strict
 ```
 
