@@ -3,7 +3,7 @@
 Actors for [Blood](https://github.com/anomalyco/blood): each one owns a state, takes one message at a time, and ends before
 its parent does. This is the guide. The designs of [the core](../openspec/changes/archive/2026-12-29-actor-core/design.md), of
 [supervision](../openspec/changes/archive/2026-12-29-supervision/design.md) and of [asking](../openspec/changes/archive/2026-12-29-ask-pattern/design.md) and of
-[timers](../openspec/changes/timers/design.md) explain why it is built this way.
+[timers](../openspec/changes/archive/2026-12-29-timers/design.md) explain why it is built this way.
 
 [An actor](#an-actor) · [Several kinds](#several-kinds-of-actors) · [Sending](#sending) · [Life cycle](#life-cycle) ·
 [Asking](#asking) · [Timers](#timers) · [Failures](#failures-and-traps) · [Supervision](#supervision) · [Watching](#watching) · [Beside other work](#beside-other-work) · [Limits](#limits) · [Testing](#testing)
