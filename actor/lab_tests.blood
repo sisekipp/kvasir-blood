@@ -2,6 +2,7 @@
 /// happens is written to a log.
 namespace kvasir.actor
 
+@derive(Show)
 enum Do {
     Note(u64),
     /// Several steps in one message.

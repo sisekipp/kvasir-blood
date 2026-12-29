@@ -1,0 +1,158 @@
+/// Ties the code to the model of `lifecycle_tests.blood`: every action the model can take in every
+/// state is replayed on a real `System`, and both must agree on the state afterwards.
+namespace kvasir.actor
+
+impl Protocol<Cmd> for Cmd { fn wrap(move p: Self) -> Cmd { p } }
+
+/// The actor remembers its child until it is told that it has ended.
+@derive(Copy) struct Link { kid: Option<Id> }
+
+struct Tally { told: std.sync.Atomic<u64>, done: std.sync.Atomic<u64>, dropped: std.sync.Atomic<u64>, born: [std.sync.Atomic<u64>; 3], heard: [std.sync.Atomic<u64>; 3] }
+fn zero() -> std.sync.Atomic<u64> { std.sync.Atomic.new(0u64) }
+fn bump(a: std.sync.Atomic<u64>) { let _ = a.fetch_add(1, .AcqRel) }
+fn read(a: std.sync.Atomic<u64>) -> u8 { a.load(.Acquire).to_u8() }
+
+/// The system lives outside of what `verify` holds, because it must not be dropped.
+struct Bench { sys: Mutex<Vec<System<Link, Cmd, u64>>>, tally: Tally }
+struct Real { bench: view Bench }
+
+fn bench_new() -> Bench {
+    Bench { sys: Mutex.new(first_system()), tally: Tally { told: zero(), done: zero(), dropped: zero(), born: [zero(), zero(), zero()], heard: [zero(), zero(), zero()] } }
+}
+fn first_system() -> Vec<System<Link, Cmd, u64>> {
+    let v: Vec<System<Link, Cmd, u64>> = Vec.new_linear()
+    v.push_linear(system_new<Link, Cmd, u64>(Link { kid: .None }, .{ workers: 1, max_actors: 3, mailbox: 2, budget: 1 }))
+    v
+}
+fn bench_reset(b: Bench) {
+    let old = b.sys.with { mut s => std.mem.replace(mut s, first_system()) }
+    old.drain_with() { move s => scrap(move s) }
+    for c in [0u64, 1, 2] { b.tally.born[c].store(0, .Release); b.tally.heard[c].store(0, .Release) }
+    b.tally.told.store(0, .Release)
+    b.tally.done.store(0, .Release)
+    b.tally.dropped.store(0, .Release)
+}
+fn bench_close(move b: Bench) {
+    let Bench { sys, .. } = move b
+    sys.into_inner().drain_with() { move s => scrap(move s) }
+}
+
+fn react(mut a: Link, e: Event<Cmd, u64>, c: Context<Link, Cmd, u64>, t: Tally) -> Result<Next, u64> {
+    let me = c.id().slot.to_u64()
+    match e {
+        .Started => {}
+        .ChildEnded { child, .. } => { bump(t.heard[me]); if a.kid is .Some(k) && k == child { a.kid = .None } }
+        .Message(m) => {
+            bump(t.done)
+            match m {
+                .Nop => {}
+                .Spawn => if me < 2 && a.kid is .None {
+                    let got: Result<Ref<Cmd>, SpawnRefused<Link>> = c.spawn(Link { kid: .None })
+                    if got is .Ok(r) { a.kid = .Some(r.id()); bump(t.born[me]) }
+                }
+                .StopKid => if a.kid is .Some(k) { let _ = c.stop(k) }
+                .Halt => { return .Ok(.Stop) }
+                .Fail => { return .Err(1) }
+            }
+        }
+    }
+    .Ok(.Continue)
+}
+
+fn end_of(x: Exit<u64>) -> End { match x { .Stopped => .Stopped, .Failed(_) => .Failed, .Shutdown => .Shutdown } }
+
+fn unit_of(s: Slot<Link, Cmd, u64>) -> Unit {
+    if s.phase == Phase.Free { return Unit {} }
+    let u = Unit {
+        life: match s.phase { .Free => Life.Free, .Running => Life.Running, .Stopping => Life.Stopping, .Closed => Life.Closed },
+        started: s.started, scheduled: s.scheduled, n: s.mail.len.to_u8(),
+    }
+    if s.phase != Phase.Running { u.end = if s.failure is .Some(_) { .Failed } else if s.shutdown { .Shutdown } else { .Stopped } }
+    let room = s.mail.cells.len()
+    if u.n > 0 && s.mail.cells[s.mail.head.to_u64()] is .Some(c) { u.a = c }
+    if u.n > 1 && s.mail.cells[(s.mail.head.to_u64() + 1) % room] is .Some(c) { u.b = c }
+    if s.family is .Some(f) { let notes = f.view().ended; if notes.len() > 0 { u.note = end_of(notes[0].exit) } }
+    u
+}
+
+/// Takes the actor out of the queues. It must be there exactly once.
+fn dequeue(sys: System<Link, Cmd, u64>, i: u32) -> bool {
+    let q = sys.ready.queues.view_linear()
+    let found: u64 = 0
+    for k in 0..q.len() {
+        q[k].value.with { mut d =>
+            for _ in 0..d.len() { if d.pop_front() is .Some(j) { if j == i { found += 1 } else { d.push_back(j) } } }
+        }
+    }
+    found == 1
+}
+
+impl verify.Sut<World, Act> for Real {
+    fn reset(mut r: Self) { bench_reset(r.bench) }
+    fn apply(mut r: Self, a: Act) fails { verify.Refused } {
+        let b = r.bench
+        let ok = b.sys.with { mut x => enact_in(x, b.tally, a) }
+        if !ok { fail verify.Refused {} }
+    }
+    fn observe(r: Self) -> World {
+        let b = r.bench
+        let w = b.sys.with { mut x => world_in(x) }
+        World {
+            told: read(b.tally.told), done: read(b.tally.done), dropped: read(b.tally.dropped),
+            born1: read(b.tally.born[0]), born2: read(b.tally.born[1]), heard1: read(b.tally.heard[0]), heard2: read(b.tally.heard[1]), ..w
+        }
+    }
+}
+
+fn enact_in(x: Vec<System<Link, Cmd, u64>>, t: Tally, a: Act) -> bool { let v = x.view_linear(); enact(v[0], t, a) }
+fn world_in(x: Vec<System<Link, Cmd, u64>>) -> World { let v = x.view_linear(); world_of(v[0]) }
+
+fn world_of(sys: System<Link, Cmd, u64>) -> World {
+    let w = World { u0: Unit {} }
+    let v = sys.slots.view_linear()
+    for i: u8 in 0..3 { w = with_unit(w, i, v[i.to_u64()].with { mut s => unit_of(s) }) }
+    let end = sys.result.with { mut x => if x is .Some(e) { end_of(e) } else { End.None } }
+    World { shutting: sys.shutting.load(.Acquire), end, ..w }
+}
+
+fn enact(sys: System<Link, Cmd, u64>, t: Tally, a: Act) -> bool {
+    let v = sys.slots.view_linear()
+    match a {
+        .Tell { to, cmd } => {
+            let gen = v[to.to_u64()].with { mut s => s.gen }
+            let ok = sys.tell(Ref<Cmd> { to: Id { slot: to.to_u32(), gen } }, cmd).is_ok()
+            if ok { bump(t.told) }
+            ok
+        }
+        .TellOld(i) => sys.tell(Ref<Cmd> { to: Id { slot: i.to_u32(), gen: 1 } }, Cmd.Nop).is_ok()
+        .Shutdown => { sys.shutdown(); true }
+        .Turn(i) => {
+            if !dequeue(sys, i.to_u32()) { return false }
+            take_turn(sys, 0, i.to_u32(),
+                { (mut l: Link, move e: Event<Cmd, u64>, c: Context<Link, Cmd, u64>) -> Result<Next, u64> => react(mut l, e, c, t) },
+                { (move _l: Link, _x: Exit<u64>) -> Result<(), u64> => .Ok(()) },
+                { move _m: Cmd => bump(t.dropped) })
+            true
+        }
+    }
+}
+
+test "lifecycle: the code follows the model in every step" {
+    let m = Tree { tells: 4 }
+    let sp = spec_of(m)
+    let space = sp.explore(.{ name: "conform" })
+    let _ = dbg((space.states_len(), space.generated_edges()))
+    let b = bench_new()
+    let r = Real { bench: b }
+    sp.conform(space, mut r, .{ name: "conform" })
+    bench_close(move b)
+}
+
+test "lifecycle: a model that differs from the code is noticed" {
+    let good = spec_of(Tree { tells: 2, restart: true })
+    let space = good.explore(.{ name: "differs" })
+    let b = bench_new()
+    let r = Real { bench: b }
+    verify.assert_all_break([verify.breaks("restarts, which the code does not have yet", good.try_conform(space, mut r, .{ name: "differs" }), .{})])
+    bench_close(move b)
+}
