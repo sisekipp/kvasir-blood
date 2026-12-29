@@ -69,8 +69,10 @@ blood run kvasir.examples.account.main
 | [`supervision`](openspec/changes/archive/2026-12-29-supervision/proposal.md) | [Restart, delays](actor/README.md#supervision), [watching other actors](actor/README.md#watching) | Works |
 | [`ask-pattern`](openspec/changes/archive/2026-12-29-ask-pattern/proposal.md) | [Questions with a time limit](actor/README.md#asking) | Works |
 | [`testkit`](openspec/changes/archive/2026-12-29-testkit/proposal.md) | [Tests that run your actors by hand, or in every order](actor/README.md#testing) | Works |
-| [`timers`](openspec/changes/timers/proposal.md) | [An actor can wake itself up](actor/README.md#timers), once or regularly | Works |
-| **Óðrerir** | Streams, persistence | Later |
+| [`timers`](openspec/changes/archive/2026-12-29-timers/proposal.md) | [An actor can wake itself up](actor/README.md#timers), once or regularly | Works |
+| **Óðrerir** | | |
+| [`streams`](openspec/changes/streams/proposal.md) | Many elements from actor to actor, at the pace of the slower one | Planned |
+| `persistence` | State that survives the end of the program | Later |
 | **Boðn** | Remoting, cluster, sharding | Later |
 
 ## How fast
@@ -96,7 +98,7 @@ are running again after about 0.2 seconds. Supervision costs nothing measurable 
 The designs of [the core](openspec/changes/archive/2026-12-29-actor-core/design.md), of
 [supervision](openspec/changes/archive/2026-12-29-supervision/design.md#9-performance), of
 [asking](openspec/changes/archive/2026-12-29-ask-pattern/design.md#9-performance) and of
-[timers](openspec/changes/timers/design.md#9-performance) have all numbers, and [`bench`](bench/main.blood) is the program.
+[timers](openspec/changes/archive/2026-12-29-timers/design.md#9-performance) have all numbers, and [`bench`](bench/main.blood) is the program.
 
 ## How it is tested
 
