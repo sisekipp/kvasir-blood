@@ -49,7 +49,7 @@ The programs did not cover the implementation of subtree stops, child notificati
 
 When a handler wakes another actor, that actor goes to the end of the running worker's own queue. A shared queue takes messages from outside, the overflow of long local queues, and work for workers that are waiting. Every 61st turn a worker looks at the shared queue first, so that nothing starves there.
 
-Measured on 4 virtual Xeon cores at 2.1 GHz with `--opt 3`; two further runs of the 4-worker cases differed by at most 15%:
+Measured on 4 virtual Xeon cores at 2.1 GHz with `--opt 3`; two further runs of the 4-worker cases differed by at most 20%:
 
 | Messages per second | 1 worker | 4 workers |
 | --- | --- | --- |
