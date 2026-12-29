@@ -31,7 +31,7 @@ context: |
   Working assumptions, not confirmed decisions:
   - Phase 1: typed actors, mailboxes, supervision, timers, testkit.
     Phase 2: streams, persistence. Phase 3: remoting, cluster, sharding.
-  - Planned order in phase 1: actor-core, supervision, ask-pattern, testkit.
+  - Planned order in phase 1: actor-core, supervision, ask-pattern, testkit, timers.
 
 rules:
   proposal:
