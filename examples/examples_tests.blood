@@ -30,3 +30,25 @@ test "the time limit ends it, and the count so far is kept" (seed: u64) {
     let _ = seed
     assert provide { std.tasks.Tasks.Deterministic } { count(["one"], std.time.millis(500)) } == 3
 }
+
+namespace kvasir.examples.link
+
+// Virtual time starts at zero, so every line has an exact time.
+test "a lost connection comes back, and the lines that wait are sent then" (seed: u64) {
+    let _ = seed
+    let s = seen_new(0)
+    let out = provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, Pretended(s, 2) } { relay(5, std.time.seconds(1)) }
+    // Lost at 100 ms, then pauses of 100, 200 and 400 ms. The old connection is closed first.
+    assert seen_end(move s) == ["0 ms: open 1", "0 ms: line 0", "50 ms: line 1", "100 ms: lost", "100 ms: close 1",
+        "200 ms: unreachable", "400 ms: unreachable", "800 ms: open 4", "800 ms: line 3", "800 ms: line 4", "1250 ms: close 4"]
+    assert out.exit is .Shutdown && out.restarts == 3
+}
+test "a server that stays away ends the link, and then the hub" (seed: u64) {
+    let _ = seed
+    let s = seen_new(0)
+    let out = provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, Pretended(s, 100) } { relay(5, std.time.seconds(60)) }
+    let seen = seen_end(move s)
+    assert out.exit == kvasir.actor.Exit.Failed(Failure.NoLink) && out.restarts == 5
+    // Five pauses, the last one of 1,600 ms, make 3.1 seconds.
+    assert seen[seen.len() - 1] == "3200 ms: unreachable"
+}

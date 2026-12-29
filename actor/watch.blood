@@ -49,7 +49,7 @@ priv fn slot_hear<A: ?Discard, M: ?Discard, F: std.Portable + std.Storable>(mut 
     if s.gen != watcher.gen || s.phase != Phase.Running || !has_watch(s) { return false }
     let new = with_watch(mut s) { mut w => if w.watching.remove(id) { w.gone.push(id); true } else { false } }
     if !new { return false }
-    s.news = true
+    if s.todo == Todo.Nothing { s.todo = .News }
     slot_schedule(mut s)
 }
 

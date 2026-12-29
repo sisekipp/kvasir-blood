@@ -48,11 +48,20 @@ priv struct Slot<A, M, F> {
     gen: u32,
     parent: u32,
     phase: Phase,
-    started: bool,
+    todo: Todo,
     scheduled: bool,
     shutdown: bool,
+}
+
+/// What an actor has to do before its next message. It takes one byte, and with it the four small
+/// fields of a slot are moved at once. A fifth one made every message measurably slower.
+@derive(Copy, Eq)
+priv enum Todo {
+    Nothing,
+    /// The handler has not seen `Started`. There may be news as well.
+    Start,
     /// A child or a watched actor has ended, and the handler may not know yet.
-    news: bool,
+    News,
 }
 
 /// No parent.
@@ -102,7 +111,7 @@ priv fn slot_next<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.P
         std.mem.swap(mut s.state, mut mine)
         return .Yield
     }
-    if !s.started || s.news || s.phase != Phase.Running { return .Rare }
+    if s.todo != Todo.Nothing || s.phase != Phase.Running { return .Rare }
     match move mail_pop(mut s.mail) {
         .Some(m) => {
             let one: Option<M> = .Some(move m)
@@ -122,8 +131,8 @@ priv fn slot_rare<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.P
     if mine is .None { std.mem.swap(mut s.state, mut mine) }
     if halt { slot_stop(mut s, false) }
     if shutting { slot_stop(mut s, true) }
-    if !s.started {
-        s.started = true
+    if s.todo == Todo.Start {
+        s.todo = if s.family is .Some(_) { .News } else { .Nothing }
         return (.Handle(.Started), move mine)
     }
     if s.phase == Phase.Restarting {
@@ -136,7 +145,7 @@ priv fn slot_rare<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.P
         return (.Handle(.ChildEnded { child, exit }), move mine)
     }
     if slot_news(mut s) is .Some(id) { return (.Handle(.WatchedEnded { id }), move mine) }
-    s.news = false
+    s.todo = .Nothing
     match s.phase {
         .Running => match move mail_pop(mut s.mail) {
             .Some(m) => (.Handle(.Message(move m)), move mine)
@@ -251,7 +260,7 @@ priv fn slot_renew<A: ?Discard + std.Portable + std.Storable, M: ?Discard, F: st
 
 priv fn slot_restart<A: ?Discard, M: ?Discard, F: std.Portable + std.Storable>(mut s: Slot<A, M, F>, now: u64) {
     s.phase = .Running
-    s.started = false
+    s.todo = .Start
     s.scheduled = true
     let b = trouble_of(mut s)
     let all = b.view_of_mut()
@@ -356,7 +365,7 @@ priv fn slot_bereave<A: ?Discard, M: ?Discard, F: std.Portable + std.Storable>(
     if r < all[0].kids.len() { rank[all[0].kids[r].to_u64()].store(r.to_u32(), .Relaxed) }
     all[0].ended.push(move note)
     s.family = .Some(move f)
-    s.news = true
+    if s.todo == Todo.Nothing { s.todo = .News }
     slot_schedule(mut s)
 }
 
@@ -367,9 +376,8 @@ priv fn slot_settle<A: ?Discard + std.Storable, M: ?Discard, F>(mut s: Slot<A, M
     gone(move full)
     s.parent = parent
     s.phase = .Running
-    s.started = false
+    s.todo = .Start
     s.shutdown = false
-    s.news = false
     s.scheduled = true
     s.gen
 }

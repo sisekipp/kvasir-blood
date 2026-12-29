@@ -28,13 +28,13 @@ priv fn system_new<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.
     let free: Vec<u32> = Vec.with_capacity(config.max_actors)
     slots.push_linear(Mutex.new(Slot<A, M, F> {
         state: .Some(move root), mail: mail_new(), family: .None, trouble: .None,
-        gen: ROOT.gen, parent: NOBODY, phase: .Running, started: false, scheduled: true, shutdown: false, news: false,
+        gen: ROOT.gen, parent: NOBODY, phase: .Running, todo: .Start, scheduled: true, shutdown: false,
     }))
     rank.push_linear(std.sync.Atomic.new(0u32))
     for _ in 1..config.max_actors {
         slots.push_linear(Mutex.new(Slot<A, M, F> {
             state: .None, mail: mail_new(), family: .None, trouble: .None,
-            gen: 1, parent: NOBODY, phase: .Free, started: false, scheduled: false, shutdown: false, news: false,
+            gen: 1, parent: NOBODY, phase: .Free, todo: .Start, scheduled: false, shutdown: false,
         }))
         rank.push_linear(std.sync.Atomic.new(0u32))
     }
