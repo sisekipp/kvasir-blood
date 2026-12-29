@@ -1,0 +1,274 @@
+namespace kvasir.actor
+
+/// The actors of an application, for tests: the closures of `run_supervised` as a value. Implement
+/// it once and let every function call the one that the program uses.
+///
+/// Traits are pure in Blood, so `handle` provides the services that a handler needs by itself, for
+/// example `provide { RehearsalClock(now), std.sys.MemFs } { handle(mut a, move e, c) }`.
+pub trait App<A: ?Discard, M: ?Discard, F> {
+    /// `now` is the time of the rehearsal in nanoseconds.
+    fn handle(app: Self, now: u64, mut a: A, move e: Event<M, F>, c: Context<A, M, F>) -> Result<Next, F> from {};
+    /// What happens after a failure. If it is left out, the actor ends.
+    fn decide(_app: Self, _a: A, _f: F, _past: Past) -> Directive from {} { .Stop }
+    fn renew(app: Self, move a: A) -> A from {};
+    fn finish(app: Self, move a: A, exit: Exit<F>) -> Result<(), F> from {};
+    fn discard(app: Self, move m: M);
+}
+
+/// Shows the time `at`, in nanoseconds. It stands still while an actor handles an event, so `sleep`
+/// does nothing.
+pub layer RehearsalClock(at: u64): std.sys.Clock {
+    fn now() -> u64 { at }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: std.num.min<u64>(at, std.i64.MAX.to_u64()).to_i64() } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 { 0 }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+/// A system of actors that a test runs by hand, in its own thread and with its own time. Nothing
+/// happens between two calls. The test is an actor itself, the root, and can play others.
+pub struct Rehearsal<T, A, M, F> {
+    priv sys: System<A, M, F>,
+    priv app: T,
+    /// Those who have something to do, the one that waits longest first.
+    priv ready: Mutex<Vec<u32>>,
+    /// The actors that the test plays, besides the root. They are never in a queue, because they
+    /// count as scheduled all the time.
+    priv parts: Mutex<Vec<Id>>,
+    priv time: std.sync.Atomic<u64>,
+}
+
+/// After this many turns without a rest, `settle` gives up.
+priv const RUNAWAY: u64 = 1_000_000
+
+/// Begins a rehearsal without any actors. The number of workers and the budget in `config` do not
+/// matter: there is one worker, and each turn is one event.
+pub fn Rehearsal.open<T: App<A, M, F>, A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(move app: T, config: Config) -> Rehearsal<T, A, M, F> {
+    let sys = system_played<A, M, F>(Config { workers: 1, budget: 1, ..config })
+    Rehearsal<T, A, M, F> { sys, app: move app, ready: Mutex.new([]), parts: Mutex.new([]), time: std.sync.Atomic.new(0u64) }
+}
+
+/// Shuts the system down. Every state goes to `finish`, and every message that is left to `discard`.
+pub fn Rehearsal.close<T: App<A, M, F>, A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(move r: Rehearsal<T, A, M, F>) {
+    r.sys.shutdown()
+    r.settle()
+    let Rehearsal { sys, ready, parts, .. } = move r
+    let _ = ready.into_inner()
+    let _ = parts.into_inner()
+    let _ = system_close(move sys)
+}
+
+/// What the test can do as the root: everything that a handler can. For questions use
+/// `Rehearsal.ask`, which knows the time.
+pub fn Rehearsal.me<T, A: ?Discard, M: ?Discard, F>(r: Rehearsal<T, A, M, F>) -> Context<A, M, F> { Context<A, M, F> { sys: r.sys, worker: 0, me: ROOT } }
+
+/// Starts an actor as a child of the test. Traps if the system is full or was shut down; use
+/// `me().spawn` to look at that.
+pub fn Rehearsal.start<T, A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable, P: ?Discard + std.Portable + std.Storable + Protocol<M>>(r: Rehearsal<T, A, M, F>, move state: A) -> Ref<P> {
+    let me = r.me()
+    let got: Result<Ref<P>, SpawnRefused<A>> = me.spawn(move state)
+    match move got { .Ok(x) => x, .Err(e) => { stuck(move e); me.self_ref() } }
+}
+
+/// One more actor that the test plays, as a child of the root. It is told things apart from the
+/// others, with `next_of`. Traps if the system is full or was shut down.
+pub fn Rehearsal.part<T, A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(r: Rehearsal<T, A, M, F>) -> Context<A, M, F> {
+    let v = r.sys.slots.view_linear()
+    let k = match v[0].with({ mut p => adopt_free(mut p, r.sys.free, r.sys.rank.view_linear()) }) { .Place(k) => k, .NoPlace | .Stops => { stuck(false); 0 } }
+    let gen = v[k.to_u64()].with { mut s => s.parent = ROOT.slot; s.phase = .Running; s.todo = .Nothing; s.shutdown = false; s.scheduled = true; s.gen }
+    let me = Id { slot: k, gen }
+    r.parts.with { mut p => p.push(me) }
+    Context<A, M, F> { sys: r.sys, worker: 0, me }
+}
+
+/// Ends a part, as if it had stopped itself. Its children end with it at the next turns.
+pub fn Rehearsal.leave<T: App<A, M, F>, A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(r: Rehearsal<T, A, M, F>, part: Context<A, M, F>) {
+    let _ = r.me().stop(part.id())
+    r.tend()
+}
+
+/// The next event for the test as the root. `None` means that there is certainly none.
+pub fn Rehearsal.next<T: App<A, M, F>, A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(r: Rehearsal<T, A, M, F>) -> Option<Event<M, F>> { r.next_of(r.me()) }
+
+/// The next event for a part. It is not told `Started`.
+pub fn Rehearsal.next_of<T: App<A, M, F>, A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(r: Rehearsal<T, A, M, F>, part: Context<A, M, F>) -> Option<Event<M, F>> {
+    r.tend()
+    let v = r.sys.slots.view_linear()
+    let place = part.me.slot.to_u64()
+    if v[place].with({ mut s => s.gen != part.me.gen }) { return .None }
+    let (chore, none) = v[place].with { mut s => let x = slot_rare(mut s, .None, false, false); s.scheduled = true; move x }
+    gone(move none)
+    match move chore { .Handle(e) => .Some(move e), .Finish(_) | .Close | .Renew | .Rest => .None }
+}
+
+/// Asks as the root. `next` tells the outcome.
+pub fn Rehearsal.ask<T, A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable, P: ?Discard + std.Portable + std.Storable + Protocol<M>, R: ?Discard + std.Portable + std.Storable + Protocol<M>>(
+    r: Rehearsal<T, A, M, F>, to: Ref<P>, within: std.time.Duration, question: (move Reply<R>) -> P,
+) -> Result<AskId, AskRefused<P>> { r.ask_as(r.me(), to, within, question) }
+
+/// Asks as a part.
+pub fn Rehearsal.ask_as<T, A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable, P: ?Discard + std.Portable + std.Storable + Protocol<M>, R: ?Discard + std.Portable + std.Storable + Protocol<M>>(
+    r: Rehearsal<T, A, M, F>, part: Context<A, M, F>, to: Ref<P>, within: std.time.Duration, question: (move Reply<R>) -> P,
+) -> Result<AskId, AskRefused<P>> { provide { RehearsalClock(r.now()) } { part.ask(to, within, question) } }
+
+/// The time since the beginning, in nanoseconds.
+pub fn Rehearsal.now<T, A: ?Discard, M: ?Discard, F>(r: Rehearsal<T, A, M, F>) -> u64 { r.time.load(.Acquire) }
+
+/// How many times an actor was started again.
+pub fn Rehearsal.restarts<T, A: ?Discard, M: ?Discard, F>(r: Rehearsal<T, A, M, F>) -> u64 { r.sys.restarts.load(.Acquire) }
+
+/// The actors that have something to do, the one that waits longest first.
+pub fn Rehearsal.ready<T: App<A, M, F>, A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(r: Rehearsal<T, A, M, F>) -> Vec<Id> {
+    r.tend()
+    r.collect()
+    let v = r.sys.slots.view_linear()
+    let all = r.ready.with { mut q => q.clone() }
+    let out: Vec<Id> = []
+    for i in all { out.push(Id { slot: i, gen: v[i.to_u64()].with { mut s => s.gen } }) }
+    out
+}
+
+/// Takes the actors out of the queues of the scheduler. Whoever has used up its budget is put there
+/// again even if nothing is left, and goes to rest here.
+priv fn Rehearsal.collect<T, A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(r: Rehearsal<T, A, M, F>) {
+    let q = r.sys.ready.queues.view_linear()
+    let v = r.sys.slots.view_linear()
+    let new: Vec<u32> = []
+    for k in 0..q.len() { q[k].value.with { mut d => while d.pop_front() is .Some(i) { new.push(i) } } }
+    for i in new {
+        if v[i.to_u64()].with({ mut s => slot_quiet(mut s) }) { continue }
+        r.ready.with { mut all => all.push(i) }
+    }
+}
+
+/// Lets a running actor rest if there is nothing to tell it.
+priv fn slot_quiet<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(mut s: Slot<A, M, F>) -> bool {
+    if s.phase != Phase.Running || s.todo == Todo.Start || s.mail.len > 0 { return false }
+    if s.family is .Some(f) {
+        if f.view().ended.len() > 0 { return false }
+        if f.view().watch is .Some(w) { if w.view().gone.len() > 0 { return false } }
+        if f.view().asks.len() > 0 { if f.view().asks[0].missed.len() > 0 { return false } }
+    }
+    s.todo = .Nothing
+    s.scheduled = false
+    true
+}
+
+/// Gives one actor a turn: it handles one event, or takes a step towards its end or its restart.
+/// False if it has nothing to do.
+pub fn Rehearsal.turn<T: App<A, M, F>, A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(r: Rehearsal<T, A, M, F>, id: Id) -> bool {
+    r.tend()
+    r.collect()
+    let v = r.sys.slots.view_linear()
+    if v[id.slot.to_u64()].with({ mut s => s.gen != id.gen }) { return false }
+    let found = r.ready.with { mut q => let n = q.len(); q.retain { i => i != id.slot }; q.len() < n }
+    if !found { return false }
+    take_turn(r.sys, 0, id.slot,
+        { (mut a: A, move e: Event<M, F>, c: Context<A, M, F>) -> Result<Next, F> => r.app.handle(r.now(), mut a, move e, c) },
+        { (a: A, f: F, p: Past) -> Directive => r.app.decide(a, f, p) },
+        { (move a: A) -> A => r.app.renew(move a) },
+        { (move a: A, x: Exit<F>) -> Result<(), F> => r.app.finish(move a, x) },
+        { move m: M => r.app.discard(move m) },
+        { () -> u64 => r.now() })
+    // The next `ready` must already know who has nothing left.
+    r.collect()
+    true
+}
+
+/// Gives turns until nobody has anything to do, always to the actor that waits longest. No time
+/// passes. Traps after a million turns, because then the actors probably never come to rest.
+pub fn Rehearsal.settle<T: App<A, M, F>, A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(r: Rehearsal<T, A, M, F>) { if !r.settle_within(RUNAWAY) { stuck(false) } }
+
+/// Like `settle`, but gives at most `turns` turns. False if somebody still has something to do.
+pub fn Rehearsal.settle_within<T: App<A, M, F>, A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(r: Rehearsal<T, A, M, F>, turns: u64) -> bool {
+    for _ in 0..turns {
+        let all = r.ready()
+        if all.len() == 0 { return true }
+        let _ = r.turn(all[0])
+    }
+    r.ready().len() == 0
+}
+
+/// Like `settle`, but `t` decides each time whose turn it is. In a test with a seed and a tape,
+/// every seed is another order. `verify.property` also makes a failure smaller.
+pub fn Rehearsal.settle_by<T: App<A, M, F>, A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(r: Rehearsal<T, A, M, F>, mut t: std.Tape) {
+    for _ in 0..RUNAWAY {
+        let all = r.ready()
+        if all.len() == 0 { return }
+        let _ = r.turn(all[if all.len() == 1 { 0 } else { t.pick(all.len()) }])
+    }
+    stuck(false)
+}
+
+/// Lets `d` pass. Settles first and after each deadline on the way.
+pub fn Rehearsal.advance<T: App<A, M, F>, A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(r: Rehearsal<T, A, M, F>, d: std.time.Duration) {
+    let end = r.now().saturating_add(ns_of(d))
+    r.settle()
+    while r.next_due() <= end { let _ = r.tick(); r.settle() }
+    r.time.store(end, .Release)
+}
+
+/// Lets the time pass until the next deadline, which takes effect, and gives no turns. False if
+/// there is no deadline.
+pub fn Rehearsal.tick<T, A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(r: Rehearsal<T, A, M, F>) -> bool {
+    let due = r.next_due()
+    if due == NEVER { return false }
+    if due > r.now() { r.time.store(due, .Release) }
+    let hunt = hunt_new(0)
+    if take_alarm(r.sys.ready, mut hunt, due, due) is .Some(_) {
+        if ring_actor(r.sys, hunt.alarm, r.now()) { push_actor(r.sys.ready, 0, hunt.alarm.slot) }
+    }
+    true
+}
+
+/// The next deadline that somebody still counts on, or `NEVER`. Forgets the others.
+priv fn Rehearsal.next_due<T, A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(r: Rehearsal<T, A, M, F>) -> u64 {
+    let v = r.sys.slots.view_linear()
+    while true {
+        let first = r.sys.ready.alarms.with { mut h => if h.peek_view() is .Some(x) { Option<Alarm>.Some(x.value) } else { Option<Alarm>.None } }
+        let .Some(a) = first else { return NEVER }
+        if v[a.slot.to_u64()].with({ mut s => s.gen == a.gen && slot_waits(s, a.due) }) { return a.due }
+        r.sys.ready.alarms.with { mut h => let _ = h.pop(); let _ = set_next(r.sys.ready, h) }
+    }
+    NEVER
+}
+
+/// Takes the steps towards the end for the actors that the test plays, since no worker does.
+priv fn Rehearsal.tend<T: App<A, M, F>, A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(r: Rehearsal<T, A, M, F>) {
+    r.tend_one(ROOT)
+    let parts = r.parts.with { mut p => p.clone() }
+    for id in parts {
+        if r.tend_one(id) {
+            r.parts.with { mut p => p.retain { x => x != id } }
+            retire(r.sys, 0, id.slot, if r.sys.shutting.load(.Acquire) { .Shutdown } else { .Stopped })
+        }
+    }
+}
+/// True if this actor is stopping and has no children left.
+priv fn Rehearsal.tend_one<T: App<A, M, F>, A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(r: Rehearsal<T, A, M, F>, id: Id) -> bool {
+    let v = r.sys.slots.view_linear()
+    let first = v[id.slot.to_u64()].with { mut s => if s.phase == Phase.Stopping { s.phase = .Closed; true } else { false } }
+    if first { close_actor(r.sys, 0, id.slot, { move m: M => r.app.discard(move m) }) }
+    v[id.slot.to_u64()].with { mut s => s.phase == Phase.Closed && (if s.family is .Some(f) { f.view().kids.len() == 0 } else { true }) }
+}
+
+/// Like `system_new`, but the test plays the root, which has no state and never gets a turn. This
+/// is a copy, because sharing the code with `system_new` changes programs without a rehearsal.
+priv fn system_played<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(config: Config) -> System<A, M, F> {
+    let slots: Vec<Mutex<Slot<A, M, F>>> = Vec.new_linear()
+    let rank: Vec<std.sync.Atomic<u32>> = Vec.new_linear()
+    let free: Vec<u32> = []
+    for i in 0..config.max_actors {
+        let root = i == 0
+        slots.push_linear(Mutex.new(Slot<A, M, F> {
+            state: .None, mail: mail_new(), family: .None, trouble: .None, gen: ROOT.gen, parent: NOBODY,
+            phase: if root { .Running } else { .Free }, todo: if root { .Nothing } else { .Start }, scheduled: root, shutdown: false,
+        }))
+        rank.push_linear(std.sync.Atomic.new(0u32))
+        if !root { free.push((config.max_actors - i).to_u32()) }
+    }
+    System<A, M, F> {
+        slots, free: Mutex.new(move free), callers: Mutex.new(Callers<M> { waiting: Vec.new_linear(), last: 0 }), rank, ready: scheduler_new(config.workers),
+        shutting: std.sync.Atomic.new(false), over: std.sync.Atomic.new(false),
+        discarded: std.sync.Atomic.new(0u64), restarts: std.sync.Atomic.new(0u64), result: Mutex.new(Option<Exit<F>>.None), config,
+    }
+}

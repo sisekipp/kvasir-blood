@@ -91,9 +91,8 @@ fn expect(l: Lab, ok: bool) { if !ok { let _ = l.wrong.fetch_add(1, .AcqRel) } }
 fn open(l: Lab, to: u64) { l.gate.store(to, .Release) }
 /// The address of the last actor that was started under this name.
 fn ref_of(l: Lab, name: u8) -> Ref<Do> {
-    if name == 0 { return Ref<Do> { to: ROOT } }
     let got = l.ids.with { mut v => let r: Option<Ref<Do>> = .None; for (n, x) in v { if n == name { r = .Some(x) } }; r }
-    let .Some(r) = got else { return Ref<Do> { to: Id { slot: 0, gen: 0 } } }
+    let .Some(r) = got else { return Ref<Do> { to: if name == 0 { ROOT } else { Id { slot: 0, gen: 0 } } } }
     r
 }
 
@@ -254,3 +253,27 @@ fn settle() needs { std.tasks.Tasks } { let _ = try std.tasks.sleep(std.time.mil
 fn index_of(log: Vec<Seen>, s: Seen) -> u64 { for i in 0..log.len() { if log[i] == s { return i } }; 1000000 }
 fn times(log: Vec<Seen>, s: Seen) -> u64 { let n: u64 = 0; for x in log { if x == s { n += 1 } }; n }
 fn before(log: Vec<Seen>, a: Seen, b: Seen) -> bool { times(log, a) == 1 && times(log, b) == 1 && index_of(log, a) < index_of(log, b) }
+
+/// The same application for a rehearsal.
+@derive(Copy) struct LabApp { l: view Lab }
+impl App<Node, Do, u64> for LabApp {
+    fn handle(app: Self, now: u64, mut n: Node, move e: Event<Do, u64>, c: Context<Node, Do, u64>) -> Result<Next, u64> {
+        provide { RehearsalClock(now), std.tasks.Tasks.Deterministic } { react_to(mut n, move e, c, app.l) }
+    }
+    fn decide(_app: Self, _n: Node, f: u64, p: Past) -> Directive { rule_of(f, p, three()) }
+    fn renew(app: Self, move n: Node) -> Node { see(app.l, .Renewed(n.name)); Node { broken: n.broken, weak: n.weak.saturating_sub(1), ..node(n.name) } }
+    fn finish(app: Self, move n: Node, x: Exit<u64>) -> Result<(), u64> { finish_of(app.l, n, x) }
+    fn discard(app: Self, move d: Do) { see(app.l, .Dropped(payload(d))) }
+}
+/// Begins a rehearsal in which waiting for the gate is not needed.
+fn rehearse(l: Lab, config: Config) -> Rehearsal<LabApp, Node, Do, u64> {
+    open(l, 1_000_000)
+    Rehearsal.open(LabApp { l }, config)
+}
+/// Starts the actor `name` as a child of the test.
+fn join_in(r: Rehearsal<LabApp, Node, Do, u64>, l: Lab, n: Node) -> Ref<Do> {
+    let name = n.name
+    let to: Ref<Do> = r.start(n.clone())
+    l.ids.with { mut v => v.push((name, to)) }
+    to
+}

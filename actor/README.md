@@ -407,6 +407,124 @@ system stands still. Do slow work beside the actors, and send the result.
 
 ## Testing
 
+There are three ways, from the simplest to the strongest. All of them run your real handlers.
+
+| | For | How |
+|---|---|---|
+| [By hand](#by-hand) | What an actor does with its messages | The test gives turns, and is an actor itself |
+| [Every order](#every-order) | Mistakes that only some orders of events show | `verify` plays a small scene in all of them |
+| [The whole program](#the-whole-program) | How the system works together with everything beside it | `run` on Blood's deterministic tasks |
+
+### By hand
+
+A `Rehearsal` is a system without threads. Nothing happens between two calls, so a test reads from top to bottom, and "no
+message has arrived" is a fact, not a matter of waiting long enough. It needs your handlers as a trait, once for each application:
+
+```rust
+/// The actors of the application, for tests.
+struct Savings {}
+impl kvasir.actor.App<Actor, Msg, u64> for Savings {
+    fn handle(_app: Self, _now: u64, mut a: Actor, move e: kvasir.actor.Event<Msg, u64>, c: kvasir.actor.Context<Actor, Msg, u64>) -> Result<kvasir.actor.Next, u64> { handle(mut a, e, c) }
+    fn renew(_app: Self, move a: Actor) -> Actor { a }
+    fn finish(_app: Self, move _a: Actor, _x: kvasir.actor.Exit<u64>) -> Result<(), u64> { .Ok(()) }
+    fn discard(_app: Self, move _m: Msg) {}
+}
+
+test "an account adds up what it gets" {
+    let r = kvasir.actor.Rehearsal.open<Savings, Actor, Msg, u64>(Savings {}, .{ max_actors: 4 })
+    let account: kvasir.actor.Ref<Msg> = r.start(Actor.Account { balance: 5 })
+    let _ = r.me().tell(account, Msg.Add(100))
+    let _ = r.me().tell(account, Msg.Read(r.me().self_ref()))
+    // Nothing has happened yet. Now everything does.
+    r.settle()
+    assert r.next() is .Some(.Message(.Balance(105)))
+    assert r.next() is .None
+    r.close()
+}
+```
+
+`me` is the `Context` of the test, which is the root of the system. It can do what a handler can, and `next` is what its handler
+would be told: messages, answers, the end of a child and why.
+
+| | |
+|---|---|
+| `settle` | Gives turns until nobody has anything to do |
+| `turn`, `ready` | One event for one actor, and who has something to do |
+| `advance` | Lets time pass, and stops at each deadline on the way. An hour costs nothing |
+| `ask` | Asks as the test. `next` tells the outcome |
+| `part`, `next_of`, `leave` | Further actors that the test plays, each with its own address |
+| `settle_by` | Draws from a `std.Tape` who is next, so that each seed is another order |
+| `close` | Shuts the system down. A test that forgets it does not compile |
+
+Traits are pure in Blood, so `handle` provides the services by itself. A handler that asks questions or reads the time gets
+the clock of the rehearsal:
+`provide { kvasir.actor.RehearsalClock(now) } { handle(mut a, move e, c) }`.
+
+### Every order
+
+Two tellers pay 100 each into an account. They read the balance, add 100 and write it back. That works in every test you would
+write by hand, until both read before one of them writes. The package `kvasir.testkit` plays a small scene in every order that
+is possible. You say how it begins and what has to hold:
+
+```rust
+/// Two tellers pay 100 each.
+@derive(Copy) struct TwoTellers { careful: bool }
+impl kvasir.testkit.Scene<Savings, Actor, Msg, u64> for TwoTellers {
+    fn app(_s: Self) -> Savings { Savings {} }
+    fn config(_s: Self) -> kvasir.actor.Config { .{ max_actors: 4, mailbox: 4 } }
+    fn begin(s: Self, r: kvasir.actor.Rehearsal<Savings, Actor, Msg, u64>) {
+        let account: kvasir.actor.Ref<Msg> = r.start(Actor.Account { balance: 0 })
+        for _ in 0..2 { let _teller: kvasir.actor.Ref<Msg> = r.start(Actor.Teller { account, cents: 100, careful: s.careful }) }
+    }
+    fn check(_s: Self, now: kvasir.actor.Picture<Actor, Msg, u64>, mut broken: Vec<str>) {
+        if now.settled() && now.states()[0] != (Actor.Account { balance: 200 }) { broken.push("a payment is lost") }
+    }
+}
+
+test "no payment is lost, whatever the order" {
+    kvasir.testkit.every_order<TwoTellers, Savings, Actor, Msg, u64>(TwoTellers { careful: true }, .{ name: "careful" }).assert_proved()
+}
+```
+
+The careful tellers leave the adding to the account, and the test passes: it is proved for every order. With the others it
+fails, and shows a shortest way to the mistake:
+
+```
+careless scene custom:a payment is lost
+  1. actor 1, Actor.Account { balance: 0 }, handles Started
+  2. actor 2, Actor.Teller { account: actor 1, cents: 100, careful: false }, handles Started
+  3. actor 1, Actor.Account { balance: 0 }, handles Msg.Read { 0: actor 2 }
+  4. actor 3, Actor.Teller { account: actor 1, cents: 100, careful: false }, handles Started
+  5. actor 1, Actor.Account { balance: 0 }, handles Msg.Read { 0: actor 3 }
+  6. actor 2, Actor.Teller { account: actor 1, cents: 100, careful: false }, handles Msg.Balance { 0: 0 }
+  7. actor 1, Actor.Account { balance: 0 }, handles Msg.Write { 0: 100 }
+  8. actor 3, Actor.Teller { account: actor 1, cents: 100, careful: false }, handles Msg.Balance { 0: 0 }
+  9. actor 1, Actor.Account { balance: 100 }, handles Msg.Write { 0: 100 }
+```
+
+Deadlines pass at any point as well, so a question gets its answer in some orders and none in others. `reaches` tells whether
+a situation occurs at all, and `replay` plays the steps in a rehearsal, to look around at their end.
+
+Keep the scenes small. Eight tellers with one message each lead to 48,114 different situations and take 20 seconds, and each
+further one makes it about three times as many. After 100,000 it stops and says that it has proved nothing. Two things to know:
+
+- States, messages and failures need `Eq`, `Hash` and `Show`. `linear` ones can be rehearsed, but not explored.
+- Two situations count as the same if the actors, their messages and everything Kvasir knows about them are the same. What actors
+  share beside their messages, such as a counter, is not compared, so a scene must not depend on it.
+
+Add it for your tests only:
+
+```rust
+Package {
+    name: "my.app"
+    deps: [Dep { name: "kvasir.actor", source: .Path { path: "../kvasir-blood/actor" }, caps: [] }]
+    test_deps: [Dep { name: "kvasir.testkit", source: .Path { path: "../kvasir-blood/testkit" }, caps: [] }]
+    caps: [.Scheduler, .Clock]
+}
+```
+
+### The whole program
+
 The closures have only the effects that you give them, so a test can replace every service. It has to be a
 `shareable service`, because handlers run on several threads. With `Tasks.Deterministic`, each seed is another order of
 events, and a failure can be repeated exactly. `SimClock` is a clock that only moves when everybody waits:

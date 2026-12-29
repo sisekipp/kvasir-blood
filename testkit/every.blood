@@ -1,0 +1,137 @@
+/// Checks a small scene of real actors in every order in which it can happen.
+namespace kvasir.testkit
+
+/// A few actors, how they begin, and what always has to hold. `T` is the `App` of the actors.
+///
+/// Every function has to do the same each time it is called, because the scene is played again and
+/// again. Actors must not share anything outside of their messages: it would not be compared.
+pub trait Scene<T, A, M, F> {
+    fn app(scene: Self) -> T from {};
+    /// Few places and small mailboxes keep the number of situations low.
+    fn config(scene: Self) -> kvasir.actor.Config from {};
+    /// Starts the first actors and sends the first messages. It must not give them turns.
+    fn begin(scene: Self, r: kvasir.actor.Rehearsal<T, A, M, F>);
+    /// Adds to `broken` what is wrong with this situation. `now.settled()` says whether it is an end.
+    fn check(scene: Self, now: kvasir.actor.Picture<A, M, F>, mut broken: Vec<str>);
+}
+
+/// One step of a course of events.
+@derive(Copy, Eq, Hash, Show)
+pub enum Step {
+    /// This actor handles its next event.
+    Turn(kvasir.actor.Id),
+    /// The time passes until the next deadline.
+    Time,
+}
+
+/// One situation, and a shortest way there. Two ways to the same picture are the same moment.
+pub struct Moment<A, M, F> { priv steps: Vec<Step>, priv now: kvasir.actor.Picture<A, M, F> }
+impl<A: std.Eq, M: std.Eq, F: std.Eq> std.Eq for Moment<A, M, F> { fn eq(a: Self, b: Self) -> bool { a.now == b.now } }
+impl<A: std.Hash, M: std.Hash, F: std.Hash> std.Hash for Moment<A, M, F> { fn hash(a: Self) -> u64 { a.now.hash() } }
+
+/// The scene as a model for `verify`, whose steps are taken by the real actors.
+priv struct Every<S, T> { scene: S }
+
+impl<S: Scene<T, A, M, F> + std.Clone, T: kvasir.actor.App<A, M, F>, A: std.Portable + std.Storable + std.Clone, M: std.Portable + std.Storable + std.Clone, F: std.Portable + std.Storable + std.Clone> verify.Model<Moment<A, M, F>, Step> for Every<S, T> {
+    fn init(e: Self, mut out: Vec<Moment<A, M, F>>) { if after<S, T, A, M, F>(e.scene, []) is .Some(m) { out.push(m.clone()) } }
+    fn actions(_e: Self, m: Moment<A, M, F>, mut out: Vec<Step>) {
+        for id in m.now.busy_ids() { out.push(.Turn(id)) }
+        if m.now.waits() { out.push(.Time) }
+    }
+    fn step(e: Self, m: Moment<A, M, F>, next: Step) -> Option<Moment<A, M, F>> {
+        let steps = m.steps.clone()
+        steps.push(next)
+        after<S, T, A, M, F>(e.scene, steps)
+    }
+    fn check(e: Self, m: Moment<A, M, F>, mut broken: Vec<verify.FailureId>) {
+        let all: Vec<str> = []
+        e.scene.check(m.now, mut all)
+        for x in all { broken.push(verify.FailureId.invariant("scene", .Custom(x.clone()))) }
+    }
+}
+impl<S, T> verify.Named<Step> for Every<S, T> { fn action_name(_e: Self, s: Step) -> str { "$s" } }
+
+/// Plays `steps` and looks at the actors. `None` if one of the steps is not possible.
+priv fn after<S: Scene<T, A, M, F> + std.Clone, T: kvasir.actor.App<A, M, F>, A: std.Portable + std.Storable + std.Clone, M: std.Portable + std.Storable + std.Clone, F: std.Portable + std.Storable + std.Clone>(scene: S, steps: Vec<Step>) -> Option<Moment<A, M, F>> {
+    let r = replay<S, T, A, M, F>(scene, [])
+    let ok = true
+    for s in steps { ok = ok && take_step(r, s) }
+    let now = r.picture()
+    r.close()
+    if ok { .Some(Moment<A, M, F> { steps: steps.clone(), now }) } else { .None }
+}
+priv fn take_step<T: kvasir.actor.App<A, M, F>, A: std.Portable + std.Storable + std.Clone, M: std.Portable + std.Storable + std.Clone, F: std.Portable + std.Storable + std.Clone>(r: kvasir.actor.Rehearsal<T, A, M, F>, s: Step) -> bool { match s { .Turn(id) => r.turn(id), .Time => r.tick() } }
+
+/// A rehearsal of the scene in which these steps were taken, to look around there. Steps that are
+/// not possible are left out.
+pub fn replay<S: Scene<T, A, M, F> + std.Clone, T: kvasir.actor.App<A, M, F>, A: std.Portable + std.Storable + std.Clone, M: std.Portable + std.Storable + std.Clone, F: std.Portable + std.Storable + std.Clone>(scene: S, steps: Vec<Step>) -> kvasir.actor.Rehearsal<T, A, M, F> {
+    let r = kvasir.actor.Rehearsal.open<T, A, M, F>(scene.app(), scene.config())
+    scene.begin(r)
+    for s in steps { let _ = take_step(r, s) }
+    move r
+}
+
+/// The steps in words, one line for each.
+pub fn tell_course<S: Scene<T, A, M, F> + std.Clone, T: kvasir.actor.App<A, M, F>, A: std.Show + std.Portable + std.Storable + std.Clone, M: std.Show + std.Portable + std.Storable + std.Clone, F: std.Show + std.Portable + std.Storable + std.Clone>(scene: S, steps: Vec<Step>) -> Vec<str> {
+    let r = replay<S, T, A, M, F>(scene, [])
+    let out: Vec<str> = []
+    for s in steps {
+        out.push(match s {
+            .Turn(id) => if r.picture().of(id) is .Some(seat) { line_of(seat) } else { "$s" }
+            .Time => "the time passes until the next deadline"
+        })
+        let _ = take_step(r, s)
+    }
+    r.close()
+    out
+}
+
+priv fn line_of<A: std.Show, M: std.Show, F: std.Show>(s: kvasir.actor.Seat<A, M, F>) -> str {
+    let who = if s.state is .Some(a) { "$a" } else { "" }
+    "${s.id}, $who, handles ${s.upcoming()}"
+}
+
+/// What the exploration of a scene has found.
+pub struct Findings<S, T, A, M, F> {
+    /// `Proved` if every situation was seen and nothing is wrong, `Bounded` if there are more than
+    /// the options allow, `Violated` if something is wrong.
+    pub proof: verify.Proof<Step>,
+    /// A shortest way to what is wrong, and the same in words. Empty if nothing is.
+    pub steps: Vec<Step>,
+    pub course: Vec<str>,
+    priv space: verify.Space<Moment<A, M, F>, Step, verify.Exact<Every<S, T>, Moment<A, M, F>>>,
+}
+
+/// Without a limit in the options, it stops at this many situations.
+priv const MOST: u64 = 100_000
+
+/// Plays the scene in every order: each time any actor that has something to do can be next, or the
+/// next deadline. Stops at 100,000 situations unless the options say something else.
+pub fn every_order<S: Scene<T, A, M, F> + std.Clone, T: kvasir.actor.App<A, M, F>, A: std.Show + std.Portable + std.Storable + std.Clone + std.Eq + std.Hash, M: std.Show + std.Portable + std.Storable + std.Clone + std.Eq + std.Hash, F: std.Show + std.Portable + std.Storable + std.Clone + std.Eq + std.Hash>(scene: S, options: verify.ExploreOptions) -> Findings<S, T, A, M, F> {
+    let sp = verify.spec<Every<S, T>, Moment<A, M, F>, Step>(Every<S, T> { scene: scene.clone() })
+    let got = sp.try_explore(verify.ExploreOptions { name: options.name.clone(), max_states: .Some(options.max_states ?? MOST), ..options })
+    let verify.Explored { space, verdict } = got
+    let steps: Vec<Step> = []
+    if verdict is .Violated { witness: .Trace { steps: all, .. }, .. } { for s in all { steps.push(s) } }
+    let course = tell_course<S, T, A, M, F>(scene, steps)
+    Findings<S, T, A, M, F> { proof: verdict, steps, course: if steps.len() == 0 { [] } else { course }, space }
+}
+
+/// Fails the test unless everything is proved, and shows the way to the mistake.
+pub fn Findings.assert_proved<S, T, A, M, F>(f: Findings<S, T, A, M, F>) needs { std.test.Asserts } {
+    if f.proof is .Violated { id, .. } {
+        let text = "${id.text()}"
+        for i in 0..f.course.len() { text.push("\n  ${i + 1}. ${f.course[i]}") }
+        std.test.fail_msg(text)
+    } else { f.proof.assert_proved() }
+}
+
+/// How many different situations there are.
+pub fn Findings.situations<S, T, A, M, F>(f: Findings<S, T, A, M, F>) -> u64 { f.space.states_len() }
+
+/// Whether some situation is like this. A proof that nothing is wrong says little if the
+/// interesting situations never occur.
+pub fn Findings.reaches<S, T, A: std.Portable + std.Storable + std.Clone, M: std.Portable + std.Storable + std.Clone, F: std.Portable + std.Storable + std.Clone>(f: Findings<S, T, A, M, F>, like: (kvasir.actor.Picture<A, M, F>) -> bool) -> bool {
+    for i in 0..f.space.states_len() { if f.space.get_cloned(i) is .Some(m) { if like(m.now) { return true } } }
+    false
+}

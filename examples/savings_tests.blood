@@ -1,0 +1,50 @@
+namespace kvasir.examples.savings
+
+/// The actors of the application, for tests.
+struct Savings {}
+impl kvasir.actor.App<Actor, Msg, u64> for Savings {
+    fn handle(_app: Self, _now: u64, mut a: Actor, move e: kvasir.actor.Event<Msg, u64>, c: kvasir.actor.Context<Actor, Msg, u64>) -> Result<kvasir.actor.Next, u64> { handle(mut a, e, c) }
+    fn renew(_app: Self, move a: Actor) -> Actor { a }
+    fn finish(_app: Self, move _a: Actor, _x: kvasir.actor.Exit<u64>) -> Result<(), u64> { .Ok(()) }
+    fn discard(_app: Self, move _m: Msg) {}
+}
+
+test "an account adds up what it gets" {
+    let r = kvasir.actor.Rehearsal.open<Savings, Actor, Msg, u64>(Savings {}, .{ max_actors: 4 })
+    let account: kvasir.actor.Ref<Msg> = r.start(Actor.Account { balance: 5 })
+    let _ = r.me().tell(account, Msg.Add(100))
+    let _ = r.me().tell(account, Msg.Read(r.me().self_ref()))
+    // Nothing has happened yet. Now everything does.
+    r.settle()
+    assert r.next() is .Some(.Message(.Balance(105)))
+    assert r.next() is .None
+    r.close()
+}
+
+/// Two tellers pay 100 each.
+@derive(Copy) struct TwoTellers { careful: bool }
+impl kvasir.testkit.Scene<Savings, Actor, Msg, u64> for TwoTellers {
+    fn app(_s: Self) -> Savings { Savings {} }
+    fn config(_s: Self) -> kvasir.actor.Config { .{ max_actors: 4, mailbox: 4 } }
+    fn begin(s: Self, r: kvasir.actor.Rehearsal<Savings, Actor, Msg, u64>) {
+        let account: kvasir.actor.Ref<Msg> = r.start(Actor.Account { balance: 0 })
+        for _ in 0..2 { let _teller: kvasir.actor.Ref<Msg> = r.start(Actor.Teller { account, cents: 100, careful: s.careful }) }
+    }
+    fn check(_s: Self, now: kvasir.actor.Picture<Actor, Msg, u64>, mut broken: Vec<str>) {
+        if now.settled() && now.states()[0] != (Actor.Account { balance: 200 }) { broken.push("a payment is lost") }
+    }
+}
+
+test "no payment is lost, whatever the order" {
+    kvasir.testkit.every_order<TwoTellers, Savings, Actor, Msg, u64>(TwoTellers { careful: true }, .{ name: "careful" }).assert_proved()
+}
+
+test "reading and writing back loses a payment" {
+    let f = kvasir.testkit.every_order<TwoTellers, Savings, Actor, Msg, u64>(TwoTellers { careful: false }, .{ name: "careless" })
+    verify.assert_all_break([verify.breaks("read, then write", f.proof, .{})])
+}
+
+test "savings: the program" (seed: u64) {
+    let _ = seed
+    assert provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } { save(3) } == 300
+}

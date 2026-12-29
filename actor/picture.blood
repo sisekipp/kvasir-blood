@@ -1,0 +1,162 @@
+namespace kvasir.actor
+
+/// Everything about the actors of a rehearsal that can influence what happens next. Two equal
+/// pictures have the same future. What the application keeps outside of its actors is not in it.
+@derive(Eq, Hash, Show)
+pub struct Picture<A, M, F> {
+    /// One for each place, also for those without an actor.
+    priv seats: Vec<Seat<A, M, F>>,
+    /// The free places. The last one is taken next.
+    priv free: Vec<u32>,
+    priv shutting: bool,
+}
+
+/// One place in a `Picture`.
+@derive(Eq, Hash, Show)
+pub struct Seat<A, M, F> {
+    /// The actor that lives here, or the next one.
+    pub id: Id,
+    /// `None` if nobody lives here, and for an actor that the test plays.
+    pub state: Option<A>,
+    /// The messages that wait, the oldest first. Answers are among them.
+    pub mail: Vec<M>,
+    /// Whether it has something to do.
+    pub ready: bool,
+    priv mood: Mood,
+    priv shutdown: bool,
+    priv parent: u32,
+    priv kids: Vec<u32>,
+    priv ended: Vec<(Id, Exit<F>)>,
+    priv watches: Watches,
+    priv asks: Option<Questions>,
+    priv trouble: Option<Record<F>>,
+}
+
+/// `Phase` and `Todo` together, as numbers.
+@derive(Copy, Eq, Hash, Show) priv struct Mood { phase: u8, todo: u8 }
+/// The sets are sorted, because their own order says nothing.
+@derive(Eq, Hash, Show) priv struct Watches { by: Vec<Id>, of: Vec<Id>, gone: Vec<Id> }
+/// Times are what is left until then.
+@derive(Eq, Hash, Show) priv struct Questions { places: Vec<(u64, u64)>, free: Vec<u32>, limits: Vec<(u64, u64)>, told: Vec<(u64, u64)>, missed: Vec<u64>, armed: u64, last: u64 }
+/// `calm` is the time since the last failure or start, as far as it counts.
+@derive(Eq, Hash, Show) priv struct Record<F> { why: Option<F>, failures: u64, calm: u64, after: u64, left: u64 }
+
+/// The actors in the order of their places. Those that the test plays are missing.
+pub fn Picture.ids<A, M, F>(p: Picture<A, M, F>) -> Vec<Id> {
+    let out: Vec<Id> = []
+    for s in p.seats { if s.state is .Some(_) { out.push(s.id) } }
+    out
+}
+
+/// A copy of the states of these actors, in the same order.
+pub fn Picture.states<A: std.Clone + std.Portable, M, F>(p: Picture<A, M, F>) -> Vec<A> {
+    let out: Vec<A> = []
+    for s in p.seats { if s.state is .Some(a) { out.push(a.clone()) } }
+    out
+}
+
+/// What the actor `id` looks like, unless it has ended.
+pub fn Picture.of<A, M, F>(p: Picture<A, M, F>, id: Id) -> Option<view Seat<A, M, F>> {
+    let i = id.slot.to_u64()
+    if i < p.seats.len() && p.seats[i].id == id && p.seats[i].state is .Some(_) { .Some(p.seats[i]) } else { .None }
+}
+
+/// Whether nothing will happen any more: nobody has anything to do, and no deadline is left.
+pub fn Picture.settled<A, M, F>(p: Picture<A, M, F>) -> bool { !p.waits() && !p.busy() }
+
+/// Whether somebody has something to do.
+pub fn Picture.busy<A, M, F>(p: Picture<A, M, F>) -> bool { for s in p.seats { if s.ready { return true } }; false }
+
+/// Those who have something to do, in the order of their places.
+pub fn Picture.busy_ids<A, M, F>(p: Picture<A, M, F>) -> Vec<Id> {
+    let out: Vec<Id> = []
+    for s in p.seats { if s.ready { out.push(s.id) } }
+    out
+}
+
+/// Whether there is a deadline.
+pub fn Picture.waits<A, M, F>(p: Picture<A, M, F>) -> bool {
+    for s in p.seats {
+        if s.mood.phase == 5 { return true }
+        if s.mood.phase == 1 && s.asks is .Some(k) { if k.armed != NEVER { return true } }
+    }
+    false
+}
+
+/// What the next turn of this actor is about, in words.
+pub fn Seat.upcoming<A, M: std.Show, F: std.Show>(s: Seat<A, M, F>) -> str {
+    if s.mood.todo == 1 { return "Started" }
+    match s.mood.phase {
+        2 | 3 => { if s.ended.len() == 0 { return "its end" } }
+        4 => { return "its restart" }
+        _ => {}
+    }
+    if s.ended.len() > 0 { let x = s.ended[s.ended.len() - 1]; return "ChildEnded(${x.0}, ${x.1})" }
+    if s.watches.gone.len() > 0 { return "WatchedEnded(${s.watches.gone[s.watches.gone.len() - 1]})" }
+    if s.asks is .Some(k) { if k.missed.len() > 0 { return "Unanswered" } }
+    if s.mail.len() == 0 { return "nothing" }
+    if s.asks is .Some(k) { if k.told.len() > 0 { if k.told[0].1 == 0 { return "Answered(${s.mail[0]})" } } }
+    "${s.mail[0]}"
+}
+
+/// Looks at the actors between two turns.
+pub fn Rehearsal.picture<T: App<A, M, F>, A: std.Portable + std.Storable + std.Clone, M: std.Portable + std.Storable + std.Clone, F: std.Portable + std.Storable + std.Clone>(r: Rehearsal<T, A, M, F>) -> Picture<A, M, F> {
+    let ready = r.ready()
+    let v = r.sys.slots.view_linear()
+    let calm = ns_of(r.sys.config.calm)
+    let now = r.now()
+    let seats: Vec<Seat<A, M, F>> = []
+    for i in 0..v.len() { seats.push(v[i].with { mut s => seat_of(s, i.to_u32(), ready, now, calm) }) }
+    Picture { seats, free: r.sys.free.with { mut f => f.clone() }, shutting: r.sys.shutting.load(.Acquire) }
+}
+
+priv fn seat_of<A: std.Portable + std.Storable + std.Clone, M: std.Portable + std.Storable + std.Clone, F: std.Portable + std.Storable + std.Clone>(s: Slot<A, M, F>, i: u32, ready: Vec<Id>, now: u64, calm: u64) -> Seat<A, M, F> {
+    let id = Id { slot: i, gen: s.gen }
+    let mail: Vec<M> = []
+    let room = s.mail.cells.len()
+    for k in 0..s.mail.len.to_u64() { if s.mail.cells[(s.mail.head.to_u64() + k) % room] is .Some(m) { mail.push(m.clone()) } }
+    let seat = Seat<A, M, F> {
+        id, state: if s.state is .Some(a) { .Some(a.clone()) } else { .None }, mail, ready: ready.contains(id),
+        mood: Mood {
+            phase: match s.phase { .Free => 0, .Running => 1, .Stopping => 2, .Closed => 3, .Restarting => 4, .Waiting => 5 },
+            todo: match s.todo { .Nothing => 0, .Start => 1, .News => 2 },
+        },
+        shutdown: s.shutdown, parent: s.parent, kids: [], ended: [], watches: Watches { by: [], of: [], gone: [] }, asks: .None, trouble: .None,
+    }
+    // What is left in an empty place says nothing.
+    if s.phase == Phase.Free { return Seat<A, M, F> { shutdown: false, parent: NOBODY, mood: Mood { phase: 0, todo: 0 }, ..seat } }
+    if s.family is .Some(b) {
+        seat.kids = b.view().kids.clone()
+        for n in b.view().ended { seat.ended.push((n.child, exit_again(n.exit))) }
+        if b.view().watch is .Some(w) { seat.watches = Watches { by: sorted(w.view().watchers.items_view()), of: sorted(w.view().watching.items_view()), gone: w.view().gone.clone() } }
+        if b.view().asks.len() > 0 { seat.asks = .Some(questions_of(b.view().asks[0], now)) }
+    }
+    if s.trouble is .Some(b) {
+        seat.trouble = .Some(record_of(b.view(), now, calm))
+    }
+    seat
+}
+
+priv fn questions_of(k: Asks, now: u64) -> Questions {
+    let q = Questions { places: [], free: k.free.clone(), limits: [], told: [], missed: [], armed: left_until(k.armed, now), last: k.last }
+    for o in k.places { q.places.push((o.number, if o.number == 0 { 0 } else { left_until(o.due, now) })) }
+    for l in k.limits.clone().into_vec() { q.limits.push((left_until(l.value.due, now), l.value.number)) }
+    q.limits.sort_by { (a: (u64, u64), b: (u64, u64)) -> std.Ordering => a.1.cmp(b.1) }
+    let told = k.told.clone()
+    while told.pop_front() is .Some(x) { q.told.push((x.number, x.ahead - k.taken)) }
+    let missed = k.missed.clone()
+    while missed.pop_front() is .Some(n) { q.missed.push(n) }
+    q
+}
+priv fn record_of<F: std.Portable + std.Clone>(t: Trouble<F>, now: u64, calm: u64) -> Record<F> {
+    let why: Option<F> = if t.why is .Some(f) { .Some(f.clone()) } else { .None }
+    Record<F> { why, failures: t.failures, calm: std.num.min(now.saturating_sub(t.since), calm), after: t.after, left: t.due.saturating_sub(now) }
+}
+priv fn exit_again<F: std.Portable + std.Clone>(x: Exit<F>) -> Exit<F> { match x { .Stopped => .Stopped, .Failed(f) => .Failed(f.clone()), .Shutdown => .Shutdown } }
+priv fn left_until(due: u64, now: u64) -> u64 { if due == NEVER { NEVER } else { due.saturating_sub(now) } }
+
+priv fn sorted(ids: [Id]) -> Vec<Id> {
+    let out: Vec<Id> = ids.to_vec()
+    out.sort_by { (a: Id, b: Id) -> std.Ordering => (a.slot, a.gen).cmp((b.slot, b.gen)) }
+    out
+}

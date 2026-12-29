@@ -6,8 +6,8 @@ set -u
 root=$(cd "$(dirname "$0")/.." && pwd)
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-cp -r "$root/workspace.blood" "$root/package.lock" "$root/actor" "$root/bench" "$root/examples" "$tmp/"
-rm -f "$tmp"/actor/*_tests.blood
+cp -r "$root/workspace.blood" "$root/package.lock" "$root/actor" "$root/testkit" "$root/bench" "$root/examples" "$tmp/"
+rm -f "$tmp"/actor/*_tests.blood "$tmp"/testkit/*_tests.blood "$tmp"/examples/*_tests.blood
 cd "$tmp" || exit 1
 bad=0
 say() { echo "$1  $2"; [ "$1" = ok ] || bad=1; }
