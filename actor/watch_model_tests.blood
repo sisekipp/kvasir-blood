@@ -1,0 +1,100 @@
+/// Watching as a model: one watcher, and one place whose actor ends and is replaced. One step is
+/// one critical section, because both sides keep a list and their locks are never held together.
+/// The question is whether the watcher hears of every end once, whatever comes in between.
+namespace kvasir.actor
+
+/// Where the watcher is in its handler. `gen` is the actor that it watches or gives up.
+@derive(Copy, Eq, Hash)
+enum Eye {
+    Rest,
+    /// `watch`: expects news already. Next, tell the other one.
+    Ask { gen: u8 },
+    /// `watch`: the other one had ended. Tells itself.
+    Late { gen: u8 },
+    /// `unwatch`, or a restart: expects nothing any more. Next, tell the other one.
+    Forget { gen: u8 },
+}
+@derive(Copy, Eq, Hash)
+struct Sight {
+    eye: Eye = Eye.Rest,
+    /// The actor whose end the watcher waits for, and the news that it has not handled yet. 0 is none.
+    expects: u8 = 0, news: u8 = 0,
+    /// The actor that lives in the place, and whether it has to tell the watcher.
+    gen: u8 = 1, listed: bool = false,
+    /// The ended actor that is about to tell the watcher.
+    telling: u8 = 0,
+    /// What the application is owed: it has watched this one and not given up.
+    owed: u8 = 0, wrong: bool = false,
+    asks: u8 = 0,
+}
+@derive(Copy, Eq, Hash) enum Glance { Watch(u8), Unwatch, Go, Read, End, Tell }
+@derive(Copy, Eq) enum Blink { None, NoLook, Trusts, KeepsNews }
+@derive(Copy) struct Watcher { blink: Blink = Blink.None }
+
+/// Accepts news about `gen` if the watcher still expects it.
+fn hear(m: Watcher, s: Sight, gen: u8) -> Sight {
+    if s.expects == gen || m.blink == Blink.Trusts { Sight { expects: if s.expects == gen { 0 } else { s.expects }, news: gen, ..s } } else { s }
+}
+
+impl verify.Named<Glance> for Watcher {
+    fn action_name(_m: Self, a: Glance) -> str { match a { .Watch(g) => "watch $g", .Unwatch => "unwatch", .Go => "go on", .Read => "read", .End => "end", .Tell => "tell" } }
+}
+impl verify.Model<Sight, Glance> for Watcher {
+    fn init(_m: Self, mut out: Vec<Sight>) { out.push(Sight {}) }
+    fn actions(m: Self, s: Sight, mut out: Vec<Glance>) {
+        for a in [Glance.Watch(1), Glance.Watch(2), Glance.Unwatch, Glance.Go, Glance.Read, Glance.End, Glance.Tell] {
+            if verify.Model.step(m, s, a) is .Some(_) { out.push(a) }
+        }
+    }
+    fn step(m: Self, s: Sight, a: Glance) -> Option<Sight> {
+        match a {
+            // One actor at a time is enough: each has its own entries.
+            .Watch(g) => {
+                if s.eye != Eye.Rest || s.asks == 4 || g > s.gen || (s.owed != 0 && s.owed != g) { return .None }
+                let x = Sight { asks: s.asks + 1, owed: g, ..s }
+                // Asked before, and still expecting or not told yet.
+                .Some(if s.expects == g || s.news == g { x } else { Sight { expects: g, eye: .Ask { gen: g }, ..x } })
+            }
+            .Unwatch => {
+                if s.eye != Eye.Rest || s.owed == 0 { return .None }
+                let x = Sight { owed: 0, expects: 0, news: if m.blink == Blink.KeepsNews { s.news } else { 0 }, ..s }
+                .Some(Sight { eye: .Forget { gen: s.owed }, ..x })
+            }
+            .Go => match s.eye {
+                .Rest => .None
+                .Ask { gen } => .Some(if s.gen == gen { Sight { listed: true, eye: .Rest, ..s } } else { Sight { eye: if m.blink == Blink.NoLook { .Rest } else { .Late { gen } }, ..s } })
+                .Late { gen } => .Some(Sight { eye: .Rest, ..hear(m, s, gen) })
+                .Forget { gen } => .Some(Sight { eye: .Rest, listed: s.listed && s.gen != gen, ..s })
+            }
+            .Read => {
+                if s.eye != Eye.Rest || s.news == 0 { return .None }
+                .Some(Sight { news: 0, owed: if s.owed == s.news { 0 } else { s.owed }, wrong: s.wrong || s.owed != s.news, ..s })
+            }
+            .End => if s.gen < 3 && s.telling == 0 { .Some(Sight { gen: s.gen + 1, telling: if s.listed { s.gen } else { 0 }, listed: false, ..s }) } else { .None }
+            .Tell => if s.telling != 0 { .Some(Sight { telling: 0, ..hear(m, s, s.telling) }) } else { .None }
+        }
+    }
+    fn check(_m: Self, s: Sight, mut broken: Vec<verify.FailureId>) {
+        if s.wrong { flag(mut broken, "news_nobody_asked_for") }
+        // Whoever is owed news about an ended actor has it, or somebody is about to bring it.
+        if s.owed != 0 && s.owed < s.gen && s.news != s.owed && s.telling != s.owed && s.eye == Eye.Rest { flag(mut broken, "end_missed") }
+        if s.owed == s.gen && s.eye == Eye.Rest && !s.listed { flag(mut broken, "not_on_the_list") }
+        if s.owed == 0 && s.eye == Eye.Rest && s.listed { flag(mut broken, "stays_on_the_list") }
+    }
+}
+fn watcher(m: Watcher) -> verify.Spec<Watcher, Sight, Glance, verify.Exact<Watcher, Sight>> { verify.spec<Watcher, Sight, Glance>(m) }
+
+test "watching: every end is told once, or never after unwatch" {
+    let space = watcher(Watcher {}).explore(.{ name: "watching" })
+    assert space.states_len() > 100
+}
+
+fn blinks(name: str, b: Blink) -> verify.BreakVerdict { verify.breaks(name, watcher(Watcher { blink: b }).try_explore(.{ name: "blink" }).verdict, .{}) }
+
+test "watching: planted mistakes are caught" {
+    verify.assert_all_break([
+        blinks("an actor that ends between the look-up and the entry", .NoLook),
+        blinks("news that is accepted although nobody expects it", .Trusts),
+        blinks("news that is kept after unwatch", .KeepsNews),
+    ])
+}

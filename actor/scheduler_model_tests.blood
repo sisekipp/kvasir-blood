@@ -23,6 +23,14 @@ enum At {
     /// In `wake_one`, after the claim.
     Send, Token,
     Blocked,
+    /// All workers are idle: is there a deadline, and does somebody already wait for it?
+    Peek, Guard { due: u8 },
+    /// Sleeps until the deadline `due`.
+    KeepRecv { due: u8 }, KeepLeave { due: u8, token: bool }, KeepLook, KeepGetUp,
+    /// `found`: is about to run an actor. Does somebody else wait for the deadlines?
+    HandWatch { due: u8 }, HandGuard { due: u8 },
+    /// Has added the earliest deadline.
+    AddWatch { due: u8 }, AddGuard { due: u8 },
 }
 @derive(Copy, Eq, Hash)
 struct Pool {
@@ -33,11 +41,16 @@ struct Pool {
     idle: u8 = 0, searching: u8 = 0, watch: bool = false, tokens: u8 = 0,
     /// How many actors may still be pushed, and how many may still block.
     pushes: u8, blocks: u8 = 1,
+    /// Time passes from 0 to 2. An actor may wait for 1 and one for 2. `guard` is the earliest time at
+    /// which a sleeping worker has promised to wake up, or 0.
+    time: u8 = 0, first: bool = false, second: bool = false, guard: u8 = 0,
+    /// How many deadlines may still be added.
+    alarms: u8 = 0,
 }
 
-@derive(Copy, Eq, Hash) enum Move { Step(u8), Push(u8), Finish(u8), Block(u8), Timeout(u8) }
-@derive(Copy, Eq) enum Slip { None, WaitForToken, IdleAfterLook, NoWatch, QuietStart }
-@derive(Copy) struct Sched { slip: Slip = Slip.None, pushes: u8 = 3 }
+@derive(Copy, Eq, Hash) enum Move { Step(u8), Push(u8), Finish(u8), Block(u8), Timeout(u8), Alarm { by: u8, due: u8 }, Tick }
+@derive(Copy, Eq) enum Slip { None, WaitForToken, IdleAfterLook, NoWatch, QuietStart, LaterGuard, NoHandover }
+@derive(Copy) struct Sched { slip: Slip = Slip.None, pushes: u8 = 3, alarms: u8 = 0 }
 
 fn at(p: Pool, i: u8) -> At { if i == 0 { p.w0 } else if i == 1 { p.w1 } else { p.out } }
 fn go(p: Pool, i: u8, a: At) -> Pool { if i == 0 { Pool { w0: a, ..p } } else if i == 1 { Pool { w1: a, ..p } } else { Pool { out: a, ..p } } }
@@ -59,6 +72,16 @@ fn steal_of(p: Pool, i: u8) -> Option<Pool> {
 }
 fn anywhere_of(p: Pool, i: u8) -> Option<Pool> { if near_of(p, i) is .Some(x) { .Some(x) } else { steal_of(p, i) } }
 
+/// The earliest deadline, or 0.
+fn next_due(p: Pool) -> u8 { if p.first { 1 } else if p.second { 2 } else { 0 } }
+fn due_now(p: Pool) -> bool { next_due(p) != 0 && next_due(p) <= p.time }
+/// `look`: any queue, then a deadline that has passed.
+fn look_of(p: Pool, i: u8) -> Option<Pool> {
+    if anywhere_of(p, i) is .Some(x) { return .Some(x) }
+    if !due_now(p) { return .None }
+    .Some(if p.first { Pool { first: false, ..p } } else { Pool { second: false, ..p } })
+}
+
 fn step_of(m: Sched, p: Pool, i: u8) -> Option<Pool> {
     match at(p, i) {
         .Near => .Some(if near_of(p, i) is .Some(x) { go(x, i, .Found) } else if hunting(p, i) { go(p, i, .Steal) } else { go(p, i, .SearchOn) })
@@ -70,11 +93,12 @@ fn step_of(m: Sched, p: Pool, i: u8) -> Option<Pool> {
         }
         .IdleOn => .Some(go(Pool { idle: p.idle + 1, ..p }, i, if m.slip == Slip.IdleAfterLook { .SleepOrWatch } else { .LookAgain }))
         .LookAgain => {
-            if anywhere_of(p, i) is .Some(x) { return .Some(go(x, i, if m.slip == Slip.IdleAfterLook { .Found } else { .GetUp })) }
+            if look_of(p, i) is .Some(x) { return .Some(go(x, i, if m.slip == Slip.IdleAfterLook { .Found } else { .GetUp })) }
             .Some(go(p, i, if m.slip == Slip.IdleAfterLook { .IdleOn } else { .SleepOrWatch }))
         }
-        .GetUp | .WatchGetUp => {
-            let then: At = if at(p, i) == At.GetUp { .Found } else { .Relieved { holds: true } }
+        .GetUp | .WatchGetUp | .KeepGetUp => {
+            let then: At = if at(p, i) == At.GetUp { .Found } else if at(p, i) == At.KeepGetUp { .Found } else { .Relieved { holds: true } }
+            if at(p, i) == At.KeepGetUp && p.idle > 0 { return .Some(go(hunt(Pool { idle: p.idle - 1, searching: p.searching + 1, ..p }, i, true), i, then)) }
             if p.idle > 0 { return .Some(go(Pool { idle: p.idle - 1, ..p }, i, .GotUp { watching: at(p, i) == At.WatchGetUp })) }
             if m.slip == Slip.WaitForToken { return .Some(go(p, i, .HeldRecv)) }
             if p.tokens > 0 { return .Some(go(hunt(Pool { tokens: p.tokens - 1, ..p }, i, true), i, then)) }
@@ -85,15 +109,25 @@ fn step_of(m: Sched, p: Pool, i: u8) -> Option<Pool> {
             .Some(if m.slip == Slip.QuietStart { go(p, i, then) } else { go(hunt(Pool { searching: p.searching + 1, ..p }, i, true), i, then) })
         }
         .HeldRecv => if p.tokens > 0 { .Some(go(hunt(Pool { tokens: p.tokens - 1, ..p }, i, true), i, .Found)) } else { .None }
-        .SleepOrWatch => .Some(go(p, i, if p.idle >= 2 { .Recv } else { .Swap }))
+        .SleepOrWatch => .Some(go(p, i, if p.idle >= 2 { .Peek } else { .Swap }))
+        .Peek => .Some(go(p, i, if next_due(p) == 0 { .Recv } else { .Guard { due: next_due(p) } }))
+        .Guard { due } => .Some(if p.guard == 0 || p.guard > due { go(Pool { guard: due, ..p }, i, .KeepRecv { due }) } else { go(p, i, .Recv) })
+        .KeepRecv { due } => if p.tokens > 0 { .Some(go(hunt(Pool { tokens: p.tokens - 1, ..p }, i, true), i, .KeepLeave { due, token: true })) } else { .None }
+        .KeepLeave { due, token } => .Some(go(Pool { guard: if p.guard == due { 0 } else { p.guard }, ..p }, i, if token { .Near } else { .KeepLook }))
+        .KeepLook => .Some(if look_of(p, i) is .Some(x) { go(x, i, .KeepGetUp) } else { go(p, i, .SleepOrWatch) })
+        .HandWatch { due } => .Some(go(p, i, if p.watch { .Run } else { .HandGuard { due } }))
+        .HandGuard { due } => .Some(go(p, i, if p.guard == 0 || p.guard > due { .FoundWake } else { .Run }))
+        .AddWatch { due } => .Some(go(p, i, if p.watch { .Run } else { .AddGuard { due } }))
+        .AddGuard { due } => .Some(go(p, i, if p.guard == 0 || (p.guard > due && m.slip != Slip.LaterGuard) { .PushedWake } else { .Run }))
         .Swap => .Some(go(Pool { watch: true, ..p }, i, if p.watch { .Recv } else { .WatchRecv }))
         .Recv => if p.tokens > 0 { .Some(go(hunt(Pool { tokens: p.tokens - 1, ..p }, i, true), i, .Near)) } else { .None }
         .WatchRecv => if p.tokens > 0 { .Some(go(hunt(Pool { tokens: p.tokens - 1, ..p }, i, true), i, .Relieved { holds: false })) } else { .None }
-        .WatchLook => .Some(if anywhere_of(p, i) is .Some(x) { go(x, i, .WatchGetUp) } else { go(p, i, .WatchEnd) })
+        .WatchLook => .Some(if look_of(p, i) is .Some(x) { go(x, i, .WatchGetUp) } else { go(p, i, .WatchEnd) })
         .WatchEnd => .Some(go(Pool { watch: false, ..p }, i, .SleepOrWatch))
         .Relieved { holds } => .Some(go(Pool { watch: false, ..p }, i, if holds { .Found } else { .Near }))
         .Found => .Some(if hunting(p, i) { go(hunt(Pool { searching: p.searching - 1, ..p }, i, false), i, .FoundLook) } else { go(p, i, .Run) })
-        .FoundLook => .Some(go(p, i, if p.idle > 0 && p.q0 + p.q1 + p.qo > 0 { .FoundWake } else { .Run }))
+        .FoundLook => .Some(go(p, i, if p.idle == 0 { .Run } else if p.q0 + p.q1 + p.qo > 0 { .FoundWake }
+            else if next_due(p) == 0 || m.slip == Slip.NoHandover { .Run } else { .HandWatch { due: next_due(p) } }))
         .FoundWake | .PushedWake => .Some(if p.idle > 0 { go(Pool { idle: p.idle - 1, ..p }, i, .Send) } else { go(p, i, .Run) })
         .Send => .Some(go(Pool { searching: p.searching + 1, ..p }, i, .Token))
         .Token => .Some(go(Pool { tokens: p.tokens + 1, ..p }, i, .Run))
@@ -104,14 +138,15 @@ fn step_of(m: Sched, p: Pool, i: u8) -> Option<Pool> {
 }
 
 impl verify.Named<Move> for Sched {
-    fn action_name(_m: Self, a: Move) -> str { match a { .Step(i) => "step $i", .Push(i) => "push $i", .Finish(i) => "finish $i", .Block(i) => "block $i", .Timeout(i) => "timeout $i" } }
+    fn action_name(_m: Self, a: Move) -> str { match a { .Step(i) => "step $i", .Push(i) => "push $i", .Finish(i) => "finish $i", .Block(i) => "block $i", .Timeout(i) => "timeout $i", .Alarm { by, due } => "alarm $by for $due", .Tick => "tick" } }
 }
 impl verify.Model<Pool, Move> for Sched {
-    fn init(m: Self, mut out: Vec<Pool>) { out.push(Pool { pushes: m.pushes }) }
+    fn init(m: Self, mut out: Vec<Pool>) { out.push(Pool { pushes: m.pushes, alarms: m.alarms }) }
     fn actions(m: Self, p: Pool, mut out: Vec<Move>) {
-        for i: u8 in 0..3 { for a in [Move.Step(i), Move.Push(i), Move.Finish(i), Move.Block(i), Move.Timeout(i)] {
+        for i: u8 in 0..3 { for a in [Move.Step(i), Move.Push(i), Move.Finish(i), Move.Block(i), Move.Timeout(i), Move.Alarm { by: i, due: 1 }, Move.Alarm { by: i, due: 2 }] {
             if verify.Model.step(m, p, a) is .Some(_) { out.push(a) }
         } }
+        if verify.Model.step(m, p, Move.Tick) is .Some(_) { out.push(.Tick) }
     }
     fn step(m: Self, p: Pool, a: Move) -> Option<Pool> {
         match a {
@@ -123,7 +158,19 @@ impl verify.Model<Pool, Move> for Sched {
             }
             .Finish(i) => if i < 2 && at(p, i) == At.Run { .Some(go(p, i, .Near)) } else { .None }
             .Block(i) => if i < 2 && at(p, i) == At.Run && p.blocks > 0 { .Some(go(Pool { blocks: p.blocks - 1, ..p }, i, .Blocked)) } else { .None }
-            .Timeout(i) => if i < 2 && at(p, i) == At.WatchRecv { .Some(go(p, i, .WatchLook)) } else { .None }
+            .Timeout(i) => {
+                if i == 2 { return .None }
+                if at(p, i) == At.WatchRecv { return .Some(go(p, i, .WatchLook)) }
+                if at(p, i) is .KeepRecv { due } && due <= p.time { return .Some(go(p, i, .KeepLeave { due, token: false })) }
+                .None
+            }
+            .Alarm { by, due } => {
+                if by == 2 || at(p, by) != At.Run || p.alarms == 0 || due <= p.time || (due == 1 && p.first) || (due == 2 && p.second) { return .None }
+                let x = Pool { alarms: p.alarms - 1, first: p.first || due == 1, second: p.second || due == 2, ..p }
+                .Some(if next_due(x) == due { go(x, by, .AddWatch { due }) } else { x })
+            }
+            // Without deadlines, time does not matter.
+            .Tick => if p.time < 2 && m.alarms > 0 { .Some(Pool { time: p.time + 1, ..p }) } else { .None }
         }
     }
     fn check(_m: Self, p: Pool, mut broken: Vec<verify.FailureId>) {
@@ -131,26 +178,31 @@ impl verify.Model<Pool, Move> for Sched {
         let waits = p.q0 + p.q1 + p.qo > 0
         if waits && lies(p.w0) && lies(p.w1) && p.out == At.Run && p.tokens == 0 { flag(mut broken, "all_asleep_with_work") }
         if waits && p.tokens == 0 && p.out == At.Run && ((p.w0 == At.Recv && p.w1 == At.Blocked) || (p.w1 == At.Recv && p.w0 == At.Blocked)) { flag(mut broken, "asleep_beside_blocked_worker") }
+        // Whoever sleeps now does not wake up before time goes on, which it need not do.
+        if due_now(p) && p.tokens == 0 && p.out == At.Run && (oversleeps(p, p.w0) || oversleeps(p, p.w1))
+            && (oversleeps(p, p.w0) || p.w0 == At.Blocked) && (oversleeps(p, p.w1) || p.w1 == At.Blocked) { flag(mut broken, "deadline_missed") }
     }
 }
 /// Has taken an actor out of a queue, but does not run it yet.
-fn holds(a: At) -> bool { a is .GetUp | .GotUp { .. } | .HeldRecv | .WatchGetUp }
+fn holds(a: At) -> bool { a is .GetUp | .GotUp { .. } | .HeldRecv | .WatchGetUp | .KeepGetUp }
+fn oversleeps(p: Pool, a: At) -> bool { if a is .KeepRecv { due } { due > p.time } else { a == At.Recv } }
 /// Asleep without a timeout.
 fn lies(a: At) -> bool { a == At.Recv }
 
-@derive(Copy, Eq, Hash) enum Want { Waits, Empty }
+@derive(Copy, Eq, Hash) enum Want { Waits, Empty, Due, NoneDue }
 impl verify.Temporal<Pool, Move, Want, Fair> for Sched {
-    fn holds(_m: Self, w: Want, p: Pool) -> bool { 
+    fn holds(_m: Self, w: Want, p: Pool) -> bool {
         let none = p.q0 + p.q1 + p.qo == 0 && !holds(p.w0) && !holds(p.w1)
-        match w { .Waits => !none, .Empty => none }
-     }
+        match w { .Waits => !none, .Empty => none, .Due => due_now(p), .NoneDue => !due_now(p) }
+    }
     /// Every thread goes on, and every handler returns, except for the ones that block on purpose.
     fn law(_m: Self, a: Move) -> Option<Fair> {
-        match a { .Step(i) | .Finish(i) => .Some(Fair { who: i }), .Timeout(i) => .Some(Fair { who: i + 3 }), .Push(_) | .Block(_) => .None }
+        match a { .Step(i) | .Finish(i) => .Some(Fair { who: i }), .Timeout(i) => .Some(Fair { who: i + 3 }), .Push(_) | .Block(_) | .Alarm { .. } | .Tick => .None }
     }
     fn law_bit(_m: Self, l: Fair) -> u8 { l.who }
     fn properties(_m: Self, mut props: Vec<verify.Property<Want>>, mut fair: Vec<verify.Fairness<Fair>>) {
         props.push(.LeadsTo { trigger: .Waits, response: .Empty })
+        props.push(.LeadsTo { trigger: .Due, response: .NoneDue })
         for i: u8 in 0..5 { fair.push(.Weak(Fair { who: i })) }
     }
 }
@@ -159,8 +211,13 @@ fn sched(m: Sched) -> verify.Spec<Sched, Pool, Move, verify.Exact<Sched, Pool>> 
 test "scheduler: no actor waits forever while a worker is free" {
     let sp = sched(Sched {})
     let space = sp.explore(.{ name: "scheduler" })
-    let _ = dbg(space.states_len())
     sp.liveness(space, .{ name: "scheduler" })
+}
+
+test "scheduler: every deadline is noticed" {
+    let sp = sched(Sched { pushes: 2, alarms: 2 })
+    let space = sp.explore(.{ name: "deadlines" })
+    sp.liveness(space, .{ name: "deadlines" })
 }
 
 fn slips(name: str, m: Sched) -> verify.BreakVerdict {
@@ -175,6 +232,8 @@ test "scheduler: planted mistakes are caught" {
         slips("waits for its token with an actor in hand", Sched { slip: .WaitForToken }),
         slips("looks once more before it counts as idle", Sched { slip: .IdleAfterLook }),
         slips("finds an actor before it sleeps, but does not say that there are more", Sched { slip: .QuietStart }),
+        slips("adds an earlier deadline and wakes nobody", Sched { slip: .LaterGuard, pushes: 2, alarms: 2 }),
+        slips("runs an actor and leaves the deadlines to nobody", Sched { slip: .NoHandover, pushes: 1, alarms: 2 }),
         slips("trusts in a watch that nobody keeps", Sched { slip: .NoWatch }),
     ])
 }

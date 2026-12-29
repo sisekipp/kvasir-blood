@@ -2,11 +2,11 @@
 
 ## 1. Models first
 
-- [ ] 1.1 Extend the life cycle model with `Resume`, a restart that stops the children, a wait, and a stop in each of these phases. Verify by complete exploration that children end first, that no queued message is lost or repeated, and that every state is handed over exactly once
-- [ ] 1.2 Verify as liveness that a restart always leads to a running or an ended actor, and that a stop request still always leads to the end
-- [ ] 1.3 Extend the scheduler model with deadlines that are due or not. Verify that a waiting actor starts although everything else is idle, and that a new earliest deadline is not missed
-- [ ] 1.4 Model watching with an actor that ends, a watcher that watches, stops watching and restarts, and a place that is used again. Verify that each notification arrives exactly once or, after `unwatch`, never
-- [ ] 1.5 Plant at least one mistake per property (mailbox lost, failed message repeated, `renew` before the children have ended, earlier deadline without a wake-up, end between look-up and entry of a watch) and verify with `assert_all_break` that each one is caught
+- [x] 1.1 Extend the life cycle model with `Resume`, a restart that stops the children, a wait, and a stop in each of these phases. Verify by complete exploration that children end first, that no queued message is lost or repeated, and that every state is handed over exactly once
+- [x] 1.2 Verify as liveness that a restart always leads to a running or an ended actor, and that a stop request still always leads to the end
+- [x] 1.3 Extend the scheduler model with deadlines that are due or not. Verify that a waiting actor starts although everything else is idle, and that a new earliest deadline is not missed
+- [x] 1.4 Model watching with an actor that ends, a watcher that watches, stops watching and restarts, and a place that is used again. Verify that each notification arrives exactly once or, after `unwatch`, never
+- [x] 1.5 Plant at least one mistake per property (mailbox lost, failed message repeated, `renew` before the children have ended, earlier deadline without a wake-up, end between look-up and entry of a watch) and verify with `assert_all_break` that each one is caught
 
 ## 2. Decision and restart
 
