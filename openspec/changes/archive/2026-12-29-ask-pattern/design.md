@@ -2,7 +2,7 @@
 
 ## Context
 
-See `proposal.md` for the motivation. `kvasir.actor` works as described in the designs of [`actor-core`](../archive/2026-12-29-actor-core/design.md) and [`supervision`](../archive/2026-12-29-supervision/design.md). Two parts of it matter here: rare events reach an actor on a path of their own, so they cost messages nothing, and the scheduler keeps deadlines.
+See `proposal.md` for the motivation. `kvasir.actor` works as described in the designs of [`actor-core`](../2026-12-29-actor-core/design.md) and [`supervision`](../2026-12-29-supervision/design.md). Two parts of it matter here: rare events reach an actor on a path of their own, so they cost messages nothing, and the scheduler keeps deadlines.
 
 Checked against **Blood 0.0.26** on Linux x86-64 with small programs that are not part of this change. The Blood documentation it relies on: [ownership](https://github.com/anomalyco/blood/blob/HEAD/docs/guide/ownership.md), [effects](https://github.com/anomalyco/blood/blob/HEAD/docs/guide/effects.md), [concurrency](https://github.com/anomalyco/blood/blob/HEAD/docs/guide/concurrency.md) and [`verify`](https://github.com/anomalyco/blood/tree/HEAD/pkg/verify).
 
