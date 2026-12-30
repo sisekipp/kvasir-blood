@@ -83,8 +83,10 @@ blood run kvasir.examples.account.main
 | **Óðrerir** | | |
 | [`streams`](openspec/changes/archive/2026-12-30-streams/proposal.md) | [Many elements from actor to actor](stream/README.md), at the pace of the slower one | Works |
 | [`persistence`](openspec/changes/archive/2026-12-30-persistence/proposal.md) | [State that survives the end of the program](persist/README.md), in files, SQLite, PostgreSQL or a store of your own | Works |
-| [`projections`](openspec/changes/projections/proposal.md) | [Read the events of all actors in one order](persist/README.md#the-events-of-all-actors), and keep sums and lists of them | Works |
-| **Boðn** | Remoting, cluster, sharding | Later |
+| [`projections`](openspec/changes/archive/2026-12-30-projections/proposal.md) | [Read the events of all actors in one order](persist/README.md#the-events-of-all-actors), and keep sums and lists of them | Works |
+| **Boðn** | | |
+| [`remoting`](openspec/changes/remoting/proposal.md) | Tell, ask and watch actors in another program or on another machine | Planned |
+| | Cluster, sharding | Later |
 
 ## How fast
 
@@ -120,7 +122,7 @@ The designs of [the core](openspec/changes/archive/2026-12-29-actor-core/design.
 [timers](openspec/changes/archive/2026-12-29-timers/design.md#9-performance), of
 [streams](openspec/changes/archive/2026-12-30-streams/design.md#10-performance), of
 [persistence](openspec/changes/archive/2026-12-30-persistence/design.md#10-performance) and of
-[views](openspec/changes/projections/design.md#9-performance) have all numbers. [`bench`](bench/main.blood) and
+[views](openspec/changes/archive/2026-12-30-projections/design.md#9-performance) have all numbers. [`bench`](bench/main.blood) and
 [`persist_bench`](persist_bench/main.blood) are the programs.
 
 ## How it is tested
