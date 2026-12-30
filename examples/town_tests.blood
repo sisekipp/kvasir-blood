@@ -1,0 +1,65 @@
+namespace kvasir.examples.town
+
+/// Both programs in one test, connected by a hub instead of a network.
+struct Map {}
+impl kvasir.actor.App<Actor, Msg, Wrong> for Map {
+    fn handle(_m: Self, now: u64, mut a: Actor, move e: kvasir.actor.Event<Msg, Wrong>, c: kvasir.actor.Context<Actor, Msg, Wrong>) -> Result<kvasir.actor.Next, Wrong> {
+        provide { kvasir.actor.RehearsalClock(now), kvasir.remote.NoCable } { step(mut a, move e, c) }
+    }
+    fn decide(_m: Self, a: Actor, _f: Wrong, past: kvasir.actor.Past) -> kvasir.actor.Directive { decide(a, past) }
+    fn renew(_m: Self, move a: Actor) -> Actor { renew(move a) }
+    fn finish(_m: Self, move _a: Actor, _x: kvasir.actor.Exit<Wrong>) -> Result<(), Wrong> { .Ok(()) }
+    fn discard(_m: Self, move _msg: Msg) {}
+}
+
+test "the shop has paid everything once, wherever the connection breaks" (seed: u64, mut tape: std.Tape) {
+    let _ = seed
+    let r = kvasir.actor.Rehearsal.open<Map, Actor, Msg, Wrong>(Map {}, .{ max_actors: 16 })
+    let hub: kvasir.actor.Ref<kvasir.remote.Word<Msg>> = r.start(Actor.Hub(kvasir.remote.Hub.new()))
+    let _: kvasir.actor.Ref<Msg> = r.start(Actor.Office { way: .Hub { hub } })
+    let shop: kvasir.actor.Ref<Msg> = r.start(shop_new(.Hub { hub }, 5))
+    let paid: u64 = 0
+    let back: u64 = 0
+    let done = false
+    for _ in 0..10_000 {
+        if tape.pick(150) == 0 { let _ = r.me().tell(hub, kvasir.remote.cut(.None)) }
+        // Sometimes for so long that each side regards the other one as gone.
+        if tape.pick(600) == 0 && back == 0 { let _ = r.me().tell(hub, kvasir.remote.down()); back = r.now() + 31_000_000_000 }
+        if back != 0 && r.now() >= back { let _ = r.me().tell(hub, kvasir.remote.up()); back = 0 }
+        let all = r.ready()
+        if all.len() > 0 { let _ = r.turn(all[tape.pick(all.len())]) } else { let _ = r.tick() }
+        for s in r.picture().states() { if s is .Bank(b) { paid = b.cents } }
+        // The shop ends when it knows that the bank has everything.
+        while move r.next() is .Some(e) { if e is .ChildEnded { child, exit: .Stopped } { if child == shop.id() { done = true } } }
+        if done { break }
+    }
+    assert done && paid == 125
+    r.close()
+}
+
+/// `town.proto` in the first version of this program. Bills that are written with it still have to work.
+const FIRST: str = "syntax = \"proto3\";\npackage kvasir.examples.town;\nmessage Deal { oneof what { Payment paid_in = 1; Empty how_much = 2; } }\nmessage Payment { uint64 number = 1; uint64 cents = 2; }\nmessage Empty {}\nmessage Sum { uint64 cents = 1; }\n"
+fn lock_of(text: str) -> Option<proto.gen.ProtoLock> { let made = proto.gen.build_one("town.proto", text); if made.schema is .Some(s) { .Some(proto.gen.build_lock(s, proto.gen.EmitProtoOptions {})) } else { .None } }
+fn breaks_with(text: str) -> str {
+    let (.Some(old), .Some(new)) = (lock_of(FIRST), lock_of(text)) else { return "cannot be read" }
+    proto.gen.render_breaking(proto.gen.check_breaking(old, new, .Wire))
+}
+
+test "the messages of today fit those of the first version" {
+    provide { std.sys.SystemFs } { assert breaks_with(std.sys.Fs.read_text("examples/town.proto")?) == "" }
+    // One more field is no problem, and another type is one.
+    assert breaks_with(FIRST.replace("cents = 2;", "cents = 2; string note = 3;")) == ""
+    assert breaks_with(FIRST.replace("uint64 cents = 2;", "string cents = 2;")) != ""
+}
+
+test "a newer shop and an older bank understand each other" {
+    // One more field in the payment: number 3, a text.
+    let payment: Vec<u8> = [8, 7, 16, 25, 26, 2, 104, 105]
+    let deal: Vec<u8> = [10, payment.len().to_u8()]
+    deal.push_bytes(payment.view_of())
+    let d: Option<Deal> = kvasir.remote.Wire.read(deal.view_of())
+    assert d is .Some(x) && x.what is .Some(.PaidIn(p)) && p.number == 7 && p.cents == 25
+    // A question that the bank does not know yet: number 9.
+    let odd: Option<Deal> = kvasir.remote.Wire.read([74, 0])
+    assert odd is .Some(x) && x.what is .None
+}

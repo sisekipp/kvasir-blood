@@ -1,0 +1,61 @@
+/// Actors in different programs. See `remote/README.md`.
+namespace kvasir.remote
+
+/// A message that can be written down. Types that `proto.gen` has made from a `.proto` file need two
+/// lines for it, and `write_json` is for a quick start. There is no way to write a local address or the
+/// right to answer.
+pub trait Wire {
+    fn write(p: Self, mut out: std.bytes.Bytes);
+    /// `None` if this is not such a message.
+    fn read(b: [u8]) -> Option<Self> from {};
+}
+
+/// For `Wire.write` and `Wire.read` of any type that Blood can write as JSON. Protobuf is smaller, faster,
+/// and can change.
+pub fn write_json<T: std.Json>(p: T, mut out: std.bytes.Bytes) { out.push_str(std.json.encode(p)) }
+pub fn read_json<T: std.Json + std.Storable>(b: [u8]) -> Option<T> { (try std.json.decode_bytes<T>(b)).ok() }
+
+/// For actors that never answer.
+@derive(Copy, Eq, Hash, Show)
+pub struct Nothing {}
+impl Wire for Nothing {
+    fn write(_p: Self, mut _out: std.bytes.Bytes) {}
+    fn read(b: [u8]) -> Option<Self> { if b.len == 0 { .Some(Nothing {}) } else { .None } }
+}
+
+/// What two programs have to know so that they talk to each other. It does not show itself.
+@derive(Eq, Hash)
+pub struct Key { priv bytes: Vec<u8> }
+impl std.Show for Key { fn show(_k: Self, mut out: str) { out.push("a key") } }
+/// The shortest key. A long random one is better, because everybody who can connect can try to
+/// guess it.
+pub const MIN_KEY: u64 = 16
+/// Traps if it is too short. Read it from a file or a variable, and never write it into a program.
+pub fn Key.new(text: str) -> Key
+requires text.len() >= MIN_KEY
+{
+    let bytes: Vec<u8> = []
+    bytes.push_bytes(std.bytes.of_str(text))
+    Key { bytes }
+}
+
+/// The proof that somebody knows the key: over the side that proves it, the label, and everything that
+/// both sides have said. Each part has its length in front of it, so that no two conversations look
+/// the same.
+fn prove(key: Key, side: u8, label: str, said: [u8], last: [u8]) -> Vec<u8> {
+    let h = std.crypto.HmacSha256.new(key.bytes.view_of())
+    h.update([side])
+    part(mut h, std.bytes.of_str(label))
+    part(mut h, said)
+    part(mut h, last)
+    let out = h.finish()
+    let v: Vec<u8> = []
+    for b in out { v.push(b) }
+    v
+}
+fn part(mut h: std.crypto.HmacSha256, b: [u8]) {
+    let n = std.bytes.Bytes.with_capacity(8)
+    n.push_u64_le(b.len)
+    h.update(n.view_of())
+    h.update(b)
+}

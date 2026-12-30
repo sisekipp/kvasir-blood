@@ -1,0 +1,251 @@
+namespace kvasir.remote
+
+test "remote: messages arrive in order" {
+    let r = stage(room())
+    let t = two(r)
+    for i in upto(20) { assert pay(t, i) }
+    r.settle()
+    assert notes_of(r, 1) == [Notice.Met]
+    assert notes_of(r, 2) == [Notice.Met]
+    assert bank_of(r).got == upto(20)
+    r.close()
+}
+
+fn tell(t: Two, name: str, d: Deal) -> bool { far_of(t.near, name).tell(t.shop, AsJson<Deal> { it: d.clone() }).is_ok() }
+fn inquire(t: Two, d: Deal, ms: u64) -> Option<kvasir.actor.AskId> needs { std.sys.Clock } { far_of(t.near, "bank").ask(t.shop, std.time.millis(ms.to_i64()), AsJson<Deal> { it: d.clone() }).ok() }
+fn ask_at(r: kvasir.actor.Rehearsal<Labs, Ta, Tm, Tf>, t: Two, d: Deal, ms: u64) -> Option<kvasir.actor.AskId> { provide { kvasir.actor.RehearsalClock(r.now()) } { inquire(t, d, ms) } }
+fn watch_at(r: kvasir.actor.Rehearsal<Labs, Ta, Tm, Tf>, t: Two, name: str) -> Option<kvasir.actor.AskId> { provide { kvasir.actor.RehearsalClock(r.now()) } { far_of(t.near, name).watch(t.shop) } }
+/// The outcomes of questions of the shop since the last time: the sum, or -1 if there was no answer.
+fn sums(r: kvasir.actor.Rehearsal<Labs, Ta, Tm, Tf>, t: Two) -> Vec<i64> {
+    let out: Vec<i64> = []
+    while move outcome(r, t) is .Some(e) {
+        match move e {
+            .Answered { msg: .Remote(w), .. } => { let a: Option<AsJson<u64>> = w.answer(); out.push(if a is .Some(x) { x.it.to_i64() } else { -2 }) }
+            .Unanswered { .. } => out.push(-1)
+            _ => out.push(-3)
+        }
+    }
+    out
+}
+fn ends(r: kvasir.actor.Rehearsal<Labs, Ta, Tm, Tf>, t: Two) -> Vec<Ended> {
+    let out: Vec<Ended> = []
+    while move outcome(r, t) is .Some(e) { if move e is .Answered { msg: .Remote(w), .. } { if w.ended() is .Some(x) { out.push(x) } } }
+    out
+}
+fn say(r: kvasir.actor.Rehearsal<Labs, Ta, Tm, Tf>, t: Two, w: Word<Tm>) { let _ = r.me().tell(t.hub, w.clone()) }
+fn whys(r: kvasir.actor.Rehearsal<Labs, Ta, Tm, Tf>) -> Vec<Why> { let out: Vec<Why> = []; for b in backs_of(r) { out.push(b.why) }; out }
+/// The address of a link: 0 is the control.
+fn link_at(p: Peer<Tm>, i: u64) -> kvasir.actor.Ref<Tm> { if i == 0 { p.link.widen() } else { p.lanes[i - 1].widen() } }
+fn parted(r: kvasir.actor.Rehearsal<Labs, Ta, Tm, Tf>, side: u8) -> Vec<Parted> { let out: Vec<Parted> = []; for n in notes_of(r, side) { if n is .Parted(p) { out.push(p) } }; out }
+fn met(r: kvasir.actor.Rehearsal<Labs, Ta, Tm, Tf>, side: u8) -> u64 { let n: u64 = 0; for x in notes_of(r, side) { if x == Notice.Met { n += 1 } }; n }
+
+test "remote: a name that nobody offers, and one that is offered later" {
+    let r = stage(room())
+    let t = two(r)
+    assert tell(t, "other", .PaidIn { cents: 5 })
+    r.settle()
+    let b = backs_of(r)
+    assert b.len() == 1 && b[0].name == "other" && b[0].why == Why.NoSuchName
+    let back: Option<AsJson<Deal>> = b[0].read()
+    assert back == .Some(AsJson<Deal> { it: .PaidIn { cents: 5 } })
+    assert t.back.offer(t.town, offer("other", t.bank))
+    assert tell(t, "other", .PaidIn { cents: 6 })
+    r.settle()
+    assert bank_of(r).got == [6u64] && backs_of(r).len() == 1
+    r.close()
+}
+
+test "remote: a name leads to the actor after its restart" {
+    let r = stage(room())
+    let t = two(r)
+    assert pay(t, 1) && tell(t, "bank", .Fail) && pay(t, 2)
+    r.settle()
+    assert bank_of(r).got == [1u64, 2] && bank_of(r).fails == 1 && backs_of(r).len() == 0
+    r.close()
+}
+
+test "remote: what cannot be read comes back, and the link goes on" {
+    let r = stage(room())
+    let t = two(r)
+    // Another version of the program, which writes something else.
+    let odd: Far<AsJson<bool>, AsJson<u64>, Tm> = t.near.far("bank")
+    assert odd.tell(t.shop, AsJson<bool> { it: true }).is_ok() && pay(t, 3)
+    r.settle()
+    assert whys(r) == [Why.NotUnderstood] && bank_of(r).got == [3u64]
+    // Nobody can answer such a question.
+    let q = provide { kvasir.actor.RehearsalClock(r.now()) } { odd.ask(t.shop, std.time.seconds(1), AsJson<bool> { it: true }) }
+    assert q.is_ok()
+    r.advance(std.time.seconds(1))
+    assert sums(r, t) == [-1i64]
+    r.close()
+}
+
+test "remote: too long for the limit, and the other way for large ones" {
+    let r = stage(room())
+    let small = Setup { longest: 100, largest: 100_000, ..setup("shop", "town") }
+    let t = two_with(r, small, setup("town", "shop"))
+    let text = "x".repeat(5_000)
+    let far = far_of(t.near, "bank")
+    assert far.tell(t.shop, AsJson<Deal> { it: .Big { text: text.clone() } }) is .Err(.TooLong { .. })
+    let large: Far<AsJson<Deal>, AsJson<u64>, Tm> = t.near.far_large("bank")
+    assert large.tell(t.shop, AsJson<Deal> { it: .Big { text: text.clone() } }).is_ok()
+    r.settle()
+    assert bank_of(r).got == [5_000u64]
+    r.close()
+}
+
+test "remote: a full mailbox over there gives the messages back" {
+    let r = stage(.{ max_actors: 16, mailbox: 8 })
+    let t = two(r)
+    // The hub has only as much room, so that some have to call again.
+    r.advance(std.time.millis(50))
+    // The bank gets no turn.
+    let sent: u64 = 0
+    for i in upto(30) { if pay(t, i) { sent += 1 }; for id in r.ready() { if id != t.bank.id() { let _ = r.turn(id) } } }
+    for _ in 0..200 { for id in r.ready() { if id != t.bank.id() { let _ = r.turn(id) } } }
+    r.settle()
+    let got = bank_of(r).got
+    assert got.len() == 8 && got.len() + backs_of(r).len() == sent
+    for w in whys(r) { assert w == Why.Full }
+    r.close()
+}
+
+test "remote: the connection breaks, and nothing is lost, doubled or out of order" (seed: u64, mut tape: std.Tape) {
+    let r = stage(room())
+    let t = two(r)
+    let next: u64 = 1
+    for _ in 0..40 {
+        match tape.pick(6) {
+            0 => say(r, t, cut(.Some(tape.pick(4))))
+            1 => say(r, t, cut(.None))
+            2 => r.advance(std.time.millis(tape.pick(300).to_i64()))
+            3 => r.settle()
+            4 => for _ in 0..tape.pick(40) { let all = r.ready(); if all.len() > 0 { let _ = r.turn(all[tape.pick(all.len())]) } }
+            _ => for _ in 0..tape.pick(5) { assert pay(t, next); next += 1 }
+        }
+    }
+    r.advance(std.time.seconds(10))
+    assert bank_of(r).got == upto(next - 1)
+    assert backs_of(r).len() == 0
+    assert parted(r, 1).len() == 0 && parted(r, 2).len() == 0
+    r.close()
+}
+
+test "remote: a question has one answer, also over a new connection" {
+    let r = stage(room())
+    let t = two(r)
+    assert pay(t, 3) && pay(t, 4)
+    assert ask_at(r, t, .HowMuch, 60_000) is .Some(_)
+    r.settle()
+    assert sums(r, t) == [7i64]
+    say(r, t, down())
+    r.settle()
+    assert ask_at(r, t, .HowMuch, 60_000) is .Some(_)
+    r.advance(std.time.seconds(3))
+    assert sums(r, t).len() == 0
+    say(r, t, up())
+    r.advance(std.time.seconds(3))
+    assert sums(r, t) == [7i64]
+    r.advance(std.time.seconds(100))
+    assert sums(r, t).len() == 0
+    r.close()
+}
+
+test "remote: no answer in time, and a late one is not heard" {
+    let r = stage(room())
+    let t = two(r)
+    assert ask_at(r, t, .Late, 100) is .Some(_)
+    r.advance(std.time.millis(99))
+    assert sums(r, t).len() == 0
+    r.advance(std.time.millis(2))
+    assert sums(r, t) == [-1i64]
+    let kept = bank_of(r).kept
+    assert kept.len() == 1 && !kept[0].give(t.town, AsJson<u64> { it: 1 })
+    r.advance(std.time.seconds(1))
+    assert sums(r, t).len() == 0
+    r.close()
+}
+
+test "remote: the asked program is gone" {
+    let r = stage(room())
+    let t = two(r)
+    r.settle()
+    assert ask_at(r, t, .Late, 40_000) is .Some(_)
+    r.settle()
+    say(r, t, down())
+    r.advance(std.time.seconds(39))
+    assert sums(r, t).len() == 0 && parted(r, 1) == [Parted.Silent]
+    r.advance(std.time.seconds(1))
+    assert sums(r, t) == [-1i64]
+    r.close()
+}
+
+test "remote: a watched actor ends, also while the connection is broken" {
+    for broken in [false, true] {
+        let r = stage(room())
+        let t = two(r)
+        r.settle()
+        assert watch_at(r, t, "bank") is .Some(_) && watch_at(r, t, "other") is .Some(_)
+        r.settle()
+        assert ends(r, t) == [Ended.NoSuchName]
+        if broken { say(r, t, down()); r.settle() }
+        let _ = r.me().stop(t.bank.id())
+        r.advance(std.time.seconds(2))
+        assert ends(r, t) == if broken { [] } else { [Ended.Actor] }
+        say(r, t, up())
+        r.advance(std.time.seconds(2))
+        assert ends(r, t) == if broken { [Ended.Actor] } else { [] }
+        // Whoever comes later is told at once.
+        assert watch_at(r, t, "bank") is .Some(_)
+        r.settle()
+        assert ends(r, t) == [Ended.Actor]
+        r.close()
+    }
+}
+
+test "remote: a watch that was taken back, and one that was made twice" {
+    let r = stage(room())
+    let t = two(r)
+    assert watch_at(r, t, "bank") is .Some(_) && watch_at(r, t, "bank") is .Some(_)
+    r.settle()
+    assert ends(r, t).len() == 0
+    let _ = r.me().stop(t.bank.id())
+    r.settle()
+    assert ends(r, t) == [Ended.Actor]
+    assert t.back.offer(t.town, offer("bank", r.start<Labs, Ta, Tm, Tf, Tm>(Ta.Bank(Bank {}))))
+    r.settle()
+    assert watch_at(r, t, "bank") is .Some(_) && far_of(t.near, "bank").unwatch(t.shop)
+    r.settle()
+    say(r, t, down())
+    r.advance(std.time.seconds(40))
+    assert ends(r, t).len() == 0
+    r.close()
+}
+
+test "remote: the cable is pulled, and both sides come to the same verdict" {
+    let r = stage(room())
+    let t = two(r)
+    assert pay(t, 1)
+    assert watch_at(r, t, "bank") is .Some(_)
+    r.settle()
+    say(r, t, down())
+    r.advance(std.time.seconds(29))
+    assert pay(t, 2)
+    r.settle()
+    assert ends(r, t).len() == 0 && parted(r, 1).len() == 0
+    r.advance(std.time.seconds(2))
+    assert ends(r, t) == [Ended.Program]
+    assert parted(r, 1) == [Parted.Silent] && parted(r, 2) == [Parted.Silent]
+    assert whys(r) == [Why.NotSent]
+    // From now on a message comes back at once.
+    assert pay(t, 3)
+    r.settle()
+    assert whys(r) == [Why.NotSent, Why.NotSent]
+    say(r, t, up())
+    r.advance(std.time.seconds(2))
+    assert met(r, 1) == 2 && met(r, 2) == 2
+    assert pay(t, 4)
+    r.settle()
+    assert bank_of(r).got == [1u64, 4] && whys(r).len() == 2
+    r.close()
+}

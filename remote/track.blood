@@ -1,0 +1,145 @@
+/// One direction of a session: a stream of bytes that goes on over a new connection where the old
+/// one has ended. Both sides count its bytes. So one number says what has arrived, and one buffer
+/// holds what may have to be sent again.
+namespace kvasir.remote
+
+/// The parts of the stream. Each one begins with its length and its kind. `GONE` is a
+/// message that has come back already.
+const GONE: u8 = 0
+const NAME: u8 = 1
+const TELL: u8 = 2
+const ASK: u8 = 3
+const ANSWER: u8 = 4
+const NONE: u8 = 5
+const BACK: u8 = 6
+const WATCH: u8 = 7
+const ENDED: u8 = 8
+const LEAVE: u8 = 9
+/// Not a part of the stream: how much of the other direction has been dealt with, and a sign of life
+/// and the goodbye of the control connection.
+const ACK: u8 = 16
+const PING: u8 = 17
+const BYE: u8 = 18
+/// The length and the kind.
+const HEAD: u64 = 5
+/// What a frame needs at most besides a body.
+const EXTRA: u64 = 64
+
+@derive(Eq, Hash, Show)
+struct Track {
+    /// What the other side has not confirmed, from `head` on.
+    out: Spool = Spool {},
+    /// The position of the first byte in `out`.
+    from: u64 = 0,
+    /// Up to here it was written into this connection, and into any.
+    sent: u64 = 0, most: u64 = 0,
+    /// How much of the other direction has been dealt with, and how much of that it was told over this
+    /// connection. `NOTHING` before the first time.
+    got: u64 = 0, told: u64 = NOTHING,
+    /// Whether the other side has said where to go on.
+    open: bool = false,
+    /// It still waits for the number that settles what came before this connection.
+    owes: bool = false,
+}
+const NOTHING: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+/// Bytes that are added at the end and taken away at the beginning.
+struct Spool { data: std.bytes.Bytes = std.bytes.Bytes.new(), head: u64 = 0 }
+impl std.Eq for Spool { fn eq(a: Self, b: Self) -> bool { a.view() == b.view() } }
+impl std.Hash for Spool { fn hash(s: Self) -> u64 { s.view().hash() } }
+impl std.Show for Spool { fn show(s: Self, mut out: str) { out.push("${s.len()} bytes") } }
+@inline
+fn Spool.len(s: Spool) -> u64 { s.data.len() - s.head }
+fn Spool.view(s: Spool) -> [u8] { s.data.view_range(s.head, s.data.len()) }
+/// Takes away the first `n` bytes. The others move only when more than half is empty.
+fn Spool.drop(mut s: Spool, n: u64) {
+    s.head += n
+    if s.head == s.data.len() { s.data.clear(); s.head = 0 }
+    else if s.head > s.data.len() / 2 && s.head > 4096 { s.data.consume(s.head); s.head = 0 }
+}
+
+/// Everything that has not been confirmed, in bytes.
+@inline
+fn Track.waiting(t: Track) -> u64 { t.out.len() }
+fn Track.end(t: Track) -> u64 { t.from + t.out.len() }
+
+/// Begins a frame and answers where it is. `Track.close` completes it.
+@inline
+fn Track.begin(mut t: Track, kind: u8) -> u64 {
+    let at = t.out.data.len()
+    t.out.data.push_u32_le(0)
+    t.out.data.push_byte(kind)
+    at
+}
+@inline
+fn Track.close(mut t: Track, at: u64) { let n = t.out.data.len() - at - 4; t.out.data.put_u32_le(at, n.to_u32()) }
+/// A frame that only consists of a number and perhaps a reason.
+fn Track.note(mut t: Track, kind: u8, number: u64, why: u8) {
+    let at = t.begin(kind)
+    t.out.data.push_u64_le(number)
+    t.out.data.push_byte(why)
+    t.close(at)
+}
+
+/// The other side has dealt with everything before `to`. False if that cannot be.
+fn Track.confirmed(mut t: Track, to: u64) -> bool {
+    if to < t.from || to > t.sent { return false }
+    t.out.drop(to - t.from)
+    t.from = to
+    true
+}
+
+/// A new connection. Until `resumed`, nothing of the stream can be written into it. `tells` says
+/// whether the other side has to be told first where to go on.
+fn Track.attach(mut t: Track, tells: bool) { t.open = false; t.owes = true; t.told = if tells { NOTHING } else { t.got } }
+/// The other side has dealt with everything before `to`, and wants the rest. It is not forgotten yet:
+/// what has come back from there may be among what the other side sends again. False if it cannot be.
+fn Track.resumed(mut t: Track, to: u64) -> bool {
+    if to < t.from || to > t.end() || to > t.most { return false }
+    t.sent = to
+    t.open = true
+    true
+}
+/// Puts everything that has not been written into this connection into `w`, and behind it how much was
+/// received. The order matters: whoever is told that a message has been dealt with must know by then
+/// if it has come back.
+fn Track.fill(mut t: Track, mut w: std.bytes.Bytes) {
+    if t.told == NOTHING { t.told = t.got; loose(mut w, ACK, t.got) }
+    if !t.open { return }
+    if t.sent < t.end() {
+        w.push_bytes(t.out.data.view_range(t.out.head + t.sent - t.from, t.out.data.len()))
+        t.sent = t.end()
+        t.most = std.num.max(t.most, t.sent)
+    }
+    if t.told != t.got || t.owes { t.told = t.got; t.owes = false; loose(mut w, ACK, t.got) }
+}
+/// A frame that is not a part of the stream.
+fn loose(mut w: std.bytes.Bytes, kind: u8, number: u64) {
+    w.push_u32_le(9)
+    w.push_byte(kind)
+    w.push_u64_le(number)
+}
+
+/// The length of the next frame in `b` from `at` on, with its head, or 0 if it is not complete.
+@inline
+fn frame_len(b: [u8], at: u64) -> u64 {
+    if b.len - at < HEAD { return 0 }
+    let n = std.bytes.load_u32_le(b, at).to_u64() + 4
+    if b.len - at < n { 0 } else { n }
+}
+/// Whether the frame that begins at `at` can be right: not longer than `most`, and not too short.
+@inline
+fn frame_ok(b: [u8], at: u64, most: u64) -> bool {
+    if b.len - at < 4 { return true }
+    let n = std.bytes.load_u32_le(b, at).to_u64()
+    n >= 1 && n <= most
+}
+
+/// Where in `out.data` the frame at this position of the stream is, without its length. `None` if it is
+/// gone.
+fn Track.frame_at(t: Track, at: u64) -> Option<(u64, u64)> {
+    if at < t.from || at >= t.end() { return .None }
+    let i = t.out.head + at - t.from
+    let n = frame_len(t.out.data.view_of(), i)
+    if n == 0 { .None } else { .Some((i + 4, i + n)) }
+}

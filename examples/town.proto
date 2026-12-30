@@ -1,0 +1,21 @@
+syntax = "proto3";
+package kvasir.examples.town;
+
+// What a shop can say to the bank.
+message Deal {
+  oneof what {
+    Payment paid_in = 1;
+    Empty how_much = 2;
+  }
+}
+message Payment {
+  // Each payment has a number of its own, so that the bank recognises one that comes twice.
+  uint64 number = 1;
+  uint64 cents = 2;
+}
+message Empty {}
+
+// What the bank answers.
+message Sum {
+  uint64 cents = 1;
+}

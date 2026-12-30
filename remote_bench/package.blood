@@ -1,0 +1,10 @@
+Package {
+    name: "kvasir.remote.bench"
+    entry: "kvasir.remote.bench.main"
+    deps: [
+        Dep { name: "kvasir.actor", source: .Path { path: "../actor" }, caps: [] },
+        Dep { name: "kvasir.remote", source: .Path { path: "../remote" }, caps: [.Clock, .Net, .Random] },
+        Dep { name: "proto", source: .Blood },
+    ]
+    caps: [.Clock, .Env, .Net, .Random, .Scheduler, .Stdio]
+}

@@ -1,0 +1,191 @@
+/// Two programs that talk to each other, to measure it and to disturb it:
+///
+///     program hear PORT LANES WORKERS [stay]
+///     program pay PORT LANES WORKERS flood | ask | single | large | work [NUMBER] [EACH]
+///
+/// `checks/cut.py` uses `work`. There, EACH says how often the program was started before.
+namespace kvasir.remote.bench
+
+impl kvasir.remote.Wire for Deal {
+    fn write(p: Self, mut out: std.bytes.Bytes) { out.push_bytes(p.encode().view_of()) }
+    fn read(b: [u8]) -> Option<Self> { (try Deal.decode(b, proto.Options.standard())).ok() }
+}
+impl kvasir.remote.Wire for Sum {
+    fn write(p: Self, mut out: std.bytes.Bytes) { out.push_bytes(p.encode().view_of()) }
+    fn read(b: [u8]) -> Option<Self> { (try Sum.decode(b, proto.Options.standard())).ok() }
+}
+
+enum Msg { Remote(kvasir.remote.Word<Msg>), Bank(kvasir.remote.Mail<Deal, Sum>), More, Over }
+impl kvasir.actor.Protocol<Msg> for Msg { fn wrap(move m: Self) -> Msg { move m } }
+/// For an actor of the same program that asks. There is none here.
+impl kvasir.actor.Protocol<Msg> for Sum { fn wrap(move _m: Self) -> Msg { .More } }
+impl kvasir.remote.Carries for Msg {
+    fn carry(move w: kvasir.remote.Word<Self>) -> Self { .Remote(move w) }
+    fn open(move m: Self) -> Option<kvasir.remote.Word<Self>> { match move m { .Remote(w) => .Some(move w), _ => .None } }
+    fn read(_name: str, body: [u8], reply: Option<kvasir.actor.Reply<kvasir.remote.Raw>>) -> Option<Self> {
+        let m: Option<kvasir.remote.Mail<Deal, Sum>> = kvasir.remote.mail(body, reply)
+        match move m { .Some(x) => .Some(.Bank(move x)), .None => .None }
+    }
+}
+
+struct Plan { hears: bool, port: u16, lanes: u64, workers: u64, job: str, n: u64, each: u64 }
+struct Root { plan: Plan, peer: Option<kvasir.remote.Peer<Msg>> = .None, open: u64 = 0, from: u64 = 0, ended: bool = false }
+/// Sends without waiting, and asks after every thousand messages, so that never more than some thousand are on
+/// their way.
+struct Pump { to: kvasir.remote.Far<Deal, Sum, Msg>, left: u64, asked: u64 = 0, until: u64 = 0, size: u64 = 0 }
+struct Player { to: kvasir.remote.Far<Deal, Sum, Msg>, left: u64, sent: u64 = 0, worst: u64 = 0, sum: u64 = 0, n: u64 = 0, talks: bool = false }
+/// One payment every millisecond, and says what becomes of it. Each of them has numbers of its own.
+struct Payer { to: kvasir.remote.Far<Deal, Sum, Msg>, next: u64 = 1, last: u64 }
+enum Actor { Gone, Root(Root), Link { link: kvasir.remote.Link<Msg>, root: kvasir.actor.Ref<Msg>, loud: bool }, Bank { count: u64, last: u64, loud: bool }, Pump(Pump), Player(Player), Payer(Payer) }
+@derive(Copy, Show) enum Wrong { Link(kvasir.remote.Trouble), Full, NoAnswer }
+
+fn payment(number: u64) -> Deal { Deal { what: .Some(Deal_What.PaidIn(Payment { number, cents: 25 })) } }
+fn question() -> Deal { Deal { what: .Some(Deal_What.HowMuch(Empty {})) } }
+fn say(s: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(s) }
+
+fn root_step(mut p: Root, move e: kvasir.actor.Event<Msg, Wrong>, c: kvasir.actor.Context<Actor, Msg, Wrong>) -> Result<kvasir.actor.Next, Wrong> needs { std.sys.Clock, std.sys.Stdio } {
+    match move e {
+        .Started => {
+            let at = std.sys.SocketAddr.localhost(p.plan.port)
+            let me: kvasir.actor.Ref<Msg> = c.self_ref()
+            let loud = p.plan.job == "stay" || p.plan.job == "work"
+            let setup = kvasir.remote.Setup { me: if p.plan.hears { "town" } else { "shop" }, peer: if p.plan.hears { "shop" } else { "town" }, key: kvasir.remote.Key.new("only for this machine"), lanes: kvasir.remote.LaneCount(p.plan.lanes), patience: std.time.seconds(4), silence: std.time.seconds(2), pulse: std.time.millis(500) }
+            if p.plan.hears {
+                let offers: Vec<kvasir.remote.Offer<Msg>> = []
+                for i: u64 in 0..8 {
+                    let .Ok(b): Result<kvasir.actor.Ref<Msg>, kvasir.actor.SpawnRefused<Actor>> = c.spawn(Actor.Bank { count: 0, last: 0, loud }) else { return .Err(.Full) }
+                    offers.push(kvasir.remote.offer("bank$i", b))
+                }
+                if kvasir.remote.wait(c, setup, at, offers, { move l: kvasir.remote.Link<Msg> => Actor.Link { link: move l, root: me, loud } }).is_err() { return .Err(.Full) }
+                return .Ok(.Continue)
+            }
+            let .Ok(peer) = kvasir.remote.call(c, setup, at, [], { move l: kvasir.remote.Link<Msg> => Actor.Link { link: move l, root: me, loud } }) else { return .Err(.Full) }
+            p.from = std.sys.Clock.now()
+            let n = if p.plan.job == "ask" || p.plan.job == "flood" { p.plan.n } else if p.plan.job == "work" { 8 } else { 1 }
+            for i in 0..n {
+                let to: kvasir.remote.Far<Deal, Sum, Msg> = peer.far("bank${i % 8}")
+                let one: Actor = match p.plan.job { "flood" => .Pump(Pump { to, left: p.plan.each }), "work" => .Payer(Payer { to, next: i * 1_000_000_000 + p.plan.each * 1_000_000 + 1, last: i * 1_000_000_000 + p.plan.each * 1_000_000 + p.plan.n }), _ => .Player(Player { to, left: p.plan.each, talks: p.plan.job != "ask" }) }
+                let _r: Result<kvasir.actor.Ref<Msg>, kvasir.actor.SpawnRefused<Actor>> = c.spawn(move one)
+                p.open += 1
+            }
+            if p.plan.job == "large" {
+                let _r: Result<kvasir.actor.Ref<Msg>, kvasir.actor.SpawnRefused<Actor>> = c.spawn(Actor.Pump(Pump { to: peer.far_large("bank7"), left: p.plan.n, size: 4_000_000 }))
+                p.open += 1
+            }
+            p.peer = .Some(peer)
+        }
+        .ChildEnded { exit, .. } => {
+            if exit is .Failed(w) { say("failed $w"); return .Ok(.Stop) }
+            if p.ended || p.plan.hears { return .Ok(.Stop) }
+            p.open -= 1
+            if p.open == 0 {
+                let s = (std.sys.Clock.now() - p.from).to_f64() / 1e9
+                if p.plan.job == "flood" || p.plan.job == "ask" { let all = (p.plan.n * p.plan.each).to_f64(); say("${p.plan.job} ${p.plan.lanes} lanes: ${(all / s).round().to_u64()} per second") }
+                p.ended = true
+                if p.peer is .Some(x) { let _ = x.close(c) }
+            }
+        }
+        // The other side has said goodbye.
+        .Message(.Over) => if p.plan.hears && p.plan.job != "stay" { return .Ok(.Stop) }
+        _ => {}
+    }
+    .Ok(.Continue)
+}
+
+fn bank_step(mut count: u64, mut last: u64, loud: bool, move e: kvasir.actor.Event<Msg, Wrong>, c: kvasir.actor.Context<Actor, Msg, Wrong>) needs { std.sys.Stdio } {
+    if move e is .Message(.Bank(m)) {
+        if m.msg.what is .Some(.PaidIn(p)) { count += 1; last = p.number; if loud { say("heard ${p.number}") } }
+        if m.reply is .Some(r) { let _ = r.give(c, Sum { count, last }) }
+    }
+}
+fn pump_step(mut p: Pump, move e: kvasir.actor.Event<Msg, Wrong>, c: kvasir.actor.Context<Actor, Msg, Wrong>) -> Result<kvasir.actor.Next, Wrong> needs { std.sys.Clock } {
+    match move e { .Answered { .. } => { p.asked -= 1; if p.left == 0 && p.asked == 0 { return .Ok(.Stop) } }, .Unanswered { .. } => { return .Err(.NoAnswer) }, _ => {} }
+    let batch: u64 = if p.size > 0 { 1 } else { 1000 }
+    while p.left > 0 && p.asked < 4 {
+        while p.until < batch && p.left > 0 {
+            let one = if p.size > 0 { Deal { what: .Some(Deal_What.Ballast(std.bytes.Bytes.zeroed(p.size).into_vec())) } } else { payment(p.left) }
+            if p.to.tell(c, move one).is_err() { let _ = c.set_timer(1, std.time.millis(1)); return .Ok(.Continue) }
+            p.until += 1
+            p.left -= 1
+        }
+        if p.to.ask(c, std.time.seconds(30), question()).is_err() { let _ = c.set_timer(1, std.time.millis(1)); return .Ok(.Continue) }
+        p.until = 0
+        p.asked += 1
+    }
+    .Ok(.Continue)
+}
+fn player_step(mut p: Player, move e: kvasir.actor.Event<Msg, Wrong>, c: kvasir.actor.Context<Actor, Msg, Wrong>) -> Result<kvasir.actor.Next, Wrong> needs { std.sys.Clock, std.sys.Stdio } {
+    match move e {
+        .Answered { .. } => {
+            let took = std.sys.Clock.now() - p.sent
+            // The first ones wait for the connection.
+            if p.n > 0 { p.worst = std.num.max(p.worst, took); p.sum += took }
+            p.n += 1
+            p.left -= 1
+            if p.left == 0 { if p.talks { say("single: ${p.sum / (p.n - 1) / 1_000} us, the slowest ${p.worst / 1_000} us") }; return .Ok(.Stop) }
+        }
+        .Unanswered { .. } => return .Err(.NoAnswer)
+        _ => {}
+    }
+    p.sent = std.sys.Clock.now()
+    if p.to.ask(c, std.time.seconds(30), question()).is_err() { let _ = c.set_timer(1, std.time.millis(1)) }
+    .Ok(.Continue)
+}
+fn payer_step(mut p: Payer, move e: kvasir.actor.Event<Msg, Wrong>, c: kvasir.actor.Context<Actor, Msg, Wrong>) -> Result<kvasir.actor.Next, Wrong> needs { std.sys.Clock, std.sys.Stdio } {
+    match move e {
+        .Started => { let _ = c.set_ticks(1, std.time.millis(1)) }
+        .Timer { key: 1 } => {
+            if p.to.tell(c, payment(p.next)).is_ok() { say("sent ${p.next}"); p.next += 1 }
+            // The last ones get time to arrive.
+            if p.next > p.last { c.cancel_timer(1); let _ = c.set_timer(2, std.time.seconds(8)) }
+        }
+        .Timer { .. } => return .Ok(.Stop)
+        _ => {}
+    }
+    .Ok(.Continue)
+}
+fn step(mut a: Actor, move e: kvasir.actor.Event<Msg, Wrong>, c: kvasir.actor.Context<Actor, Msg, Wrong>) -> Result<kvasir.actor.Next, Wrong> needs { std.sys.Clock, std.sys.Stdio, kvasir.remote.Cable } {
+    let me = Actor.Gone
+    std.mem.swap(mut a, mut me)
+    match move me {
+        .Gone => .Ok(.Continue)
+        .Root(s) => { let p = move s; let next = root_step(mut p, move e, c); a = .Root(move p); next }
+        .Pump(s) => { let p = move s; let next = pump_step(mut p, move e, c); a = .Pump(move p); next }
+        .Player(s) => { let p = move s; let next = player_step(mut p, move e, c); a = .Player(move p); next }
+        .Payer(s) => { let p = move s; let next = payer_step(mut p, move e, c); a = .Payer(move p); next }
+        .Bank { count, last, loud } => { let (n, l) = (count, last); bank_step(mut n, mut l, loud, move e, c); a = .Bank { count: n, last: l, loud }; .Ok(.Continue) }
+        .Link { link, root, loud } => {
+            let l = move link
+            let next = l.handle(move e, c)
+            while l.next() is .Some(x) {
+                if x is .Parted(.Goodbye) { let _ = c.tell(root, Msg.Over) }
+                if x is .Back(b) {
+                    let d: Option<Deal> = b.read()
+                    if d is .Some(m) && m.what is .Some(.PaidIn(p)) && loud { say("back ${p.number} ${b.why}") }
+                } else if loud { say("note $x") }
+            }
+            a = .Link { link: move l, root, loud }
+            match next { .Ok(n) => .Ok(n), .Err(t) => .Err(.Link(t)) }
+        }
+    }
+}
+
+fn play(p: Plan) needs { std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.tasks.Tasks, kvasir.remote.Exchange, kvasir.remote.Cable } {
+    let workers = kvasir.actor.Workers(p.workers)
+    let out = kvasir.actor.run_supervised<Actor, Msg, Wrong>(Actor.Root(Root { plan: p.clone() }), .{ workers, max_actors: 2_000, mailbox: 8192 },
+        { (mut a: Actor, move e: kvasir.actor.Event<Msg, Wrong>, c: kvasir.actor.Context<Actor, Msg, Wrong>) -> Result<kvasir.actor.Next, Wrong> => step(mut a, move e, c) },
+        { (a: Actor, _f: Wrong, _p: kvasir.actor.Past) -> kvasir.actor.Directive => if a is .Link { .. } { .Restart { after: std.time.millis(100) } } else { .Stop } },
+        { (move a: Actor) -> Actor => match move a { .Link { link, root, loud } => .Link { link: link.renewed(), root, loud }, _ => .Gone } },
+        { (move a: Actor, _x: kvasir.actor.Exit<Wrong>) -> Result<(), Wrong> => { if a is .Link { link, .. } { link.finish() }; .Ok(()) } },
+        { move _m: Msg => () },
+        { sys: kvasir.actor.System<Actor, Msg, Wrong> => if (try kvasir.remote.serve(sys)).is_err() { say("no network") } })
+    if out.exit is .Failed(f) { say("ended with $f") }
+}
+
+fn number(args: Vec<str>, i: u64, other: u64) -> u64 { (try std.num.parse_u64(args.get(i) ?? "")).ok() ?? other }
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Env } {
+    let args = std.os.args()
+    let p = Plan { hears: (args.get(0) ?? "") == "hear", port: number(args, 1, 7070).to_u16(), lanes: number(args, 2, 2), workers: number(args, 3, 2), job: args.get(4) ?? "", n: number(args, 5, 1_000), each: number(args, 6, 1_000) }
+    provide { std.tasks.PoolTasks, kvasir.remote.Switch, kvasir.remote.Sockets } { play(p) }
+    0
+}

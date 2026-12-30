@@ -1,0 +1,94 @@
+namespace kvasir.remote
+
+/// Connects links without a network, for tests: two programs in one system, in a rehearsal or in every
+/// order. It is an actor, so whatever is on its way can be seen, and a test can cut it with `cut`.
+@derive(Eq, Hash, Show)
+pub struct Hub<M> {
+    /// Who wants to be connected.
+    priv ports: Vec<Port<M>> = [],
+    /// The two ends of a connection have the numbers 2n and 2n + 1.
+    priv ends: Vec<End<M>> = [],
+    priv next: u64 = 1,
+    priv down: bool = false,
+}
+@derive(Eq, Hash, Show) struct Port<M> { label: str, calls: bool, reply: kvasir.actor.Reply<Word<M>> }
+@derive(Eq, Hash, Show) struct End<M> { line: u64, lane: u64, bytes: Vec<u8> = [], ends: bool = false, pull: Option<kvasir.actor.Reply<Word<M>>> = .None }
+
+pub fn Hub.new<M>() -> Hub<M> { Hub<M> {} }
+
+/// For a test: breaks the connection of the control, which is 0, or of a lane, or all of them. What
+/// was on its way is lost.
+pub fn cut<M>(lane: Option<u64>) -> Word<M> { Word<M> { what: .Cut { lane } } }
+/// For a test: breaks all connections, and allows no new ones until `up`.
+pub fn down<M>() -> Word<M> { Word<M> { what: .Down(true) } }
+pub fn up<M>() -> Word<M> { Word<M> { what: .Down(false) } }
+
+/// Every event of a hub.
+pub fn Hub.handle<A: ?Discard + std.Portable + std.Storable, M: std.Portable + std.Storable + Carries, F: std.Portable + std.Storable>(mut h: Hub<M>, move e: kvasir.actor.Event<M, F>, c: kvasir.actor.Context<A, M, F>) {
+    if move e is .Message(m) {
+        if Carries.open(move m) is .Some(w) {
+            match w.what {
+                .Plug { label, calls, reply } => {
+                    h.ports.retain { p => p.label != label || p.calls != calls }
+                    h.ports.push(Port<M> { label: label.clone(), calls, reply: reply.clone() })
+                    h.join(c)
+                }
+                .Pull { line, reply } => {
+                    if h.end_of(line) is .Some(i) { h.ends[i].pull = .Some(reply.clone()); h.deliver(i, c) }
+                    else { let _ = c.answer(reply.clone(), Word<M> { what: .Pulled { bytes: [], ends: true } }) }
+                }
+                .Push { line, bytes } => if h.end_of(line ^ 1) is .Some(i) { h.ends[i].bytes.push_bytes(bytes.view_of()); h.deliver(i, c) }
+                .HangUp { line } => {
+                    h.ends.retain { x => x.line != line }
+                    if h.end_of(line ^ 1) is .Some(i) { h.ends[i].ends = true; h.deliver(i, c) }
+                }
+                .Cut { lane } => h.sever(lane, c)
+                .Down(d) => { h.down = d; if d { h.sever(.None, c) } else { h.join(c) } }
+                _ => {}
+            }
+        }
+    }
+}
+fn Hub.end_of<M>(h: Hub<M>, line: u64) -> Option<u64> { for i in 0..h.ends.len() { if h.ends[i].line == line { return .Some(i) } }; .None }
+fn Hub.sever<A: ?Discard + std.Portable + std.Storable, M: std.Portable + std.Storable + Carries, F: std.Portable + std.Storable>(mut h: Hub<M>, lane: Option<u64>, c: kvasir.actor.Context<A, M, F>) {
+    for i in 0..h.ends.len() {
+        if lane is .Some(n) { if h.ends[i].lane != n { continue } }
+        h.ends[i].bytes.clear()
+        h.ends[i].ends = true
+        h.deliver(i, c)
+    }
+}
+/// Hands out what is there, if somebody waits for it.
+fn Hub.deliver<A: ?Discard + std.Portable + std.Storable, M: std.Portable + std.Storable + Carries, F: std.Portable + std.Storable>(mut h: Hub<M>, i: u64, c: kvasir.actor.Context<A, M, F>) {
+    if h.ends[i].bytes.len() == 0 && !h.ends[i].ends { return }
+    if h.ends[i].pull is .Some(reply) { let _ = c.answer(reply.clone(), Word<M> { what: .Pulled { bytes: h.ends[i].bytes.clone(), ends: h.ends[i].ends } }) } else { return }
+    h.ends[i].bytes.clear()
+    h.ends[i].pull = .None
+}
+/// Connects those who fit together.
+fn Hub.join<A: ?Discard + std.Portable + std.Storable, M: std.Portable + std.Storable + Carries, F: std.Portable + std.Storable>(mut h: Hub<M>, c: kvasir.actor.Context<A, M, F>) {
+    if h.down { return }
+    for i in 0..h.ports.len() {
+        if i >= h.ports.len() || !h.ports[i].calls { continue }
+        let label = h.ports[i].label.clone()
+        let mate: Option<u64> = .None
+        for k in 0..h.ports.len() { if !h.ports[k].calls && h.ports[k].label == label { mate = .Some(k) } }
+        let .Some(k) = mate else { continue }
+        let lane = lane_of(label)
+        let both = [h.ports[i].reply.clone(), h.ports[k].reply.clone()]
+        for n: u64 in 0..2 {
+            h.ends.push(End<M> { line: 2 * h.next + n, lane })
+            let _ = c.answer(both[n].clone(), Word<M> { what: .Plugged { line: 2 * h.next + n } })
+        }
+        h.next += 1
+        h.ports.retain { p => p.label != label }
+        // The places have changed.
+        return h.join(c)
+    }
+}
+/// The number behind the last line break.
+fn lane_of(label: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..label.len() { let b = label.byte(i); n = if b >= 48 && b <= 57 { n * 10 + (b - 48).to_u64() } else { 0 } }
+    n
+}

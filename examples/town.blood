@@ -1,0 +1,195 @@
+/// Two programs that talk to each other: a bank, and a shop that pays into it. Start one after the other,
+/// in any order:
+///
+///     blood run kvasir.examples.town.main -- bank
+///     blood run kvasir.examples.town.main -- shop
+///
+/// `town.proto` describes what they say to each other. From it, this has made `town_proto.blood`:
+///
+///     blood run kvasir.remote.gen.main -- examples/town.proto > examples/town_proto.blood
+namespace kvasir.examples.town
+
+/// Two lines for each type that goes over the wire.
+impl kvasir.remote.Wire for Deal {
+    fn write(p: Self, mut out: std.bytes.Bytes) { out.push_bytes(p.encode().view_of()) }
+    fn read(b: [u8]) -> Option<Self> { (try Deal.decode(b, proto.Options.standard())).ok() }
+}
+impl kvasir.remote.Wire for Sum {
+    fn write(p: Self, mut out: std.bytes.Bytes) { out.push_bytes(p.encode().view_of()) }
+    fn read(b: [u8]) -> Option<Self> { (try Sum.decode(b, proto.Options.standard())).ok() }
+}
+
+/// Everything that arrives at an actor of these programs.
+enum Msg {
+    /// What links say, for all of them.
+    Link(kvasir.remote.Word<Msg>),
+    /// For the bank, from another program.
+    Bank(kvasir.remote.Mail<Deal, Sum>),
+    /// What a link has to tell.
+    News(kvasir.remote.Notice),
+}
+impl kvasir.actor.Protocol<Msg> for Msg { fn wrap(move m: Self) -> Msg { move m } }
+/// For an actor of the same program that asks the bank. There is none here.
+impl kvasir.actor.Protocol<Msg> for Sum { fn wrap(move s: Self) -> Msg { .Bank(kvasir.remote.Mail<Deal, Sum> { msg: Deal {}, reply: .None }) } }
+impl kvasir.remote.Carries for Msg {
+    fn carry(move w: kvasir.remote.Word<Self>) -> Self { .Link(move w) }
+    fn open(move m: Self) -> Option<kvasir.remote.Word<Self>> { match move m { .Link(w) => .Some(move w), _ => .None } }
+    /// Which name takes which messages.
+    fn read(name: str, body: [u8], reply: Option<kvasir.actor.Reply<kvasir.remote.Raw>>) -> Option<Self> {
+        if name != "bank" { return .None }
+        let m: Option<kvasir.remote.Mail<Deal, Sum>> = kvasir.remote.mail(body, reply)
+        match move m { .Some(x) => .Some(.Bank(move x)), .None => .None }
+    }
+}
+
+enum Actor {
+    /// The first actor of the one program, and of the other.
+    Office { way: Way }, Shop(Shop),
+    Bank(Bank),
+    /// A part of the link, and who wants to know what it has to tell.
+    Link { link: kvasir.remote.Link<Msg>, boss: kvasir.actor.Ref<Msg> },
+    /// Connects the two in a test.
+    Hub(kvasir.remote.Hub<Msg>),
+    Gone,
+}
+struct Bank { cents: u64 = 0, seen: Vec<u64> = [] }
+struct Shop { way: Way, bank: Option<kvasir.remote.Far<Deal, Sum, Msg>> = .None, peer: Option<kvasir.remote.Peer<Msg>> = .None, unpaid: Vec<Deal>, total: u64, known: u64 = 0 }
+
+@derive(Copy, Eq, Show) enum Wrong { Link(kvasir.remote.Trouble), Full }
+
+/// How the two find each other. A test needs no network.
+@derive(Copy) enum Way { Net { at: std.sys.SocketAddr }, Hub { hub: kvasir.actor.Ref<kvasir.remote.Word<Msg>> } }
+
+fn bank_step(mut b: Bank, m: kvasir.remote.Mail<Deal, Sum>, c: kvasir.actor.Context<Actor, Msg, Wrong>) {
+    match m.msg.what {
+        // The shop sends a payment again if it cannot know whether it has arrived.
+        .Some(.PaidIn(p)) => if !b.seen.contains(p.number) { b.seen.push(p.number); b.cents += p.cents }
+        .Some(.HowMuch(_)) => if m.reply is .Some(r) { let _ = r.give(c, Sum { cents: b.cents }) }
+        // A newer shop can say things that this bank does not know yet.
+        .None => {}
+    }
+}
+
+const AGAIN: u64 = 1
+/// Pays what is not paid, and asks what the bank has.
+fn Shop.pay(mut s: Shop, c: kvasir.actor.Context<Actor, Msg, Wrong>) needs { std.sys.Clock } {
+    let .Some(bank) = s.bank else { return }
+    let due: Vec<Deal> = []
+    std.mem.swap(mut s.unpaid, mut due)
+    for d in due { if bank.tell(c, d.clone()).is_err() { s.unpaid.push(d.clone()) } }
+    if bank.ask(c, std.time.seconds(5), Deal { what: .Some(.HowMuch(Empty {})) }).is_err() { let _ = c.set_timer(AGAIN, std.time.millis(100)) }
+}
+
+/// The link and its lanes. Everything they have to tell goes to the first actor.
+fn link_step(mut l: kvasir.remote.Link<Msg>, boss: kvasir.actor.Ref<Msg>, move e: kvasir.actor.Event<Msg, Wrong>, c: kvasir.actor.Context<Actor, Msg, Wrong>) -> Result<kvasir.actor.Next, Wrong> needs { kvasir.remote.Cable, std.sys.Clock } {
+    let next = l.handle(move e, c)
+    while l.next() is .Some(news) { let _ = c.tell(boss, Msg.News(news)) }
+    match next { .Ok(n) => .Ok(n), .Err(t) => .Err(.Link(t)) }
+}
+
+fn shop_step(mut s: Shop, move e: kvasir.actor.Event<Msg, Wrong>, c: kvasir.actor.Context<Actor, Msg, Wrong>) -> Result<kvasir.actor.Next, Wrong> needs { std.sys.Clock } {
+    match move e {
+        .Started => {
+            let .Some(peer) = meet(c, s.way, true, []) else { return .Err(.Full) }
+            s.bank = .Some(peer.far("bank"))
+            s.peer = .Some(peer)
+            s.pay(c)
+        }
+        // A payment has come back. Whatever the reason is, it is sent again, because the bank would
+        // recognise it.
+        .Message(.News(.Back(b))) => {
+            let d: Option<Deal> = b.read()
+            if d is .Some(x) { s.unpaid.push(x) }
+            let _ = c.set_timer(AGAIN, std.time.millis(100))
+        }
+        .Answered { msg: .Link(w), .. } => {
+            let sum: Option<Sum> = w.answer()
+            if sum is .Some(x) { s.known = x.cents }
+            if s.known < s.total { let _ = c.set_timer(AGAIN, std.time.millis(100)) }
+            else if s.peer is .Some(p) { let _ = p.close(c) }
+        }
+        .Unanswered { .. } | .Timer { .. } => s.pay(c)
+        .Message(.News(.Parted(.Closed))) => return .Ok(.Stop)
+        .ChildEnded { exit: .Failed(w), .. } => return .Err(w)
+        _ => {}
+    }
+    .Ok(.Continue)
+}
+
+fn office_step(way: Way, move e: kvasir.actor.Event<Msg, Wrong>, c: kvasir.actor.Context<Actor, Msg, Wrong>) -> Result<kvasir.actor.Next, Wrong> {
+    match move e {
+        .Started => {
+            let .Ok(bank): Result<kvasir.actor.Ref<Msg>, kvasir.actor.SpawnRefused<Actor>> = c.spawn(Actor.Bank(Bank {})) else { return .Err(.Full) }
+            if meet(c, way, false, [kvasir.remote.offer("bank", bank)]) is .None { return .Err(.Full) }
+        }
+        // The shop has closed.
+        .Message(.News(.Parted(.Goodbye))) => return .Ok(.Stop)
+        .ChildEnded { exit: .Failed(w), .. } => return .Err(w)
+        _ => {}
+    }
+    .Ok(.Continue)
+}
+
+/// Opens the link to the other program.
+fn meet(c: kvasir.actor.Context<Actor, Msg, Wrong>, way: Way, calls: bool, offers: Vec<kvasir.remote.Offer<Msg>>) -> Option<kvasir.remote.Peer<Msg>> {
+    let boss: kvasir.actor.Ref<Msg> = c.self_ref()
+    let (me, peer) = if calls { ("shop", "bank") } else { ("bank", "shop") }
+    // A real program reads the key from a file or a variable.
+    let setup = kvasir.remote.Setup { me, peer, key: kvasir.remote.Key.new("only for this example") }
+    match way {
+        .Net { at } => if calls { kvasir.remote.call(c, setup, at, offers, { move l: kvasir.remote.Link<Msg> => Actor.Link { link: move l, boss } }).ok() }
+            else { kvasir.remote.wait(c, setup, at, offers, { move l: kvasir.remote.Link<Msg> => Actor.Link { link: move l, boss } }).ok() }
+        .Hub { hub } => kvasir.remote.plug(c, setup, hub, calls, offers, { move l: kvasir.remote.Link<Msg> => Actor.Link { link: move l, boss } }).ok()
+    }
+}
+
+fn step(mut a: Actor, move e: kvasir.actor.Event<Msg, Wrong>, c: kvasir.actor.Context<Actor, Msg, Wrong>) -> Result<kvasir.actor.Next, Wrong> needs { kvasir.remote.Cable, std.sys.Clock } {
+    let me = Actor.Gone
+    std.mem.swap(mut a, mut me)
+    match move me {
+        .Office { way } => { a = .Office { way }; office_step(way, move e, c) }
+        .Shop(x) => { let s = move x; let next = shop_step(mut s, move e, c); a = .Shop(move s); next }
+        .Bank(x) => { let b = move x; if move e is .Message(.Bank(m)) { bank_step(mut b, m, c) }; a = .Bank(move b); .Ok(.Continue) }
+        .Link { link, boss } => { let l = move link; let next = link_step(mut l, boss, move e, c); a = .Link { link: move l, boss }; next }
+        .Hub(x) => { let h = move x; h.handle(move e, c); a = .Hub(move h); .Ok(.Continue) }
+        .Gone => .Ok(.Continue)
+    }
+}
+
+/// A link that fails begins again with its session, and nothing is lost.
+fn decide(a: Actor, past: kvasir.actor.Past) -> kvasir.actor.Directive { if a is .Link { .. } && past.failures < 5 { .Restart { after: std.time.seconds(1) } } else { .Stop } }
+fn renew(move a: Actor) -> Actor { match move a { .Link { link, boss } => .Link { link: link.renewed(), boss }, other => move other } }
+
+fn shop_new(way: Way, payments: u64) -> Actor {
+    let unpaid: Vec<Deal> = []
+    for number in 1..payments + 1 { unpaid.push(Deal { what: .Some(.PaidIn(Payment { number, cents: 25 })) }) }
+    .Shop(Shop { way, unpaid, total: payments * 25 })
+}
+
+fn play(move first: Actor) -> kvasir.actor.Exit<Wrong> needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, kvasir.remote.Cable, kvasir.remote.Exchange } {
+    kvasir.actor.run_supervised<Actor, Msg, Wrong>(move first, .{ workers: 2, max_actors: 16 },
+        { (mut a: Actor, move e: kvasir.actor.Event<Msg, Wrong>, c: kvasir.actor.Context<Actor, Msg, Wrong>) -> Result<kvasir.actor.Next, Wrong> => step(mut a, move e, c) },
+        { (a: Actor, _f: Wrong, past: kvasir.actor.Past) -> kvasir.actor.Directive => decide(a, past) },
+        { (move a: Actor) -> Actor => renew(move a) },
+        { (move a: Actor, _x: kvasir.actor.Exit<Wrong>) -> Result<(), Wrong> => {
+            match move a {
+                .Link { link, .. } => link.finish()
+                .Bank(b) => std.sys.Stdio.eprintln("the bank closes with ${b.cents} cents")
+                .Shop(s) => std.sys.Stdio.eprintln("the shop knows of ${s.known} cents in the bank")
+                _ => {}
+            }
+            .Ok(())
+        } },
+        { move _m: Msg => () },
+        // The one thread that waits for the network, for all links.
+        { sys: kvasir.actor.System<Actor, Msg, Wrong> => let _ = try kvasir.remote.serve(sys) }).exit
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Env } {
+    let args = std.os.args()
+    let way = Way.Net { at: std.sys.SocketAddr.localhost(7700) }
+    let first: Actor = if (args.get(0) ?? "") == "bank" { .Office { way } } else { shop_new(way, 5) }
+    let end = provide { std.tasks.PoolTasks, kvasir.remote.Switch, kvasir.remote.Sockets } { play(move first) }
+    if end is .Failed(w) { std.sys.Stdio.eprintln("ended with $w"); return 1 }
+    0
+}

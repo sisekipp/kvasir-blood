@@ -1,0 +1,289 @@
+/// One connection between two programs, for a control or a lane: making it, and making it again. Both
+/// sides prove that they know the key before anything else is said.
+namespace kvasir.remote
+
+/// How the two sides find each other. One of them calls, and the other one waits.
+@derive(Eq, Hash, Show)
+enum Road<M> { Cable { at: std.sys.SocketAddr }, Hub { to: kvasir.actor.Ref<Word<M>> } }
+
+@derive(Eq, Hash, Show)
+struct Line<M> {
+    road: Road<M>,
+    calls: bool,
+    /// The caller, the one who waits, and the number of the lane. It is the first thing that goes over
+    /// a connection, so that several links can share an address.
+    label: str,
+    key: Key,
+    door: Option<u64> = .None,
+    /// The question to the hub for a connection.
+    plug: Option<kvasir.actor.AskId> = .None,
+    /// The connection, which is proved if this side waits.
+    now: Option<Pipe> = .None,
+    /// Somebody who has not proved anything yet, on the side that waits. Never more than one.
+    guest: Option<Pipe> = .None,
+    /// Connections to hang up.
+    stale: Vec<u64> = [],
+    /// When to call again, and how long to wait after that.
+    again: u64 = 0, pause: u64 = PAUSE,
+}
+@derive(Eq, Hash, Show)
+struct Pipe {
+    line: u64,
+    inn: Spool = Spool {}, w: Spool = Spool {},
+    stage: Stage = Stage.Silent,
+    /// What was said before the proof.
+    said: Vec<Vec<u8>> = [],
+    theirs: Life = Life { program: 0, count: 0 },
+    since: u64,
+    pull: Option<kvasir.actor.AskId> = .None,
+    broken: bool = false,
+    /// There was more to read than one turn allows.
+    more: bool = false,
+}
+@derive(Copy, Eq, Hash, Show)
+enum Stage { Silent, Greeted, Proved }
+
+/// What this side says about itself.
+@derive(Copy) struct Side { mine: Life, lanes: u32, to: Option<Life>, got: u64 }
+/// What has happened to a line.
+@derive(Copy) enum Seen {
+    Nothing,
+    /// The other side has proved itself. `got` is where to go on, if it has said that already.
+    Proved { theirs: Life, got: Option<u64> },
+    Refused(Refusal),
+    CannotListen,
+}
+
+/// The first pause before calling again, and the longest, in nanoseconds.
+const PAUSE: u64 = 10_000_000
+const LONGEST: u64 = 1_000_000_000
+/// How long somebody has to prove itself, in nanoseconds, and how much it may say in that time.
+const POLITE: u64 = 5_000_000_000
+const MODEST: u64 = 256
+/// How much is read in one turn.
+const GULP: u64 = 262_144
+const GREET: u8 = 19
+const VERSION: u32 = 1
+/// The timers of a link: something is due, there is something new on the network, and there was too
+/// little room somewhere.
+const TICK: u64 = 1
+const BELL: u64 = 2
+/// Longer than any program runs.
+const FOREVER: std.time.Duration = std.time.Duration { ns: 4_000_000_000_000_000_000 }
+
+fn pipe_new(line: u64, now: u64) -> Pipe { Pipe { line, since: now } }
+fn Line.drop_now<M>(mut l: Line<M>) { if l.now is .Some(p) { l.stale.push(p.line) }; l.now = .None }
+fn Line.drop_guest<M>(mut l: Line<M>) { if l.guest is .Some(p) { l.stale.push(p.line) }; l.guest = .None }
+/// Gives up every connection.
+fn Line.drop_all<M>(mut l: Line<M>) { l.drop_now(); l.drop_guest() }
+fn Line.is_proved<M>(l: Line<M>) -> bool { if l.now is .Some(p) { p.stage == Stage.Proved } else { false } }
+/// For somebody who was started again: its questions are gone.
+fn Line.renewed<M>(mut l: Line<M>) { l.drop_all(); l.plug = .None; l.again = 0; l.pause = PAUSE }
+
+/// Whether everything was written that was to be written.
+fn Line.is_free<M>(l: Line<M>) -> bool { if l.now is .Some(p) { p.stage == Stage.Proved && p.w.len() == 0 } else { false } }
+
+/// When there is something to do even if nothing happens.
+fn Line.next_time<M>(l: Line<M>) -> u64 {
+    let at = NOTHING
+    if l.calls && l.now is .None && l.plug is .None { at = l.again }
+    if l.now is .Some(q) { if q.stage != Stage.Proved { at = std.num.min(at, q.since + POLITE) } }
+    if l.guest is .Some(q) { at = std.num.min(at, q.since + POLITE) }
+    at
+}
+
+/// Whether something has to be tried again soon, because a mailbox was full.
+fn Line.is_blocked<M>(l: Line<M>) -> bool {
+    if l.road is .Cable { .. } { return false }
+    if l.stale.len() > 0 { return true }
+    if l.now is .Some(p) { return p.w.len() > 0 || p.pull is .None }
+    false
+}
+
+/// Whether the hub had no room for the question for a connection. The side that calls does so again.
+fn Line.is_unplugged<M>(l: Line<M>) -> bool { l.road is .Hub { .. } && !l.calls && l.plug is .None }
+
+/// Calls, answers and reads. Call it in every turn until it says `Nothing`.
+fn Line.work<A: ?Discard + std.Portable + std.Storable, M: std.Portable + std.Storable + Carries, F: std.Portable + std.Storable>(
+    mut l: Line<M>, c: kvasir.actor.Context<A, M, F>, me: Side, now: u64,
+) -> Seen needs { Cable, std.sys.Clock } {
+    l.tidy(c)
+    if l.calls {
+        if l.now is .None && now >= l.again {
+            match l.road {
+                .Cable { at } => { let line = Cable.call(at, l.label, c.bell(BELL)); l.greet(line, me, now) }
+                .Hub { to } => l.plug_in(to, c)
+            }
+        }
+    } else {
+        match l.road {
+            .Cable { at } => {
+                if l.door is .None {
+                    l.door = Cable.wait(at, l.label, c.bell(BELL))
+                    if l.door is .None { return .CannotListen }
+                }
+                while Cable.arrived(l.door ?? 0) is .Some(line) { l.drop_guest(); l.guest = .Some(pipe_new(line, now)) }
+            }
+            .Hub { to } => l.plug_in(to, c)
+        }
+    }
+    let out = Seen.Nothing
+    let one: Option<Pipe> = .None
+    if l.calls { if !l.is_proved() { std.mem.swap(mut l.now, mut one) } } else { std.mem.swap(mut l.guest, mut one) }
+    if move one is .Some(q) {
+        let p = move q
+        l.read(mut p, c)
+        out = l.listen(mut p, me)
+        l.write(mut p, c)
+        let ok = p.stage == Stage.Proved
+        if !ok && (p.broken || out is .Refused(_) || now - p.since >= POLITE) {
+            l.stale.push(p.line)
+            l.later(now)
+        } else if l.calls { l.now = .Some(move p) }
+        else if ok { l.drop_now(); l.now = .Some(move p) }
+        else { l.guest = .Some(move p) }
+        if ok { l.pause = PAUSE }
+    }
+    l.tidy(c)
+    out
+}
+/// Waits longer each time before calling again.
+fn Line.later<M>(mut l: Line<M>, now: u64) { l.again = now + l.pause; l.pause = std.num.min(2 * l.pause, LONGEST) }
+
+fn Line.tidy<A: ?Discard + std.Portable + std.Storable, M: std.Portable + std.Storable + Carries, F: std.Portable + std.Storable>(mut l: Line<M>, c: kvasir.actor.Context<A, M, F>) needs { Cable } {
+    if l.stale.len() == 0 { return }
+    let kept: Vec<u64> = []
+    for s in l.stale {
+        match l.road {
+            .Cable { .. } => Cable.hang_up(s)
+            .Hub { to } => if c.tell(to, Word<M> { what: .HangUp { line: s } }) is .Err(.Full { .. }) { kept.push(s) }
+        }
+    }
+    l.stale = move kept
+}
+fn Line.plug_in<A: ?Discard + std.Portable + std.Storable, M: std.Portable + std.Storable + Carries, F: std.Portable + std.Storable>(mut l: Line<M>, to: kvasir.actor.Ref<Word<M>>, c: kvasir.actor.Context<A, M, F>) needs { std.sys.Clock } {
+    if l.plug is .Some(_) { return }
+    let (label, calls) = (l.label.clone(), l.calls)
+    l.plug = c.ask(to, FOREVER, { move r: kvasir.actor.Reply<Word<M>> => Word<M> { what: .Plug { label: label.clone(), calls, reply: move r } } }).ok()
+}
+
+/// The first words of the side that calls.
+fn Line.greet<M>(mut l: Line<M>, line: u64, me: Side, now: u64) needs { Cable } {
+    let p = pipe_new(line, now)
+    let to = me.to ?? Life { program: 0, count: 0 }
+    let hello = kvasir.remote.greeting.Greeting { version: VERSION, nonce: nonce(), program: me.mine.program, count: me.mine.count, lanes: me.lanes, to_program: to.program, to_count: to.count }
+    p.say(hello)
+    p.stage = .Greeted
+    l.now = .Some(move p)
+}
+fn nonce() -> Vec<u8> needs { Cable } {
+    let n = std.bytes.Bytes.with_capacity(16)
+    n.push_u64_le(Cable.number())
+    n.push_u64_le(Cable.number())
+    n.into_vec()
+}
+fn Pipe.say(mut p: Pipe, g: kvasir.remote.greeting.Greeting) {
+    let b = g.encode()
+    p.w.data.push_u32_le((b.len() + 1).to_u32())
+    p.w.data.push_byte(GREET)
+    p.w.data.push_bytes(b.view_of())
+    p.said.push(move b)
+}
+
+/// Reads the next words of a greeting and answers them.
+fn Line.listen<M>(mut l: Line<M>, mut p: Pipe, me: Side) -> Seen needs { Cable } {
+    let b = p.inn.view()
+    if !frame_ok(b, 0, MODEST) { p.broken = true; return .Nothing }
+    let n = frame_len(b, 0)
+    if n == 0 { if b.len > MODEST { p.broken = true }; return .Nothing }
+    let got: Option<kvasir.remote.greeting.Greeting> = if b[4] == GREET { (try kvasir.remote.greeting.Greeting.decode(p.inn.data.view_range(p.inn.head + HEAD, p.inn.head + n), proto.Options.standard())).ok() } else { .None }
+    let .Some(g) = got else { p.broken = true; return .Nothing }
+    p.inn.drop(n)
+    let life = Life { program: g.program, count: g.count }
+    if p.stage == Stage.Silent || l.calls {
+        if g.version != VERSION { return .Refused(.Version) }
+        if me.to is .Some(t) { if t != life || (!l.calls && Life { program: g.to_program, count: g.to_count } != me.mine) { p.broken = true; return .Nothing } }
+    }
+    let core = kvasir.remote.greeting.Greeting { proof: [], ..g.clone() }
+    if l.calls {
+        if !std.crypto.ct_eq(l.vouch(87, p, core).view_of(), g.proof.view_of()) {
+            // Without a proof of its own, the other side knows what is wrong as well.
+            p.say(kvasir.remote.greeting.Greeting { version: VERSION })
+            return .Refused(.Key)
+        }
+        if g.lanes != me.lanes { return .Refused(.Lanes) }
+        p.said.push(g.encode())
+        let last = kvasir.remote.greeting.Greeting { version: VERSION, got: me.got }
+        last.proof = l.vouch(67, p, last)
+        p.say(last)
+        p.stage = .Proved
+        return .Proved { theirs: life, got: .None }
+    }
+    if p.stage == Stage.Silent {
+        p.said.push(g.encode())
+        p.theirs = life
+        let reply = kvasir.remote.greeting.Greeting { version: VERSION, nonce: nonce(), program: me.mine.program, count: me.mine.count, lanes: me.lanes }
+        reply.proof = l.vouch(87, p, reply)
+        p.say(reply)
+        p.stage = .Greeted
+        // The other side sees that the numbers differ, and this side says so as well.
+        return if g.lanes == me.lanes { .Nothing } else { .Refused(.Lanes) }
+    }
+    if !std.crypto.ct_eq(l.vouch(67, p, core).view_of(), g.proof.view_of()) { return .Refused(.Key) }
+    p.stage = .Proved
+    .Proved { theirs: p.theirs, got: .Some(g.got) }
+}
+fn Line.vouch<M>(l: Line<M>, side: u8, p: Pipe, g: kvasir.remote.greeting.Greeting) -> Vec<u8> {
+    let all: Vec<u8> = []
+    for s in p.said { let n = std.bytes.Bytes.with_capacity(8); n.push_u64_le(s.len()); all.push_bytes(n.view_of()); all.push_bytes(s.view_of()) }
+    let last = g.encode()
+    prove(l.key, side, l.label, all.view_of(), last.view_of())
+}
+
+/// Reads what is there, but not more than a gulp.
+fn Line.read<A: ?Discard + std.Portable + std.Storable, M: std.Portable + std.Storable + Carries, F: std.Portable + std.Storable>(l: Line<M>, mut p: Pipe, c: kvasir.actor.Context<A, M, F>) needs { Cable, std.sys.Clock } {
+    p.more = false
+    if p.broken { return }
+    match l.road {
+        .Cable { .. } => {
+            let read: u64 = 0
+            while read < GULP {
+                match Cable.receive(p.line, mut p.inn.data, GULP - read) { .Some(n) => { if n == 0 { return }; read += n }, .None => { p.broken = true; return } }
+            }
+            p.more = true
+        }
+        .Hub { to } => if p.pull is .None { let line = p.line; p.pull = c.ask(to, FOREVER, { move r: kvasir.actor.Reply<Word<M>> => Word<M> { what: .Pull { line, reply: move r } } }).ok() }
+    }
+}
+/// Writes as much as there is room for. The bell rings when there is more.
+fn Line.write<A: ?Discard + std.Portable + std.Storable, M: std.Portable + std.Storable + Carries, F: std.Portable + std.Storable>(l: Line<M>, mut p: Pipe, c: kvasir.actor.Context<A, M, F>) needs { Cable } {
+    while p.w.len() > 0 && !p.broken {
+        match l.road {
+            .Cable { .. } => match Cable.send(p.line, p.w.data, p.w.head) { .Some(n) => { if n == 0 { return }; p.w.drop(n) }, .None => p.broken = true }
+            .Hub { to } => {
+                let bytes: Vec<u8> = []
+                bytes.push_bytes(p.w.view())
+                if c.tell(to, Word<M> { what: .Push { line: p.line, bytes } }).is_err() { return }
+                p.w.drop(p.w.len())
+            }
+        }
+    }
+}
+
+/// For the answers of a hub. False if this was not a question of this line.
+fn Line.heard<M>(mut l: Line<M>, ask: kvasir.actor.AskId, w: Word<M>, me: Side, now: u64) -> bool needs { Cable } {
+    if l.plug == .Some(ask) {
+        l.plug = .None
+        if w.what is .Plugged { line } {
+            if l.calls { if now >= l.again && l.now is .None { l.greet(line, me, now) } else { l.stale.push(line) } } else { l.drop_guest(); l.guest = .Some(pipe_new(line, now)) }
+        }
+        return true
+    }
+    if l.now is .Some(p) { if p.pull == .Some(ask) { let q = p.clone(); q.pulled(w); l.now = .Some(move q); return true } }
+    if l.guest is .Some(p) { if p.pull == .Some(ask) { let q = p.clone(); q.pulled(w); l.guest = .Some(move q); return true } }
+    false
+}
+fn Pipe.pulled<M>(mut p: Pipe, w: Word<M>) {
+    p.pull = .None
+    if w.what is .Pulled { bytes, ends } { p.inn.data.push_bytes(bytes.view_of()); if ends { p.broken = true } }
+}

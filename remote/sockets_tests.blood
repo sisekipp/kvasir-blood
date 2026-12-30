@@ -1,0 +1,256 @@
+/// The links over Blood's simulated network. The test plays the links itself, so that they can use that
+/// network, and runs the turns of the network thread.
+namespace kvasir.remote
+
+struct Play { l: Link<Tm>, fresh: bool = true, over: bool = false, notes: Vec<Notice> = [] }
+struct Net { porter: Porter, plays: Vec<Play>, near: Peer<Tm>, back: Peer<Tm>, bank: kvasir.actor.Ref<Tm>, bells: Vec<kvasir.actor.Bell> = [] }
+
+/// What `open` does, with actors that the test plays.
+fn side_of(r: kvasir.actor.Rehearsal<Labs, Ta, Tm, Tf>, mut who: Vec<kvasir.actor.Context<Ta, Tm, Tf>>, mut plays: Vec<Play>, s: Setup, calls: bool, offers: Vec<Offer<Tm>>) -> Peer<Tm> {
+    let road = Road<Tm>.Cable { at: std.sys.SocketAddr.localhost(7000) }
+    let n: u64 = s.lanes + 1
+    let all: Vec<Attendant<Tm>> = []
+    for _ in 0..n { all.push(Attendant<Tm> {}) }
+    let c = r.part()
+    let link: kvasir.actor.Ref<Word<Tm>> = c.self_ref()
+    who.push(c)
+    plays.push(Play { l: Link<Tm> { part: .Control(Box.new(Control<Tm> { setup: s.clone(), line: line_new(s, road, calls, 0), lanes: move all })) } })
+    let lanes: Vec<kvasir.actor.Ref<Word<Tm>>> = []
+    for i in 1..n + 1 {
+        let longest: u64 = if i == n { s.largest } else { s.longest }
+        let k = r.part()
+        lanes.push(k.self_ref())
+        who.push(k)
+        plays.push(Play { l: Link<Tm> { part: .Lane(Box.new(Lane<Tm> { lane: i, setup: s.clone(), longest, room: s.room, link, line: line_new(s, road, calls, i), offers: offers_of(offers), numbers: table_new(), theirs: table_new(), asks: table_new() })) } })
+    }
+    Peer<Tm> { link, lanes: move lanes, longest: s.longest, largest: s.largest }
+}
+fn net_of(r: kvasir.actor.Rehearsal<Labs, Ta, Tm, Tf>, mut who: Vec<kvasir.actor.Context<Ta, Tm, Tf>>, near: Setup, back: Setup) -> Net {
+    let bank: kvasir.actor.Ref<Tm> = r.start(Ta.Bank(Bank {}))
+    let plays: Vec<Play> = []
+    let b = side_of(r, mut who, mut plays, back, false, [offer("bank", bank)])
+    let n = side_of(r, mut who, mut plays, near, true, [])
+    Net { porter: porter_new(), plays: move plays, near: n, back: b, bank }
+}
+/// Everything that can happen without time passing.
+fn Net.run(mut n: Net, r: kvasir.actor.Rehearsal<Labs, Ta, Tm, Tf>, who: Vec<kvasir.actor.Context<Ta, Tm, Tf>>, mut p: std.sys.Poller) needs { Exchange, Cable, std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } {
+    let calm: u64 = 0
+    let turns: u64 = 0
+    while calm < 3 {
+        turns += 1
+        assert turns < 20_000
+        if turns >= 20_000 { return }
+        calm += 1
+        n.porter.turn(mut p, 0, mut n.bells)
+        for b in n.bells { r.me().ring(b); calm = 0 }
+        n.bells.clear()
+        for i in 0..n.plays.len() {
+            loop {
+                let e: Option<kvasir.actor.Event<Tm, Tf>> = if n.plays[i].fresh { .Some(.Started) } else { r.next_of(who[i]) }
+                n.plays[i].fresh = false
+                if move e is .Some(x) {
+                    calm = 0
+                    if n.plays[i].over { continue }
+                    let c = who[i]
+                    let one = Link<Tm> { part: .Moved }
+                    std.mem.swap(mut n.plays[i].l, mut one)
+                    let went = provide { kvasir.actor.RehearsalClock(r.now()) } { one.handle(move x, c) }
+                    std.mem.swap(mut n.plays[i].l, mut one)
+                    assert went.is_ok()
+                    if went is .Ok(.Stop) { n.plays[i].over = true }
+                    while n.plays[i].l.next() is .Some(x) { n.plays[i].notes.push(x) }
+                } else { break }
+            }
+        }
+        r.settle()
+    }
+}
+fn Net.wait(mut n: Net, r: kvasir.actor.Rehearsal<Labs, Ta, Tm, Tf>, who: Vec<kvasir.actor.Context<Ta, Tm, Tf>>, mut p: std.sys.Poller, ms: u64) needs { Exchange, Cable, std.sim.NetCtrl, std.sim.ClockCtrl, std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } {
+    n.run(r, who, mut p)
+    let left = ms
+    while left > 0 {
+        let step = std.num.min<u64>(left, 5)
+        left -= step
+        let d = std.time.millis(step.to_i64())
+        std.sim.ClockCtrl.advance(step * 1_000_000)
+        std.sim.NetCtrl.deliver_due(std.sim.ClockCtrl.peek_ns())
+        r.advance(d)
+        n.run(r, who, mut p)
+    }
+}
+fn Net.pay(n: Net, r: kvasir.actor.Rehearsal<Labs, Ta, Tm, Tf>, cents: u64) -> bool { far_of(n.near, "bank").tell(r.me(), AsJson<Deal> { it: .PaidIn { cents } }).is_ok() }
+fn Net.notes(n: Net, near: bool) -> Vec<Notice> { let out: Vec<Notice> = []; for i in 0..n.plays.len() { if (i >= n.plays.len() / 2) == near { for x in n.plays[i].notes { out.push(x.clone()) } } }; out }
+fn Net.finish(mut n: Net, mut p: std.sys.Poller) needs { Exchange, Cable, std.sys.Net, std.sys.Poll } { for x in n.plays { x.l.finish() }; n.porter.end(mut p) }
+
+test "sockets: two sides meet over the network, and everything arrives in order" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimRandom, std.sim.NetEnv, Switch, Sockets } {
+        std.sim.Env.seed(3)
+        let p = std.sys.Poll.open()?
+        let r = stage(room())
+        let who: Vec<kvasir.actor.Context<Ta, Tm, Tf>> = []
+        let n = net_of(r, mut who, setup("shop", "town"), setup("town", "shop"))
+        for i in upto(50) { assert n.pay(r, i) }
+        n.wait(r, who, mut p, 100)
+        assert n.notes(true) == [Notice.Met] && n.notes(false) == [Notice.Met]
+        assert bank_of(r).got == upto(50)
+        n.finish(mut p)
+        close_poller(mut p)
+        r.close()
+    }
+}
+
+test "sockets: short reads and writes, delays, breaks and failed connections change nothing" (seed: u64, mut tape: std.Tape) {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimRandom, std.sim.NetEnv, Switch, Sockets } {
+        std.sim.Env.seed(seed)
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults { short_io: true, eagain_one_in: 5, reset_one_in: 60, base_delay_ns: 1_000_000, max_jitter_ns: 5_000_000, connect_timeout_one_in: 6 })
+        let p = std.sys.Poll.open()?
+        let r = stage(room())
+        let who: Vec<kvasir.actor.Context<Ta, Tm, Tf>> = []
+        let n = net_of(r, mut who, setup("shop", "town"), setup("town", "shop"))
+        let next: u64 = 1
+        for _ in 0..30 {
+            for _ in 0..tape.pick(6) { assert n.pay(r, next); next += 1 }
+            n.wait(r, who, mut p, tape.pick(60))
+        }
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults {})
+        n.wait(r, who, mut p, 8_000)
+        assert n.notes(true) == [Notice.Met] && n.notes(false) == [Notice.Met]
+        assert bank_of(r).got == upto(next - 1)
+        n.finish(mut p)
+        close_poller(mut p)
+        r.close()
+    }
+}
+
+/// A connection of somebody else, who writes `said` and then waits.
+fn stranger_at(said: [u8]) -> i32 needs { std.sys.Net } {
+    match move try std.sys.Net.connect_start(std.sys.SocketAddr.localhost(7000)) {
+        .Err(_) => -1
+        .Ok(start) => {
+            let fd = match move start { .Connected { fd } => move fd, .InProgress { fd } => { let _ = try std.sys.Net.connect_finish(fd); move fd } }
+            let b = std.bytes.Bytes.new()
+            b.push_bytes(said)
+            if b.len() > 0 { let _ = try std.sys.Net.send_from(fd, b, 0) }
+            std.os.into_raw(move fd)
+        }
+    }
+}
+/// Whether the connection was closed at the other end.
+fn is_shut(raw: i32) -> bool needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let b = std.bytes.Bytes.new()
+    let r = try std.sys.Net.recv_upto(fd, mut b, 100)
+    let _ = std.os.into_raw(move fd)
+    match r { .Ok(n) => n == 0, .Err(e) => !(e.kind is .WouldBlock) }
+}
+
+test "sockets: strangers are sent away, and hold up nobody" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimRandom, std.sim.NetEnv, Switch, Sockets } {
+        std.sim.Env.seed(5)
+        let p = std.sys.Poll.open()?
+        let r = stage(room())
+        let who: Vec<kvasir.actor.Context<Ta, Tm, Tf>> = []
+        let n = net_of(r, mut who, setup("shop", "town"), setup("town", "shop"))
+        // The side that waits is there first.
+        for i in 0..4 { n.plays[4 + i].fresh = false }
+        n.run(r, who, mut p)
+        let silent = stranger_at([])
+        let half = stranger_at([20, 65])
+        let nobody = stranger_at([3, 65, 66, 67])
+        let odd = stranger_at([2, 255, 254])
+        let label = "shop\ntown\n1"
+        let rude: Vec<u8> = [label.len().to_u8()]
+        rude.push_bytes(std.bytes.of_str(label))
+        for _ in 0..400 { rude.push(7) }
+        let loud = stranger_at(rude.view_of())
+        n.wait(r, who, mut p, 100)
+        assert is_shut(nobody) && is_shut(odd) && is_shut(loud) && !is_shut(silent) && !is_shut(half)
+        // More of them than there are places. The oldest have to go, and the link comes in all the same.
+        let many: Vec<i32> = []
+        for _ in 0..100 { many.push(stranger_at([])) }
+        for i in 0..4 { n.plays[4 + i].fresh = true }
+        n.wait(r, who, mut p, 13_000)
+        assert is_shut(silent) && is_shut(half)
+        for x in many { assert is_shut(x) }
+        assert n.notes(true) == [Notice.Met] && n.notes(false) == [Notice.Met]
+        for x in [silent, half, nobody, odd, loud] { std.sys.Net.close_quiet(std.os.from_raw(x)) }
+        for x in many { std.sys.Net.close_quiet(std.os.from_raw(x)) }
+        n.finish(mut p)
+        assert n.porter.open.len() == 0
+        close_poller(mut p)
+        r.close()
+    }
+}
+
+@derive(Copy) struct Marks { arrived: bool = false, lost: bool = false, kept: bool = false, silent: bool = false, forgotten: bool = false }
+/// A course with long breaks, after which the sides give up. Every message has one outcome, and it is
+/// true. Answers what is wrong.
+fn course(seed: u64, mut tape: std.Tape, mut m: Marks) -> Option<str> needs { std.sim.TapeCtrl, std.sim.ClockCtrl, std.sim.NetCtrl, Exchange, Cable, std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } {
+        std.sim.Env.seed(seed)
+        let good = std.sim.NetFaults { short_io: true, eagain_one_in: 7, reset_one_in: 200, base_delay_ns: 1_000_000, max_jitter_ns: 3_000_000 }
+        // Nothing gets through.
+        let bad = std.sim.NetFaults { reset_one_in: 1, connect_timeout_one_in: 1 }
+        std.sim.NetCtrl.set_faults(good)
+        match move try std.sys.Poll.open() {
+            .Err(_) => .Some("no poller")
+            .Ok(q) => {
+                let p = move q
+                let r = stage(room())
+                let who: Vec<kvasir.actor.Context<Ta, Tm, Tf>> = []
+                let quick = std.time.millis(400 + tape.pick(400).to_i64())
+                let n = net_of(r, mut who, Setup { patience: quick, ..setup("shop", "town") }, Setup { patience: std.time.millis(600), ..setup("town", "shop") })
+                let next: u64 = 1
+                for _ in 0..12 {
+                    for _ in 0..tape.pick(5) { if n.pay(r, next) { next += 1 } }
+                    if tape.pick(3) == 0 { std.sim.NetCtrl.set_faults(bad) } else { std.sim.NetCtrl.set_faults(good) }
+                    n.wait(r, who, mut p, tape.pick(500))
+                }
+                std.sim.NetCtrl.set_faults(std.sim.NetFaults {})
+                n.wait(r, who, mut p, 4_000)
+                let got = bank_of(r).got
+                let wrong: Option<str> = .None
+                for i in 1..got.len() { if got[i] <= got[i - 1] { wrong = .Some("out of order: $got") } }
+                let back: Vec<u64> = []
+                for x in n.notes(true) {
+                    if x is .Back(b) {
+                        let d: Option<AsJson<Deal>> = b.read()
+                        if d is .Some(e) && e.it is .PaidIn { cents } {
+                            if back.contains(cents) { wrong = .Some("$cents came back twice") }
+                            back.push(cents)
+                            if b.why is .NotSent && got.contains(cents) { wrong = .Some("$cents was sent") }
+                            if b.why is .Unknown { if got.contains(cents) { m.arrived = true } else { m.lost = true } }
+                            if b.why is .NotSent { m.kept = true }
+                        }
+                    }
+                    if x is .Parted(.Silent) { m.silent = true }
+                    if x is .Parted(.Forgotten) { m.forgotten = true }
+                }
+                for i in upto(next - 1) { if !got.contains(i) && !back.contains(i) { wrong = .Some("$i is gone") } }
+                n.finish(mut p)
+                close_poller(mut p)
+                r.close()
+                wrong
+            }
+        }
+}
+test "sockets: long breaks, and every message has one true outcome" (seed: u64, mut tape: std.Tape) {
+    let m = Marks {}
+    let wrong = provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimRandom, std.sim.NetEnv, Switch, Sockets } { course(seed, mut tape, mut m) }
+    assert wrong.unwrap_or("") == ""
+}
+@timeout(ms: 60000)
+test "sockets: random courses reach everything" {
+    let rt = verify.ReachTracker.new()
+    for seed: u64 in 0..30 {
+        let tape = std.tape.fresh(seed)
+        let m = Marks {}
+        let wrong = provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimRandom, std.sim.NetEnv, Switch, Sockets } { course(seed, mut tape, mut m) }
+        if wrong is .Some(x) { std.test.fail_msg("seed $seed: $x"); return }
+        let _ = rt.sometimes("unknown, and it has arrived", m.arrived)
+        let _ = rt.sometimes("unknown, and it is lost", m.lost)
+        let _ = rt.sometimes("not sent", m.kept)
+        let _ = rt.sometimes("silent", m.silent)
+        let _ = rt.sometimes("the other side has given up first", m.forgotten)
+    }
+    rt.assert_all()
+}

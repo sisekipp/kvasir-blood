@@ -1,0 +1,10 @@
+// refused: its type has no `Json` impl
+// The address of a local actor means nothing in another program.
+namespace kvasir.remote.bench
+
+@derive(std.Json) struct Note { to: kvasir.actor.Ref<u64> }
+impl kvasir.remote.Wire for Note {
+    fn write(p: Self, mut out: std.bytes.Bytes) { kvasir.remote.write_json(p, mut out) }
+    fn read(b: [u8]) -> Option<Self> { kvasir.remote.read_json(b) }
+}
+pub fn main() -> u8 { 0 }

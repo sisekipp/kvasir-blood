@@ -1,0 +1,154 @@
+namespace kvasir.remote
+
+/// The other program, as the actors of this one see it. It can be copied and put into messages.
+@derive(Eq, Hash, Show)
+pub struct Peer<M> { priv link: kvasir.actor.Ref<Word<M>>, priv lanes: Vec<kvasir.actor.Ref<Word<M>>>, priv longest: u64, priv largest: u64 }
+
+/// An actor of another program that takes messages of type `P` and answers with an `R`.
+@derive(Eq, Hash, Show)
+pub struct Far<P, R, M> { priv lane: kvasir.actor.Ref<Word<M>>, priv name: str, priv longest: u64, priv marks: Option<Mail<P, R>> }
+
+/// A message that was not accepted, returned to its sender.
+@derive(Eq, Hash, Show)
+pub enum Refused<P> {
+    /// Too much waits for the other program already, so it is too slow, or it cannot be reached.
+    Full { msg: P },
+    /// The link has ended.
+    Stopped { msg: P },
+    /// See `Setup.longest`.
+    TooLong { msg: P },
+    /// The actor that asks has too many open questions.
+    Busy { msg: P },
+}
+
+/// What this program offers to the other one: `name` leads to the actor behind `to`, also after it was
+/// started again. `Carries.read` says how its messages are read.
+pub fn offer<P: ?Discard + kvasir.actor.Protocol<M>, M>(name: str, to: kvasir.actor.Ref<P>) -> Offer<M> { Offer<M> { name: name.clone(), to: to.widen() } }
+
+/// Connects to a program that waits at this address. The link and its lanes are children of the actor
+/// that calls this, and `state` puts each of them into the state type of the application.
+pub fn call<A: ?Discard + std.Portable + std.Storable, M: std.Portable + std.Storable + Carries, F: std.Portable + std.Storable>(
+    c: kvasir.actor.Context<A, M, F>, setup: Setup, at: std.sys.SocketAddr, offers: Vec<Offer<M>>, state: (move Link<M>) -> A,
+) -> Result<Peer<M>, kvasir.actor.SpawnRefused<A>> { open(c, setup, Road<M>.Cable { at }, true, offers, state) }
+
+/// Waits for the other program at this address of this machine. Several links can share it.
+pub fn wait<A: ?Discard + std.Portable + std.Storable, M: std.Portable + std.Storable + Carries, F: std.Portable + std.Storable>(
+    c: kvasir.actor.Context<A, M, F>, setup: Setup, at: std.sys.SocketAddr, offers: Vec<Offer<M>>, state: (move Link<M>) -> A,
+) -> Result<Peer<M>, kvasir.actor.SpawnRefused<A>> { open(c, setup, Road<M>.Cable { at }, false, offers, state) }
+
+/// Connects through a `Hub`, for tests in one system. One of the two sides calls.
+pub fn plug<A: ?Discard + std.Portable + std.Storable, M: std.Portable + std.Storable + Carries, F: std.Portable + std.Storable>(
+    c: kvasir.actor.Context<A, M, F>, setup: Setup, hub: kvasir.actor.Ref<Word<M>>, calls: bool, offers: Vec<Offer<M>>, state: (move Link<M>) -> A,
+) -> Result<Peer<M>, kvasir.actor.SpawnRefused<A>> { open(c, setup, Road<M>.Hub { to: hub }, calls, offers, state) }
+
+fn open<A: ?Discard + std.Portable + std.Storable, M: std.Portable + std.Storable + Carries, F: std.Portable + std.Storable>(
+    c: kvasir.actor.Context<A, M, F>, setup: Setup, road: Road<M>, calls: bool, offers: Vec<Offer<M>>, state: (move Link<M>) -> A,
+) -> Result<Peer<M>, kvasir.actor.SpawnRefused<A>> {
+    // The last lane is the one for large messages.
+    let n: u64 = setup.lanes + 1
+    let all: Vec<Attendant<M>> = []
+    for _ in 0..n { all.push(Attendant<M> {}) }
+    let first: Result<kvasir.actor.Ref<Word<M>>, kvasir.actor.SpawnRefused<A>> = c.spawn(state(Link<M> { part: .Control(Box.new(Control<M> { setup: setup.clone(), line: line_new(setup, road, calls, 0), lanes: move all })) }))
+    let link = match move first { .Ok(r) => r, .Err(e) => { return .Err(move e) } }
+    let lanes: Vec<kvasir.actor.Ref<Word<M>>> = []
+    for i in 1..n + 1 {
+        let longest: u64 = if i == n { setup.largest } else { setup.longest }
+        let one = Lane<M> { lane: i, setup: setup.clone(), longest, room: std.num.max(setup.room, 2 * longest), link, line: line_new(setup, road, calls, i), offers: offers_of(offers), numbers: table_new(), theirs: table_new(), asks: table_new() }
+        let got: Result<kvasir.actor.Ref<Word<M>>, kvasir.actor.SpawnRefused<A>> = c.spawn(state(Link<M> { part: .Lane(Box.new(move one)) }))
+        match move got { .Ok(r) => lanes.push(r), .Err(e) => { let _ = c.stop(link.id()); return .Err(move e) } }
+    }
+    .Ok(Peer<M> { link, lanes: move lanes, longest: setup.longest, largest: setup.largest })
+}
+fn offers_of<M>(all: Vec<Offer<M>>) -> Table<str, kvasir.actor.Ref<M>> { let t: Table<str, kvasir.actor.Ref<M>> = table_new(); for o in all { t.all.insert(o.name.clone(), o.to) }; t }
+fn line_new<M>(setup: Setup, road: Road<M>, calls: bool, lane: u64) -> Line<M> {
+    let (a, b) = if calls { (setup.me.clone(), setup.peer.clone()) } else { (setup.peer.clone(), setup.me.clone()) }
+    Line<M> { road: road.clone(), calls, label: "$a\n$b\n$lane", key: setup.key.clone() }
+}
+
+/// The actor that the other program offers under this name.
+pub fn Peer.far<P, R, M>(p: Peer<M>, name: str) -> Far<P, R, M> {
+    // Everything for one name takes the same way, so that it stays in order.
+    Far<P, R, M> { lane: p.lanes[mixed(name.hash()) % (p.lanes.len() - 1)], name: name.clone(), longest: p.longest, marks: .None }
+}
+/// Similar names have similar hashes, whose last bits are often the same.
+fn mixed(h: u64) -> u64 {
+    let a = (h ^ (h >> 33)).wrapping_mul(0xFF51_AFD7_ED55_8CCDu64)
+    let b = (a ^ (a >> 33)).wrapping_mul(0xC4CE_B9FE_1A85_EC53u64)
+    b ^ (b >> 33)
+}
+/// The same, for messages that can be large. They have a connection of their own, so that they do not
+/// hold up others. There is no order between the two ways.
+pub fn Peer.far_large<P, R, M>(p: Peer<M>, name: str) -> Far<P, R, M> { Far<P, R, M> { lane: p.lanes[p.lanes.len() - 1], name: name.clone(), longest: p.largest, marks: .None } }
+
+/// Offers one more actor, or another one under the same name.
+pub fn Peer.offer<A: ?Discard + std.Portable + std.Storable, M: std.Portable + std.Storable + Carries, F: std.Portable + std.Storable>(p: Peer<M>, c: kvasir.actor.Context<A, M, F>, o: Offer<M>) -> bool {
+    let ok = true
+    for l in p.lanes { if c.tell(l, Word<M> { what: .Offer(o.clone()) }).is_err() { ok = false } }
+    ok
+}
+
+/// Says goodbye. The other program regards this one as gone at once, everything that was not confirmed
+/// comes back, and then the link ends.
+pub fn Peer.close<A: ?Discard + std.Portable + std.Storable, M: std.Portable + std.Storable + Carries, F: std.Portable + std.Storable>(p: Peer<M>, c: kvasir.actor.Context<A, M, F>) -> bool { c.tell(p.link, Word<M> { what: .Close }).is_ok() }
+
+/// Sends `msg`. Never waits. A refused message comes back at once, and one that does not arrive comes
+/// back as `Notice.Back`.
+pub fn Far.tell<A: ?Discard + std.Portable + std.Storable, M: std.Portable + std.Storable + Carries, F: std.Portable + std.Storable, P: Wire + std.Storable, R>(
+    f: Far<P, R, M>, c: kvasir.actor.Context<A, M, F>, move msg: P,
+) -> Result<(), Refused<P>> {
+    let b = std.bytes.Bytes.new()
+    Wire.write(msg, mut b)
+    if b.len() > f.longest { return .Err(.TooLong { msg: move msg }) }
+    match move c.tell(f.lane, Word<M> { what: .Post { name: f.name.clone(), body: b.into_vec(), asks: .None } }) {
+        .Ok(_) => .Ok(())
+        .Err(.Full { .. }) => .Err(.Full { msg: move msg })
+        .Err(.Stopped { .. }) => .Err(.Stopped { msg: move msg })
+    }
+}
+
+/// Asks a question that has to be answered within `within`. The handler is told exactly once: `Answered`
+/// with a message that `Word.answer` can read, or `Unanswered`.
+pub fn Far.ask<A: ?Discard + std.Portable + std.Storable, M: std.Portable + std.Storable + Carries, F: std.Portable + std.Storable, P: Wire + std.Storable, R>(
+    f: Far<P, R, M>, c: kvasir.actor.Context<A, M, F>, within: std.time.Duration, move msg: P,
+) -> Result<kvasir.actor.AskId, Refused<P>> needs { std.sys.Clock } {
+    let b = std.bytes.Bytes.new()
+    Wire.write(msg, mut b)
+    if b.len() > f.longest { return .Err(.TooLong { msg: move msg }) }
+    let body = b.into_vec()
+    match move c.ask(f.lane, within, { move reply: kvasir.actor.Reply<Word<M>> => Word<M> { what: .Post { name: f.name.clone(), body: std.mem.take(mut body), asks: .Some(Asks<M> { reply: move reply, within: nanos(within) }) } } }) {
+        .Ok(id) => .Ok(id)
+        .Err(.Full { .. }) => .Err(.Full { msg: move msg })
+        .Err(.Stopped { .. }) => .Err(.Stopped { msg: move msg })
+        .Err(.Busy { .. }) => .Err(.Busy { msg: move msg })
+    }
+}
+
+/// Asks to be told when this actor of the other program has ended, or the whole program: `Answered`
+/// with a message that `Word.ended` can read, once. It counts as an open question. `None` if that is
+/// not possible now.
+pub fn Far.watch<A: ?Discard + std.Portable + std.Storable, M: std.Portable + std.Storable + Carries, F: std.Portable + std.Storable, P, R>(
+    f: Far<P, R, M>, c: kvasir.actor.Context<A, M, F>,
+) -> Option<kvasir.actor.AskId> needs { std.sys.Clock } {
+    let who = c.id()
+    c.ask(f.lane, FOREVER, { move reply: kvasir.actor.Reply<Word<M>> => Word<M> { what: .Watch { who, name: f.name.clone(), reply: move reply } } }).ok()
+}
+/// Takes back `watch`.
+pub fn Far.unwatch<A: ?Discard + std.Portable + std.Storable, M: std.Portable + std.Storable + Carries, F: std.Portable + std.Storable, P, R>(f: Far<P, R, M>, c: kvasir.actor.Context<A, M, F>) -> bool {
+    c.tell(f.lane, Word<M> { what: .Unwatch { who: c.id(), name: f.name.clone() } }).is_ok()
+}
+
+/// For an actor of this program that asks one that is offered.
+pub fn Answer.here<R>(reply: kvasir.actor.Reply<R>) -> Answer<R> { Answer<R> { to: .Here(reply.clone()) } }
+/// Answers. False if nobody waits for it any more.
+pub fn Answer.give<A: ?Discard + std.Portable + std.Storable, M: std.Portable + std.Storable + Carries, F: std.Portable + std.Storable, R: Wire + std.Portable + std.Storable + kvasir.actor.Protocol<M>>(
+    a: Answer<R>, c: kvasir.actor.Context<A, M, F>, move r: R,
+) -> bool {
+    match a.to {
+        .Here(to) => c.answer(to.clone(), move r).is_ok()
+        .There(to) => {
+            let b = std.bytes.Bytes.new()
+            Wire.write(r, mut b)
+            c.answer(to.clone(), Raw { bytes: b.into_vec() }).is_ok()
+        }
+    }
+}

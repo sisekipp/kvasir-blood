@@ -1,0 +1,407 @@
+/// A lane: takes messages to the other program and hands out those that come from there. Several of
+/// them work side by side, each over a connection of its own.
+namespace kvasir.remote
+
+@derive(Eq, Hash, Show)
+struct Lane<M> {
+    lane: u64,
+    setup: Setup,
+    /// The longest message, in bytes, and how much may wait here before the lane takes no more.
+    longest: u64, room: u64,
+    link: kvasir.actor.Ref<Word<M>>,
+    line: Line<M>,
+    /// What the control has said last, and the question for more.
+    state: Option<State> = .None,
+    heeding: Option<kvasir.actor.AskId> = .None,
+    track: Track = Track {},
+    offers: Table<str, kvasir.actor.Ref<M>>,
+    /// The names that were used in this session. A name is sent once, and then its number.
+    names: Vec<str> = [],
+    numbers: Table<str, u32>,
+    heard: Vec<Known<M>> = [],
+    /// Questions of actors of this program, by their number.
+    asks: Table<u64, kvasir.actor.Reply<Word<M>>>,
+    next: u64 = 0,
+    /// Questions of the other program that actors of this one have to answer.
+    theirs: Table<kvasir.actor.AskId, u64>,
+    /// Who watches here, and who is watched here.
+    eyes: Vec<Eye<M>> = [],
+    seen: Vec<Guard> = [],
+    news: News = News {},
+    /// `Flush` is in the mailbox.
+    marked: bool = false,
+    /// Since when there is no connection.
+    since: u64 = NOTHING,
+    armed: u64 = NOTHING,
+}
+/// A name that the other side has used, and who that is here.
+@derive(Eq, Hash, Show) struct Known<M> { name: str, to: Option<kvasir.actor.Ref<M>> }
+/// An actor of this program that somebody over there watches, and the number of that watch.
+@derive(Copy, Eq, Hash, Show) struct Guard { id: kvasir.actor.Id, number: u64 }
+@derive(Eq, Hash, Show) struct Eye<M> { who: kvasir.actor.Id, name: str, number: u64, reply: kvasir.actor.Reply<Word<M>> }
+
+/// When so much has come together, a lane does not wait for more.
+const HEAP: u64 = 16_384
+
+fn Lane.phase<M>(l: Lane<M>) -> Phase { if l.state is .Some(s) { s.phase } else { .Unmet } }
+
+/// Every event of a lane.
+fn Lane.handle<A: ?Discard + std.Portable + std.Storable, M: std.Portable + std.Storable + Carries + kvasir.actor.Protocol<M>, F: std.Portable + std.Storable>(
+    mut l: Lane<M>, move e: kvasir.actor.Event<M, F>, c: kvasir.actor.Context<A, M, F>,
+) -> Result<kvasir.actor.Next, Trouble> needs { Cable, std.sys.Clock } {
+    match move e {
+        .Message(m) => if Carries.open(move m) is .Some(w) {
+            match w.what {
+                .Post { name, body, asks } => { l.post(name, body, asks); return .Ok(l.rest(c)) }
+                .Flush => { l.marked = false; l.flush(c); if !l.line.is_blocked() { return .Ok(l.rest(c)) } }
+                .Offer(o) => l.offer(o)
+                .Watch { who, name, reply } => l.watch(who, name, reply, c)
+                .Unwatch { who, name } => l.unwatch(who, name)
+                _ => {}
+            }
+        }
+        .Answered { ask, msg } => if Carries.open(move msg) is .Some(w) {
+            if l.reply(ask, w) { return .Ok(l.rest(c)) }
+            if l.heeding == .Some(ask) { l.heeding = .None; if w.what is .News(s) { l.change(s, c) } }
+            else { let _ = l.line.heard(ask, w, l.side(), std.sys.Clock.now()) }
+        }
+        .Unanswered { ask } => if l.theirs.all.len() > 0 { l.settle(ask, .None); return .Ok(l.rest(c)) }
+        .WatchedEnded { id } => {
+            if id == l.link.id() { l.hand_back(c); l.line.tidy(c); return .Ok(.Stop) }
+            for g in l.seen { if g.id == id { l.track.note(ENDED, g.number, 0) } }
+            l.seen.retain { g => g.id != id }
+        }
+        .Started => l.begin(c)
+        .Timer { key } => if key == TICK { l.armed = NOTHING }
+        .ChildEnded { .. } => {}
+    }
+    l.flow(c)
+}
+
+fn Lane.begin<A: ?Discard + std.Portable + std.Storable, M: std.Portable + std.Storable + Carries, F: std.Portable + std.Storable>(mut l: Lane<M>, c: kvasir.actor.Context<A, M, F>) {
+    l.line.renewed()
+    l.track.open = false
+    l.heeding = .None
+    l.marked = false
+    l.armed = NOTHING
+    l.since = NOTHING
+    // Whoever is started again has lost its questions and watches.
+    let open: Vec<u64> = l.theirs.all.values_view().to_vec()
+    open.sort()
+    for n in open { l.track.note(NONE, n, 0) }
+    l.theirs.all.clear()
+    c.watch(l.link.id())
+    for g in l.seen { c.watch(g.id) }
+}
+
+fn Lane.side<M>(l: Lane<M>) -> Side {
+    let s = l.state ?? State { mine: Life { program: 0, count: 0 }, phase: .Unmet }
+    Side { mine: s.mine, lanes: l.setup.lanes.to_u32(), to: if s.phase is .Open(p) { .Some(p) } else { .None }, got: l.track.got }
+}
+
+/// A message or a question for the other program.
+fn Lane.post<M: std.Portable + std.Storable + Carries>(mut l: Lane<M>, name: str, body: Vec<u8>, asks: Option<Asks<M>>) {
+    if l.phase() is .Over | .Closed {
+        // Nobody can hear it. Whoever asks is told by its own time limit.
+        if asks is .None { l.news.push(.Back(Back { name: name.clone(), why: .NotSent, body: body.clone() })) }
+        return
+    }
+    let i = l.number_of(name)
+    if asks is .Some(q) {
+        l.next += 1
+        l.asks.all.insert(l.next, q.reply.clone())
+        let at = l.track.begin(ASK)
+        l.track.out.data.push_u32_le(i)
+        l.track.out.data.push_u64_le(l.next)
+        l.track.out.data.push_u64_le(q.within)
+        l.track.out.data.push_bytes(body.view_of())
+        l.track.close(at)
+    } else {
+        let at = l.track.begin(TELL)
+        l.track.out.data.push_u32_le(i)
+        l.track.out.data.push_bytes(body.view_of())
+        l.track.close(at)
+    }
+}
+/// The number of a name in this session. The other side is told when it is new.
+fn Lane.number_of<M>(mut l: Lane<M>, name: str) -> u32 {
+    if (try l.numbers.all.get(name)).ok() is .Some(n) { return n }
+    let at = l.track.begin(NAME)
+    l.track.out.data.push_str(name)
+    l.track.close(at)
+    let n = l.names.len().to_u32()
+    l.names.push(name.clone())
+    l.numbers.all.insert(name.clone(), n)
+    n
+}
+fn Lane.offer<M>(mut l: Lane<M>, o: Offer<M>) {
+    l.offers.all.insert(o.name.clone(), o.to)
+    for i in 0..l.heard.len() { if l.heard[i].name == o.name { l.heard[i].to = .Some(o.to) } }
+}
+
+fn Lane.watch<A: ?Discard + std.Portable + std.Storable, M: std.Portable + std.Storable + Carries, F: std.Portable + std.Storable>(mut l: Lane<M>, who: kvasir.actor.Id, name: str, reply: kvasir.actor.Reply<Word<M>>, c: kvasir.actor.Context<A, M, F>) {
+    if l.phase() is .Over | .Closed { let _ = c.answer(reply.clone(), Word<M> { what: .Ended(.Program) }); return }
+    // Somebody who asks again has been started again.
+    l.unwatch(who, name)
+    l.next += 1
+    l.eyes.push(Eye<M> { who, name: name.clone(), number: l.next, reply: reply.clone() })
+    let i = l.number_of(name)
+    let at = l.track.begin(WATCH)
+    l.track.out.data.push_u32_le(i)
+    l.track.out.data.push_u64_le(l.next)
+    l.track.close(at)
+}
+fn Lane.unwatch<M>(mut l: Lane<M>, who: kvasir.actor.Id, name: str) {
+    for x in l.eyes { if x.who == who && x.name == name { l.track.note(LEAVE, x.number, 0) } }
+    l.eyes.retain { x => x.who != who || x.name != name }
+}
+
+/// The answer of an actor of this program to a question of the other one. False if it is not one.
+fn Lane.reply<M>(mut l: Lane<M>, ask: kvasir.actor.AskId, w: Word<M>) -> bool {
+    if w.what is .Raw(r) { l.settle(ask, .Some(r.bytes.view_of())); return true }
+    false
+}
+fn Lane.settle<M>(mut l: Lane<M>, ask: kvasir.actor.AskId, body: Option<view [u8]>) {
+    let .Some(n) = l.theirs.all.remove(ask) else { return }
+    if body is .Some(b) {
+        if b.len <= l.longest {
+            let at = l.track.begin(ANSWER)
+            l.track.out.data.push_u64_le(n)
+            l.track.out.data.push_bytes(b)
+            l.track.close(at)
+            return
+        }
+    }
+    l.track.note(NONE, n, 0)
+}
+
+/// The control says that something has changed.
+fn Lane.change<A: ?Discard + std.Portable + std.Storable, M: std.Portable + std.Storable + Carries, F: std.Portable + std.Storable>(mut l: Lane<M>, s: State, c: kvasir.actor.Context<A, M, F>) {
+    let old = l.state
+    l.state = .Some(s)
+    if s.phase == Phase.Halting { l.line.drop_all(); return }
+    let goes_on = match old {
+        .None => s.phase is .Unmet || s.phase is .Open(_)
+        .Some(o) => o == s || o.phase is .Over || (o.mine == s.mine && o.phase is .Unmet && s.phase is .Open(_))
+    }
+    if !goes_on { l.hand_back(c) }
+}
+
+/// The session is over: everything that was not confirmed comes back, and who watches is told.
+fn Lane.hand_back<A: ?Discard + std.Portable + std.Storable, M: std.Portable + std.Storable + Carries, F: std.Portable + std.Storable>(mut l: Lane<M>, c: kvasir.actor.Context<A, M, F>) {
+    l.line.drop_all()
+    let at = l.track.from
+    while l.track.frame_at(at) is .Some(x) {
+        let (i, end) = x
+        if l.track.out.data.byte(i) == TELL { l.back(i, end, if at >= l.track.most { .NotSent } else { .Unknown }) }
+        at += end - i + 4
+    }
+    for x in l.eyes { let _ = c.answer(x.reply.clone(), Word<M> { what: .Ended(.Program) }) }
+    for g in l.seen { c.unwatch(g.id) }
+    l.track = Track {}
+    l.names.clear()
+    l.numbers.all.clear()
+    l.heard.clear()
+    l.asks.all.clear()
+    l.theirs.all.clear()
+    l.eyes.clear()
+    l.seen.clear()
+    l.since = NOTHING
+}
+/// The message in this frame of `out` comes back.
+fn Lane.back<M>(mut l: Lane<M>, at: u64, end: u64, why: Why) {
+    let b = l.track.out.data.view_of()
+    let i = std.bytes.load_u32_le(b, at + 1).to_u64()
+    let body: Vec<u8> = []
+    body.push_bytes(l.track.out.data.view_range(at + 5, end))
+    l.news.push(.Back(Back { name: l.names[i].clone(), why, body }))
+}
+
+/// After something small: writes soon, together with what comes until then.
+fn Lane.rest<A: ?Discard + std.Portable + std.Storable, M: std.Portable + std.Storable + Carries, F: std.Portable + std.Storable>(mut l: Lane<M>, c: kvasir.actor.Context<A, M, F>) -> kvasir.actor.Next needs { Cable } {
+    let full = l.track.waiting() > l.room
+    // While the network takes nothing, its bell says when to go on.
+    if l.track.open && l.track.sent < l.track.end() && l.line.is_free() {
+        if full || l.track.end() - l.track.sent >= HEAP { l.flush(c) }
+        else if !l.marked { if c.tell(l.myself(c), Word<M> { what: .Flush }).is_ok() { l.marked = true } else { l.flush(c) } }
+    }
+    // A lane that takes no messages still hears answers and its bell.
+    if full { .Await } else { .Continue }
+}
+fn Lane.myself<A: ?Discard + std.Portable + std.Storable, M: std.Portable + std.Storable + Carries, F: std.Portable + std.Storable>(_l: Lane<M>, c: kvasir.actor.Context<A, M, F>) -> kvasir.actor.Ref<Word<M>> { c.self_ref() }
+
+fn Lane.flush<A: ?Discard + std.Portable + std.Storable, M: std.Portable + std.Storable + Carries, F: std.Portable + std.Storable>(mut l: Lane<M>, c: kvasir.actor.Context<A, M, F>) needs { Cable } {
+    if !l.line.is_proved() { return }
+    let one: Option<Pipe> = .None
+    std.mem.swap(mut l.line.now, mut one)
+    if move one is .Some(q) {
+        let p = move q
+        if p.w.len() == 0 { l.track.fill(mut p.w.data) }
+        l.line.write(mut p, c)
+        l.line.now = .Some(move p)
+    }
+}
+
+/// Everything that has to do with the network and with time.
+fn Lane.flow<A: ?Discard + std.Portable + std.Storable, M: std.Portable + std.Storable + Carries + kvasir.actor.Protocol<M>, F: std.Portable + std.Storable>(mut l: Lane<M>, c: kvasir.actor.Context<A, M, F>) -> Result<kvasir.actor.Next, Trouble> needs { Cable, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if l.phase() is .Closed { l.line.tidy(c); return .Ok(.Stop) }
+    let wrong = false
+    if l.phase() is .Open(_) {
+        for _ in 0..4 {
+            match l.line.work(c, l.side(), now) {
+                .Proved { got, .. } => {
+                    l.track.attach(!l.line.calls)
+                    if got is .Some(n) { if !l.track.resumed(n) { wrong = true } }
+                }
+                .CannotListen => return .Err(.CannotListen)
+                // The control tells the application why.
+                .Refused(_) => {}
+                .Nothing => break
+            }
+        }
+        if l.line.is_proved() {
+            l.since = NOTHING
+            if !l.hear(c, now) { wrong = true }
+            l.flush(c)
+        } else if l.since == NOTHING { l.since = now }
+        if wrong || (l.since != NOTHING && now - l.since >= nanos(l.setup.patience)) {
+            l.line.drop_all()
+            l.since = now
+            if l.state is .Some(s) { let _ = c.tell(l.link, Word<M> { what: .Stuck(s) }) }
+        }
+    } else {
+        // A connection that has come too late, for a session that is over.
+        l.line.drop_all()
+    }
+    l.line.tidy(c)
+    if l.heeding is .None {
+        let (lane, seen, who) = (l.lane, l.state, c.id())
+        l.heeding = c.ask(l.link, FOREVER, { move r: kvasir.actor.Reply<Word<M>> => Word<M> { what: .Heed { lane, who, seen, reply: move r } } }).ok()
+    }
+    let at = if l.heeding is .None || l.line.is_blocked() || (l.phase() is .Open(_) && l.line.is_unplugged()) { now + PAUSE } else if l.phase() is .Open(_) { std.num.min(l.line.next_time(), if l.since == NOTHING { NOTHING } else { l.since + nanos(l.setup.patience) }) } else { NOTHING }
+    if at != l.armed {
+        l.armed = at
+        if at != NOTHING { if c.set_timer(TICK, std.time.Duration { ns: at.saturating_sub(now).to_i64() }) is .Err(.TooMany) { return .Err(.TooManyTimers) } }
+    }
+    .Ok(l.rest(c))
+}
+
+/// Reads what the other side has sent. False if it does not keep to the protocol.
+fn Lane.hear<A: ?Discard + std.Portable + std.Storable, M: std.Portable + std.Storable + Carries + kvasir.actor.Protocol<M>, F: std.Portable + std.Storable>(mut l: Lane<M>, c: kvasir.actor.Context<A, M, F>, now: u64) -> bool needs { Cable, std.sys.Clock } {
+    let one: Option<Pipe> = .None
+    std.mem.swap(mut l.line.now, mut one)
+    if move one is .Some(q) {
+        let p = move q
+        l.line.read(mut p, c)
+        let at = p.inn.head
+        let b = p.inn.data.view_of()
+        let ok = true
+        while ok {
+            ok = frame_ok(b, at, l.longest + EXTRA)
+            let n = if ok { frame_len(b, at) } else { 0 }
+            if n == 0 { break }
+            let kind = b[at + 4]
+            ok = l.take(kind, p.inn.data.view_range(at + HEAD, at + n), c)
+            if kind < ACK { l.track.got += n }
+            at += n
+        }
+        p.inn.drop(at - p.inn.head)
+        if p.more { c.ring(c.bell(BELL)) }
+        if p.broken { l.line.stale.push(p.line); l.line.later(now); l.track.open = false; l.since = now } else { l.line.now = .Some(move p) }
+        return ok
+    }
+    true
+}
+/// One frame, without its head. False if it cannot be right.
+fn Lane.take<A: ?Discard + std.Portable + std.Storable, M: std.Portable + std.Storable + Carries + kvasir.actor.Protocol<M>, F: std.Portable + std.Storable>(mut l: Lane<M>, kind: u8, b: [u8], c: kvasir.actor.Context<A, M, F>) -> bool needs { std.sys.Clock } {
+    if kind == NAME {
+        let name = (try std.text.from_utf8_slice(b)).ok()
+        let .Some(s) = name else { return false }
+        let to: Option<kvasir.actor.Ref<M>> = (try l.offers.all.get(s)).ok()
+        l.heard.push(Known<M> { name: s, to })
+        return true
+    }
+    if kind == TELL {
+        if b.len < 4 { return false }
+        let i = std.bytes.load_u32_le(b, 0).to_u64()
+        if i >= l.heard.len() { return false }
+        let why = l.pass(i, b[4..], c)
+        if why is .Some(w) {
+            // Where the message begins in the stream says which one it was.
+            let at = l.track.begin(BACK)
+            l.track.out.data.push_u64_le(l.track.got)
+            l.track.out.data.push_byte(code_of(w))
+            l.track.close(at)
+        }
+        return true
+    }
+    if b.len < 8 { return false }
+    let n = std.bytes.load_u64_le(b, 0)
+    match kind {
+        ACK => { return if l.track.open { l.track.confirmed(n) } else { l.track.resumed(n) } }
+        ANSWER | NONE => {
+            if l.asks.all.remove(n) is .Some(reply) && kind == ANSWER {
+                let bytes: Vec<u8> = []
+                bytes.push_bytes(b[8..])
+                let _ = c.answer(reply, Word<M> { what: .Raw(Raw { bytes }) })
+            }
+        }
+        BACK => {
+            let .Some(w) = why_of(if b.len > 8 { b[8] } else { 255 }) else { return false }
+            let .Some(x) = l.track.frame_at(n) else { return false }
+            let (i, end) = x
+            if l.track.out.data.byte(i) != TELL { return false }
+            l.back(i, end, w)
+            // It comes back only once, even if the session ends before it is confirmed.
+            l.track.out.data.set(i, GONE)
+        }
+        ENDED => {
+            let e = Ended.Actor
+            if b.len > 8 { if b[8] == 1 { e = .NoSuchName } }
+            for x in l.eyes { if x.number == n { let _ = c.answer(x.reply.clone(), Word<M> { what: .Ended(e) }) } }
+            l.eyes.retain { x => x.number != n }
+        }
+        LEAVE => {
+            let who: Option<kvasir.actor.Id> = .None
+            for g in l.seen { if g.number == n { who = .Some(g.id) } }
+            l.seen.retain { g => g.number != n }
+            if who is .Some(id) { let more = false; for g in l.seen { if g.id == id { more = true } }; if !more { c.unwatch(id) } }
+        }
+        ASK => {
+            if b.len < 20 { return false }
+            let i = std.bytes.load_u32_le(b, 0).to_u64()
+            if i >= l.heard.len() { return false }
+            l.inquire(i, std.bytes.load_u64_le(b, 4), std.bytes.load_u64_le(b, 12), b[20..], c)
+        }
+        WATCH => {
+            if b.len < 12 { return false }
+            let i = std.bytes.load_u32_le(b, 0).to_u64()
+            let k = std.bytes.load_u64_le(b, 4)
+            if i >= l.heard.len() { return false }
+            if l.heard[i].to is .Some(o) { let id = o.id(); l.seen.push(Guard { id, number: k }); c.watch(id) } else { l.track.note(ENDED, k, 1) }
+        }
+        _ => { return false }
+    }
+    true
+}
+/// Hands a message to its receiver, or says why that is not possible.
+fn Lane.pass<A: ?Discard + std.Portable + std.Storable, M: std.Portable + std.Storable + Carries + kvasir.actor.Protocol<M>, F: std.Portable + std.Storable>(l: Lane<M>, i: u64, body: [u8], c: kvasir.actor.Context<A, M, F>) -> Option<Why> {
+    let .Some(o) = l.heard[i].to else { return .Some(.NoSuchName) }
+    let got: Option<M> = Carries.read(l.heard[i].name, body, .None)
+    match move got {
+        .None => .Some(.NotUnderstood)
+        .Some(m) => match move c.tell(o, move m) { .Ok(_) => .None, .Err(.Full { .. }) => .Some(.Full), .Err(.Stopped { .. }) => .Some(.Stopped) }
+    }
+}
+/// Asks an actor of this program in the name of one of the other.
+fn Lane.inquire<A: ?Discard + std.Portable + std.Storable, M: std.Portable + std.Storable + Carries + kvasir.actor.Protocol<M>, F: std.Portable + std.Storable>(mut l: Lane<M>, i: u64, number: u64, within: u64, body: [u8], c: kvasir.actor.Context<A, M, F>) needs { std.sys.Clock } {
+    if l.heard[i].to is .Some(o) {
+        let limit = std.time.Duration { ns: std.num.min(within, FOREVER.ns.to_u64()).to_i64() }
+        let got = c.ask_if(o, limit, { move r: kvasir.actor.Reply<Raw> => { let m: Option<M> = Carries.read(l.heard[i].name, body, .Some(move r)); move m } })
+        if move got is .Ok(.Some(id)) { l.theirs.all.insert(id, number); return }
+    }
+    l.track.note(NONE, number, 0)
+}
+fn code_of(w: Why) -> u8 { match w { .Full => 1, .Stopped => 2, .NoSuchName => 3, .NotUnderstood => 4, .NotSent | .Unknown => 255 } }
+fn why_of(c: u8) -> Option<Why> { match c { 1 => .Some(.Full), 2 => .Some(.Stopped), 3 => .Some(.NoSuchName), 4 => .Some(.NotUnderstood), _ => .None } }

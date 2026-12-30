@@ -1,0 +1,196 @@
+namespace kvasir.remote
+
+/// The messages of an application that has links, implemented for its message type.
+pub trait Carries {
+    /// There is one variant for everything that links say. These two usually just name it.
+    fn carry(move w: Word<Self>) -> Self from {};
+    fn open(move m: Self) -> Option<Word<Self>> from {};
+    /// What arrives for the actor `name` as a message of this application, usually with `mail`. This
+    /// is the place that says which type belongs to which name. `None` if it cannot be read.
+    fn read(name: str, body: [u8], reply: Option<kvasir.actor.Reply<Raw>>) -> Option<Self> from {};
+}
+impl<M: Carries> kvasir.actor.Protocol<M> for Word<M> { fn wrap(move w: Self) -> M { Carries.carry(move w) } }
+
+/// What links, and the actors that use them, say to each other.
+@derive(Eq, Hash, Show)
+pub struct Word<M> { priv what: What<M> }
+@derive(Eq, Hash, Show)
+enum What<M> {
+    /// To a lane: a message or a question for an actor of the other program.
+    Post { name: str, body: Vec<u8>, asks: Option<Asks<M>> },
+    /// To a lane: who wants to know when this actor of the other program ends.
+    Watch { who: kvasir.actor.Id, name: str, reply: kvasir.actor.Reply<Word<M>> },
+    Unwatch { who: kvasir.actor.Id, name: str },
+    /// To a lane: the answer to a question.
+    Raw(Raw),
+    /// The answer to `Watch`.
+    Ended(Ended),
+    /// To a lane: from now on, this name leads there.
+    Offer(Offer<M>),
+    /// To a lane from itself: write what has come together.
+    Flush,
+    /// A lane asks the control what has changed since `seen`, and is answered when something has.
+    Heed { lane: u64, who: kvasir.actor.Id, seen: Option<State>, reply: kvasir.actor.Reply<Word<M>> },
+    News(State),
+    /// A lane has had no connection for too long.
+    Stuck(State),
+    /// To the control: say goodbye.
+    Close,
+    /// To a hub, and its answers.
+    Plug { label: str, calls: bool, reply: kvasir.actor.Reply<Word<M>> },
+    Plugged { line: u64 },
+    Pull { line: u64, reply: kvasir.actor.Reply<Word<M>> },
+    Pulled { bytes: Vec<u8>, ends: bool },
+    Push { line: u64, bytes: Vec<u8> },
+    HangUp { line: u64 },
+    /// From a test to a hub.
+    Cut { lane: Option<u64> },
+    Down(bool),
+}
+/// A question that is on its way to another program.
+@derive(Eq, Hash, Show)
+struct Asks<M> { reply: kvasir.actor.Reply<Word<M>>, within: u64 }
+
+/// An actor that can be reached under a name.
+@derive(Eq, Hash, Show)
+pub struct Offer<M> { priv name: str, priv to: kvasir.actor.Ref<M> }
+
+/// The answer of an actor, already written down.
+@derive(Eq, Hash, Show)
+pub struct Raw { priv bytes: Vec<u8> }
+impl<M: Carries> kvasir.actor.Protocol<M> for Raw { fn wrap(move r: Self) -> M { Carries.carry(Word<M> { what: .Raw(move r) }) } }
+
+/// What arrives at an actor that is offered: the message, and the right to answer if somebody asks.
+@derive(Eq, Hash, Show)
+pub struct Mail<P, R> { pub msg: P, pub reply: Option<Answer<R>> }
+
+/// For `Carries.read`: the message, if it is a `P`.
+pub fn mail<P: Wire + std.Storable, R: std.Storable>(body: [u8], reply: Option<kvasir.actor.Reply<Raw>>) -> Option<Mail<P, R>> from {} {
+    let p: Option<P> = Wire.read(body)
+    match move p {
+        .Some(msg) => .Some(Mail<P, R> { msg: move msg, reply: if reply is .Some(r) { .Some(Answer<R> { to: .There(r) }) } else { .None } })
+        .None => .None
+    }
+}
+
+/// The right to answer a question from another program, or from this one.
+@derive(Eq, Hash, Show)
+pub struct Answer<R> { priv to: Asker<R> }
+@derive(Eq, Hash, Show)
+enum Asker<R> { Here(kvasir.actor.Reply<R>), There(kvasir.actor.Reply<Raw>) }
+
+/// Which start of a program this is, and which of its sessions.
+@derive(Copy, Eq, Hash, Show)
+struct Life { program: u64, count: u32 }
+/// How things are with the other program, as the control tells its lanes.
+@derive(Copy, Eq, Hash, Show)
+struct State { mine: Life, phase: Phase }
+@derive(Copy, Eq, Hash, Show)
+enum Phase {
+    /// It has not been met yet.
+    Unmet,
+    Open(Life),
+    /// The session is over, but some lanes have not heard of it.
+    Halting,
+    /// All of them have, and give back what was left.
+    Over,
+    /// There will be no other one.
+    Closed,
+}
+
+/// The end of a watched actor of another program. See `Word.ended`.
+@derive(Copy, Eq, Hash, Show)
+pub enum Ended {
+    /// The actor has ended.
+    Actor,
+    /// The whole program is regarded as gone.
+    Program,
+    /// Nobody is offered under this name.
+    NoSuchName,
+}
+/// What `Far.ask` was answered. `None` if it cannot be read.
+pub fn Word.answer<M, R: Wire + std.Storable>(w: Word<M>) -> Option<R> from {} {
+    let r: Option<R> = if w.what is .Raw(x) { Wire.read(x.bytes.view_of()) } else { .None }
+    move r
+}
+/// What `Far.watch` was answered. `None` if this is something else.
+pub fn Word.ended<M>(w: Word<M>) -> Option<Ended> { if w.what is .Ended(e) { .Some(e) } else { .None } }
+
+/// Something that the application should know. See `Link.next`.
+@derive(Eq, Hash, Show)
+pub enum Notice {
+    /// There is a session with the other program.
+    Met,
+    /// The other program is regarded as gone, and everything from before is over.
+    Parted(Parted),
+    /// Somebody could not connect. It is told once, until something else happens.
+    Refused(Refusal),
+    /// A message did not reach its receiver.
+    Back(Back),
+}
+@derive(Copy, Eq, Hash, Show)
+pub enum Parted {
+    /// Nothing was heard of it for too long.
+    Silent,
+    /// It has said goodbye.
+    Goodbye,
+    /// It has ended and was started again.
+    Restarted,
+    /// It has regarded this program as gone, for example because the connection was broken.
+    Forgotten,
+    /// `Peer.close` was called here.
+    Closed,
+}
+@derive(Copy, Eq, Hash, Show)
+pub enum Refusal {
+    /// It has not proved that it knows the key.
+    Key,
+    /// It speaks another version of this protocol.
+    Version,
+    /// It has another number of lanes.
+    Lanes,
+}
+/// A message that has come back.
+@derive(Eq, Hash, Show)
+pub struct Back { pub name: str, pub why: Why, priv body: Vec<u8> }
+/// The message, if it is a `P`.
+pub fn Back.read<P: Wire + std.Storable>(b: Back) -> Option<P> from {} { let p: Option<P> = Wire.read(b.body.view_of()); move p }
+@derive(Copy, Eq, Hash, Show)
+pub enum Why {
+    /// The mailbox of the receiver was full.
+    Full,
+    /// The receiver has ended.
+    Stopped,
+    NoSuchName,
+    /// The receiver could not read it.
+    NotUnderstood,
+    /// It never went out, because the other program was gone.
+    NotSent,
+    /// The other program is gone, and nobody knows whether it has got this. Think before you send it
+    /// again.
+    Unknown,
+}
+
+/// A map that can be compared, for the pictures of a rehearsal.
+struct Table<K, V> { all: std.Map<K, V> }
+fn table_new<K, V>() -> Table<K, V> { Table<K, V> { all: std.Map.new() } }
+impl<K: std.Eq + std.Hash, V: std.Eq> std.Eq for Table<K, V> {
+    fn eq(a: Self, b: Self) -> bool {
+        let n = a.all.len()
+        if n != b.all.len() { return false }
+        for i in 0..n {
+            let same = false
+            for k in 0..n { if a.all.keys_view()[i] == b.all.keys_view()[k] { same = a.all.values_view()[i] == b.all.values_view()[k] } }
+            if !same { return false }
+        }
+        true
+    }
+}
+impl<K: std.Eq + std.Hash, V: std.Hash> std.Hash for Table<K, V> {
+    fn hash(a: Self) -> u64 {
+        let h: u64 = a.all.len()
+        for i in 0..a.all.len() { h = h.wrapping_add((a.all.keys_view()[i].hash() ^ 11).wrapping_mul(a.all.values_view()[i].hash() | 1)) }
+        h
+    }
+}
+impl<K, V> std.Show for Table<K, V> { fn show(a: Self, mut out: str) { out.push("${a.all.len()}") } }

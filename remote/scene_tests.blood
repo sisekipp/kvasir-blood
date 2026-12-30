@@ -1,0 +1,47 @@
+/// Small scenes with two programs, played in every order in which they can happen.
+namespace kvasir.remote
+
+/// What the actor of the shop does, and what breaks at any moment: the control is 0, the lane of the
+/// bank 1. With `late`, the time for an answer ends before there is a new connection.
+@derive(Copy) struct Trade { watches: bool, cuts: Option<u64>, late: bool = false }
+
+impl kvasir.testkit.Scene<Labs, Ta, Tm, Tf> for Trade {
+    fn app(_t: Self) -> Labs { Labs {} }
+    fn config(_t: Self) -> kvasir.actor.Config { .{ workers: 1, max_actors: 16, budget: 1 } }
+    fn begin(t: Self, r: kvasir.actor.Rehearsal<Labs, Ta, Tm, Tf>) {
+        let one = Setup { me: "shop", peer: "town", key: Key.new("0123456789abcdef"), lanes: 1 }
+        let both = two_with(r, one, Setup { me: "town", peer: "shop", ..one.clone() })
+        // How they meet is the matter of other tests.
+        r.settle()
+        let to = far_of(both.near, "bank")
+        let _a: kvasir.actor.Ref<Tm> = r.start(Ta.Caller(Caller { wish: if t.watches { .Watch } else { .Ask { ms: if t.late { 5 } else { 500 } } }, to: to.clone() }))
+        if t.watches { let _ = to.tell(both.shop, AsJson<Deal> { it: .Quit }) }
+        if t.cuts is .Some(_) { let _b: kvasir.actor.Ref<Tm> = r.start(Ta.Caller(Caller { wish: .Cut { hub: both.hub, lane: t.cuts }, to })) }
+    }
+    /// It passes when nobody has anything to do, until the outcome is there.
+    fn time_passes(_t: Self, now: kvasir.actor.Picture<Ta, Tm, Tf>) -> bool { !now.busy() && heard_in(now).len() == 0 }
+    fn check(t: Self, now: kvasir.actor.Picture<Ta, Tm, Tf>, mut broken: Vec<str>) {
+        let heard = heard_in(now)
+        if heard.len() > 1 { broken.push("two outcomes") }
+        for h in heard { if !t.fits(h) { broken.push("a wrong outcome: $h") } }
+        if !now.busy() && !now.waits() && heard.len() == 0 { broken.push("no outcome") }
+        for s in now.states() { if s is .Bank(b) { if b.got.len() > 1 { broken.push("paid twice") } } }
+    }
+}
+fn Trade.fits(t: Trade, h: i64) -> bool { if t.watches { h == -2 } else { h == 5 || (t.late && h == -1) } }
+fn heard_in(now: kvasir.actor.Picture<Ta, Tm, Tf>) -> Vec<i64> { let out: Vec<i64> = []; for s in now.states() { if s is .Caller(g) { for h in g.heard { out.push(h) } } }; out }
+fn play_all(t: Trade) -> kvasir.testkit.Findings<Trade, Labs, Ta, Tm, Tf> { kvasir.testkit.every_order<Trade, Labs, Ta, Tm, Tf>(t, .{ name: "trade" }) }
+
+/// The question, or the watch, in every order. Says how many situations there are.
+fn trade(t: Trade) -> u64 needs { std.test.Asserts } { let f = play_all(t); f.assert_proved(); f.situations() }
+
+test "every order: a question" { assert trade(Trade { watches: false, cuts: .None }) == 45 }
+test "every order: a question, and its lane breaks at any moment" { assert trade(Trade { watches: false, cuts: .Some(1) }) == 879 }
+test "every order: a question, and the control breaks at any moment" { assert trade(Trade { watches: false, cuts: .Some(0) }) == 753 }
+test "every order: a question, and there is no new connection in time" { assert trade(Trade { watches: false, cuts: .Some(1), late: true }) == 609 }
+test "every order: a watch" { assert trade(Trade { watches: true, cuts: .None }) == 214 }
+test "every order: a watch, and its lane breaks at any moment" { assert trade(Trade { watches: true, cuts: .Some(1) }) == 3110 }
+test "every order: with a late connection, both outcomes happen" {
+    let f = play_all(Trade { watches: false, cuts: .Some(1), late: true })
+    assert f.reaches({ now => heard_in(now) == [5i64] }) && f.reaches({ now => heard_in(now) == [-1i64] })
+}

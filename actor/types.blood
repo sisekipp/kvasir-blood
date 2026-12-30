@@ -50,6 +50,15 @@ pub fn Ref.id<P: ?Discard>(r: Ref<P>) -> Id { r.to }
 /// The same actor, but only for messages of type `P`. Whoever may send everything may send this.
 pub fn Ref.narrow<M: ?Discard, P: ?Discard + Protocol<M>>(r: Ref<M>) -> Ref<P> { Ref { to: r.to } }
 
+/// The same actor, for every message of the application. It has to expect all of them then. This is for
+/// libraries that keep the addresses of different actors together.
+pub fn Ref.widen<P: ?Discard + Protocol<M>, M: ?Discard>(r: Ref<P>) -> Ref<M> { Ref { to: r.to } }
+
+/// Lets something outside of the actors, such as a thread that waits for the network, ring the timer
+/// `key` of an actor. It can be copied and kept. After the end of the actor it does nothing.
+@derive(Copy, Eq, Hash, Show)
+pub struct Bell { priv to: Id, priv key: u64 }
+
 /// What an actor does after an event.
 @derive(Copy, Eq, Show)
 pub enum Next {

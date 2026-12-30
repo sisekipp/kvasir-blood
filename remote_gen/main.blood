@@ -1,0 +1,16 @@
+/// Makes the types for a `.proto` file:
+///
+///     blood run kvasir.remote.gen.main -- FILE.proto > FILE.blood
+namespace kvasir.remote.gen
+
+fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    let args = std.os.args()
+    if args.len() != 1 { std.sys.Stdio.eprintln("which .proto file?"); return 2 }
+    let source: Option<str> = try std.sys.Fs.read_text(args[0])
+    let .Some(text) = source else { std.sys.Stdio.eprintln("cannot read ${args[0]}"); return 2 }
+    let made = proto.gen.build_one(std.path.file_name(args[0]) ?? args[0].clone(), text)
+    for d in made.diagnostics { std.sys.Stdio.eprintln(d.render()) }
+    let .Some(s) = made.schema else { return 1 }
+    for f in proto.gen.generate_all(s) { if (try std.sys.Stdio.write_out(std.bytes.of_str(f.content))).is_err() { return 1 } }
+    0
+}

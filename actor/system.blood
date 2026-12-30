@@ -118,6 +118,7 @@ priv fn take_turn<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.P
         // New for every message. If it lived longer, its unused bytes would be carried along.
         let mail: Option<M> = .None
         let step: Step = if rare && left > 0 { .Rare } else {
+            patient(slots[place])
             slots[place].with { mut s => gen = s.gen; slot_next(mut s, mut mine, mut mail, halt, left, shutting) }
         }
         match step {
@@ -357,6 +358,7 @@ priv fn deliver<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Por
     if i >= sys.config.max_actors { return .Err(.Stopped { msg: move msg }) }
     let v = sys.slots.view_linear()
     let limit: u64 = sys.config.mailbox
+    patient(v[i])
     let (answer, wake) = v[i].with { mut s => slot_offer(mut s, r, move msg, limit) }
     if wake { push_actor(sys.ready, at, r.to.slot) }
     move answer
@@ -372,6 +374,10 @@ pub fn System.root<A: ?Discard, M: ?Discard, F, P: ?Discard>(sys: System<A, M, F
     Ref { to: ROOT }
 }
 
+/// Whether some actor may still be there. A thread beside the actors can use it to know when its work
+/// is over.
+pub fn System.is_running<A: ?Discard, M: ?Discard, F>(sys: System<A, M, F>) -> bool { !sys.over.load(.Acquire) }
+
 /// Asks every actor to finish what it is doing and to end. Asking again changes nothing.
 pub fn System.shutdown<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(
     sys: System<A, M, F>,
@@ -383,3 +389,15 @@ pub fn System.shutdown<A: ?Discard + std.Portable + std.Storable, M: ?Discard + 
     let wake = v[0].with { mut s => if s.gen == ROOT.gen { slot_halt(mut s, true) } else { false } }
     if wake { push_actor(sys.ready, sys.config.workers, ROOT.slot) }
 }
+
+/// Waits a moment for a lock that is taken. It is held for a fraction of a microsecond, and to sleep
+/// and be woken costs a hundred times as much. The library gives up after 40 looks.
+@inline
+fn patient<T: ?Discard + std.Portable>(m: view Mutex<T>) { if m.is_locked() { linger(m) } }
+@cold
+priv fn linger<T: ?Discard + std.Portable>(m: view Mutex<T>) {
+    // A test that tries every order counts its steps, and has to see the lock at once.
+    if std.perf.steps() != 0 { return }
+    for _ in 0..PATIENCE { if !m.is_locked() { return } }
+}
+priv const PATIENCE: u64 = 2_000
