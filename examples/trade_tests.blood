@@ -1,0 +1,159 @@
+namespace kvasir.examples.trade
+
+/// Both programs in one test, connected by a hub instead of a network. A `hasty` bank says that a payment
+/// is finished before that is stored.
+@derive(Copy) struct Map { hasty: bool }
+impl kvasir.actor.App<Actor, Msg, Wrong> for Map {
+    fn handle(m: Self, now: u64, mut a: Actor, move e: kvasir.actor.Event<Msg, Wrong>, c: kvasir.actor.Context<Actor, Msg, Wrong>) -> Result<kvasir.actor.Next, Wrong> {
+        provide { kvasir.actor.RehearsalClock(now), kvasir.remote.NoCable, kvasir.persist.NoStore } {
+            if m.hasty && a is .Bank(_) {
+                let me = Actor.Gone
+                std.mem.swap(mut a, mut me)
+                if move me is .Bank(x) { let b = move x; let next = b.handle_hastily(move e, c); a = .Bank(move b); next } else { .Ok(.Stop) }
+            } else { step(mut a, move e, c) }
+        }
+    }
+    fn decide(_m: Self, _a: Actor, f: Wrong, past: kvasir.actor.Past) -> kvasir.actor.Directive { decide(f, past) }
+    fn renew(_m: Self, move a: Actor) -> Actor { renew(move a) }
+    fn finish(_m: Self, move _a: Actor, _x: kvasir.actor.Exit<Wrong>) -> Result<(), Wrong> { .Ok(()) }
+    fn discard(_m: Self, move _msg: Msg) {}
+}
+/// The mistake: `finished` comes at once, and not when the store has answered.
+fn Bank.handle_hastily(mut b: Bank, move e: kvasir.actor.Event<Msg, Wrong>, c: kvasir.actor.Context<Actor, Msg, Wrong>) -> Result<kvasir.actor.Next, Wrong> needs { std.sys.Clock } {
+    match move e {
+        .Message(.Parcel(m)) => { let kvasir.remote.Mail { msg, reply } = move m; if move reply is .Some(to) { b.desk.arrived(msg.parcel, move to) } }
+        .Answered { ask, msg: .Stored(t) } => { let _ = b.saved.heard(ask, move t) }
+        _ => {}
+    }
+    if b.saved.is_ready() {
+        while move b.desk.next(b.saved.state().seen) is .Some(letter) { b.saved.save(.PaidIn { cents: letter.msg.cents, ticket: letter.ticket }) }
+        if b.desk.mark(b.saved.state().seen) is .Ok(.Some(done)) { b.desk.finished(done) }
+    }
+    while move b.desk.next_receipt() is .Some(r) { let _ = r.to.give(c, Slip { receipt: r.receipt }) }
+    match b.saved.flow(c) { .Ok(n) => .Ok(n), .Err(f) => .Err(.Save(f)) }
+}
+
+/// The two programs on one hub.
+struct Town { r: kvasir.actor.Rehearsal<Map, Actor, Msg, Wrong>, hub: kvasir.actor.Ref<kvasir.remote.Word<Msg>>, shop: kvasir.actor.Ref<Msg>, bank: kvasir.actor.Ref<Msg> }
+/// What they have stored.
+struct Stores { shop: kvasir.persist.Shelf = kvasir.persist.Shelf.new(), bank: kvasir.persist.Shelf = kvasir.persist.Shelf.new() }
+
+fn town(s: Stores, bills: Vec<Pay>, hasty: bool = false) -> Town {
+    let r = kvasir.actor.Rehearsal.open<Map, Actor, Msg, Wrong>(Map { hasty }, .{ max_actors: 40 })
+    let hub: kvasir.actor.Ref<kvasir.remote.Word<Msg>> = r.start(Actor.Hub(kvasir.remote.Hub.new()))
+    let bank = r.start(Actor.Office(Office { way: .Hub { hub }, sells: false, shelf: .Some(s.bank.clone()) }))
+    let shop = r.start(Actor.Office(Office { way: .Hub { hub }, sells: true, bills: bills.clone(), ends: false, shelf: .Some(s.shop.clone()) }))
+    Town { r: move r, hub, shop, bank }
+}
+fn Town.run(t: Town, minutes: i64) { t.r.advance(std.time.seconds(60 * minutes)) }
+fn Town.purse(t: Town) -> Purse { for a in t.r.picture().states() { if a is .Shop(s) { return s.saved.state().to_owned() } }; Purse { cents: 0, out: kvasir.delivery.Outbox.new() } }
+fn Town.baker(t: Town) -> u64 { let n: u64 = 0; for a in t.r.picture().states() { if a is .Bank(b) { n = b.saved.state().baker } }; n }
+/// What is stored now. A program that has not opened its store yet has changed nothing.
+fn Town.stores(t: Town, before: Stores) -> Stores {
+    let s = Stores { shop: before.shop.clone(), bank: before.bank.clone() }
+    for a in t.r.picture().states() { if a is .Journal(j) { let shelf = j.shelf(); let names = shelf.names(); if names.contains("bank") { s.bank = move shelf } else if names.contains("shop") { s.shop = move shelf } } }
+    s
+}
+fn bills(n: u64) -> Vec<Pay> { let all: Vec<Pay> = []; for i in 0..n { all.push(Pay { cents: 1 + i, to: if i == 2 { "nobody" } else { "baker" } }) }; all }
+
+/// Both programs are killed again and again, and connections break in between. What the shop has in the end,
+/// and the baker, and how many payments are still not finished.
+fn course(mut t: std.Tape, hasty: bool) -> (u64, u64, u64) {
+    let s = Stores {}
+    for _ in 0..1 + t.pick(4) {
+        let w = town(s, bills(t.pick(6)), hasty)
+        for _ in 0..t.pick(400) {
+            if t.pick(60) == 0 { let _ = w.r.me().tell(w.hub, kvasir.remote.cut(.None)) }
+            let all = w.r.ready()
+            if all.len() > 0 { let _ = w.r.turn(all[t.pick(all.len())]) } else { let _ = w.r.tick() }
+        }
+        s = w.stores(s)
+        w.r.close()
+    }
+    let w = town(s, [], hasty)
+    w.run(10)
+    let p = w.purse()
+    let out = (p.cents, w.baker(), p.out.kept())
+    w.r.close()
+    out
+}
+
+test "no cent is lost or doubled, whenever the two programs are killed" (seed: u64, mut tape: std.Tape) {
+    let _ = seed
+    let (shop, baker, open) = course(mut tape, false)
+    assert open == 0 && shop + baker == 1_000
+}
+
+/// A payment arrives while the disk of the bank is busy, and then the power fails. What the shop and the
+/// baker have after that.
+fn power_cut(hasty: bool) -> (u64, u64) {
+    let w = town(Stores {}, bills(1), hasty)
+    w.run(1)
+    assert w.r.me().tell(w.shop, Msg.Pay(Pay { cents: 50, to: "baker" })).is_ok()
+    let p = w.r.picture()
+    let disk: Vec<kvasir.actor.Id> = []
+    for i in p.ids() { if p.of(i) is .Some(x) && x.state is .Some(.Journal(j)) { if j.shelf().names().contains("bank") { disk.push(i) } } }
+    for _ in 0..1_000 { for i in w.r.ready() { if !disk.contains(i) { let _ = w.r.turn(i) } } }
+    let s = w.stores(Stores {})
+    w.r.close()
+    let next = town(s, [], hasty)
+    next.run(2)
+    let out = (next.purse().cents, next.baker())
+    next.r.close()
+    out
+}
+
+test "a bank that confirms before it has stored loses money" {
+    assert power_cut(false) == (949u64, 51u64)
+    // The shop believes that the baker has the 50 cents.
+    assert power_cut(true) == (949u64, 1u64)
+}
+
+test "the bank is away for an hour, and starts again" {
+    let t = town(Stores {}, bills(2))
+    t.run(1)
+    assert t.baker() == 3
+    let old = t.stores(Stores {})
+    let _ = t.r.me().stop(t.bank.id())
+    t.run(1)
+    for i: u64 in 0..5 { assert t.r.me().tell(t.shop, Msg.Pay(Pay { cents: 10 + i, to: "baker" })).is_ok() }
+    t.run(60)
+    // The shop has kept them, and nobody has to do anything.
+    assert t.purse().out.kept() == 5 && t.purse().cents == 1_000 - 3 - 60
+    let _: kvasir.actor.Ref<Msg> = t.r.start(Actor.Office(Office { way: .Hub { hub: t.hub }, sells: false, shelf: .Some(old.bank) }))
+    t.run(2)
+    assert t.purse().out.kept() == 0 && t.baker() == 63
+    t.r.close()
+}
+
+test "the account moves to another address" {
+    let t = town(Stores {}, bills(2))
+    t.run(1)
+    let old = t.stores(Stores {})
+    let (from, to): (Option<kvasir.remote.Peer<Msg>>, Option<kvasir.remote.Peer<Msg>>) = (.None, .None)
+    for a in t.r.picture().states() { if a is .Office(o) { if o.sells { from = o.peer.clone() } else { to = o.peer.clone() } } }
+    let (.Some(shop), .Some(bank)) = (from, to) else { assert false; t.r.close(); return }
+    // The bank cannot be reached any more, and another payment is made.
+    let _ = t.r.me().tell(t.hub, kvasir.remote.down())
+    t.r.settle()
+    assert t.r.me().tell(t.shop, Msg.Pay(Pay { cents: 7, to: "baker" })).is_ok()
+    t.run(1)
+    assert t.purse().out.kept() == 1
+    // Somewhere else, with what is stored.
+    let journal: kvasir.actor.Ref<Msg> = t.r.start(Actor.Journal(kvasir.persist.Journal.memory(old.bank)))
+    let next: kvasir.actor.Ref<Msg> = t.r.start(Actor.Bank(Bank { saved: kvasir.persist.Saved.new(STORE, "bank", journal.narrow(), Book { seen: kvasir.delivery.Inbox.new() }), desk: kvasir.delivery.Desk.new() }))
+    let _ = t.r.me().tell(t.hub, kvasir.remote.up())
+    assert bank.offer(t.r.me(), kvasir.remote.offer("branch", next)) && t.r.me().tell(t.shop, Msg.Bank(shop.far("branch"))).is_ok()
+    t.run(2)
+    assert t.purse().out.kept() == 0
+    let there = t.r.picture()
+    assert there.of(next.id()) is .Some(x) && x.state is .Some(.Bank(b)) && b.saved.state().baker == 10
+    t.r.close()
+}
+
+test "who does not exist gets nothing, and the shop has its money again" {
+    let t = town(Stores {}, bills(4))
+    t.run(1)
+    assert t.baker() == 1 + 2 + 4 && t.purse().cents == 1_000 - 7 && t.purse().out.kept() == 0
+    t.r.close()
+}

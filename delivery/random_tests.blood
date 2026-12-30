@@ -37,7 +37,7 @@ fn course(mut t: std.Tape, who: Sides, mut rare: Rare) -> Option<str> {
             let wrong = outcome(s, bank, shops, bad, mut rare)
             let _ = s.crash()
             return wrong
-}
+        }
         rare.crashed = true
         shelf = s.crash()
     }

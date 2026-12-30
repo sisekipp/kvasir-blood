@@ -52,8 +52,8 @@ impl kvasir.persist.Remembers<VaultEvent> for Vault {
     bank: Option<kvasir.actor.Ref<Tm>>, post: Post<u64>, mem: Till, 
     /// One, or none if everything is in memory.
     saved: Vec<kvasir.persist.Saved<Till, TillEvent, Mark, Tm>>, flaw: Flaw = Flaw.None,
-    /// What it still wants to buy.
-    wants: u64 = 0,
+    /// What it still wants to buy, and whether it stops when all of that is paid.
+    wants: u64 = 0, leaves: bool = false,
 }
 @derive(Eq, Hash, Show) struct Clerk {
     desk: Desk<u64, kvasir.actor.Reply<Tm>>, mem: Vault, saved: Vec<kvasir.persist.Saved<Vault, VaultEvent, Done, Tm>>, flaw: Flaw = Flaw.None,
@@ -67,6 +67,8 @@ impl kvasir.persist.Remembers<VaultEvent> for Vault {
     Nobody, Book(kvasir.persist.Journal<Tm>), Shop(Seller), Bank(Clerk),
     /// Says one thing to somebody.
     Stranger { to: kvasir.actor.Ref<Tm>, says: Tm },
+    /// Starts all others on real threads, see `threads_tests.blood`.
+    Mayor(Mayor),
 }
 @derive(Copy, Eq, Hash, Show) enum Tf { Save(kvasir.persist.SaveError), Post(PostError), Bad(u64), Kicked, NotTaken(u64) }
 
@@ -114,6 +116,7 @@ fn sell(mut s: Seller, move e: kvasir.actor.Event<Tm, Tf>, c: kvasir.actor.Conte
         } })
         if sent is .Err(f) { return .Err(.Post(f)) }
     }
+    if s.leaves && ready && s.wants == 0 && s.state().out.kept() == 0 && (s.saved.len() == 0 || !s.saved[0].is_busy()) { ends = true }
     .Ok(if ends { .Stop } else { next })
 }
 
@@ -167,6 +170,7 @@ fn person(mut a: Person, move e: kvasir.actor.Event<Tm, Tf>, c: kvasir.actor.Con
         .Shop(x) => { let s = move x; let r = sell(mut s, move e, c); a = .Shop(move s); r }
         .Bank(x) => { let s = move x; let r = count(mut s, move e, c); a = .Bank(move s); r }
         .Stranger { to, says } => { if e is .Started { let _ = c.tell(to, says.clone()) }; a = .Stranger { to, says: move says }; .Ok(.Stop) }
+        .Mayor(x) => { let m = move x; let r = govern(mut m, move e, c); a = .Mayor(move m); r }
         .Nobody => .Ok(.Stop)
     }
 }

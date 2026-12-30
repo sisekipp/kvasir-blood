@@ -135,21 +135,22 @@ class Scene:
         return True, text + (f", {len(lost)} lost with the program" if self.name.startswith("kill") else "")
 
 
-seconds = float(sys.argv[1]) if len(sys.argv) > 1 else 20
-seed = int(sys.argv[2]) if len(sys.argv) > 2 else random.randrange(1000)
-where = tempfile.mkdtemp()
-try:
-    program = f"{where}/program"
-    subprocess.run(["blood", "build", "kvasir.remote.bench.main", "-o", program], cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
-    names = ["kill the receiver", "kill the sender", "stop the receiver", "stop the sender", "cut the connection", "cut for a while"]
-    results = {}
-    threads = [threading.Thread(target=lambda n=n: results.update({n: Scene(program, where, n, seconds, f"{seed} {n}").play()})) for n in names]
-    for t in threads: t.start()
-    for t in threads: t.join()
-    for n in names: print(results[n][1] if n in results else f"FAIL {n}: the check itself broke")
-    good = len(results) == len(names) and all(ok for ok, _ in results.values())
-    if not good: print(f"seed {seed}")
-    if not good and os.environ.get("KEEP"): shutil.copytree(where, os.environ["KEEP"], dirs_exist_ok=True)
-    sys.exit(0 if good else 1)
-finally:
-    shutil.rmtree(where)
+if __name__ == "__main__":
+    seconds = float(sys.argv[1]) if len(sys.argv) > 1 else 20
+    seed = int(sys.argv[2]) if len(sys.argv) > 2 else random.randrange(1000)
+    where = tempfile.mkdtemp()
+    try:
+        program = f"{where}/program"
+        subprocess.run(["blood", "build", "kvasir.remote.bench.main", "-o", program], cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
+        names = ["kill the receiver", "kill the sender", "stop the receiver", "stop the sender", "cut the connection", "cut for a while"]
+        results = {}
+        threads = [threading.Thread(target=lambda n=n: results.update({n: Scene(program, where, n, seconds, f"{seed} {n}").play()})) for n in names]
+        for t in threads: t.start()
+        for t in threads: t.join()
+        for n in names: print(results[n][1] if n in results else f"FAIL {n}: the check itself broke")
+        good = len(results) == len(names) and all(ok for ok, _ in results.values())
+        if not good: print(f"seed {seed}")
+        if not good and os.environ.get("KEEP"): shutil.copytree(where, os.environ["KEEP"], dirs_exist_ok=True)
+        sys.exit(0 if good else 1)
+    finally:
+        shutil.rmtree(where)

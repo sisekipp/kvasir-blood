@@ -142,7 +142,7 @@ test "an old copy of a store is noticed" {
     // The shop goes on, and then gets the store from before.
     let t = street(.Some(bank_later.clone()))
     let bank = t.bank(bank_new("city", t.book))
-    let shop = t.shop(Seller { wants: 90, ..shop_new("anna", .Some(bank), t.book) })
+    let _ = t.shop(Seller { wants: 90, ..shop_new("anna", .Some(bank), t.book) })
     t.run()
     assert t.vault(bank) == upto(100)
     let old: Clerk = t.clerk(bank)

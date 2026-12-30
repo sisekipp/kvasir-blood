@@ -1,0 +1,8 @@
+syntax = "proto3";
+package kvasir.examples.trade;
+
+// What a shop owes somebody who has an account at the bank.
+message Payment {
+  uint64 cents = 1;
+  string to = 2;
+}

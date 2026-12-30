@@ -1,0 +1,266 @@
+/// A shop that pays its bills, and a bank, in two programs. Both store what they have, and no payment gets
+/// lost or counts twice, whenever one of the programs is killed. Start them in any order:
+///
+///     blood run kvasir.examples.trade.main -- bank
+///     blood run kvasir.examples.trade.main -- shop 25 baker
+///     blood run kvasir.examples.trade.main -- shop 10 nobody
+///
+/// The shop can also pay without the bank. Stop it with Ctrl-C then, and the payment leaves the next time.
+/// `trade.proto` has made `trade_proto.blood`, see `town.blood`.
+namespace kvasir.examples.trade
+
+@derive(Eq, Hash, Show, std.Json) struct Pay { cents: u64, to: str }
+
+/// The shop: the money and what has to be paid with it belong together, so they are stored together.
+@derive(Eq, Hash, Show, std.Json) struct Purse { cents: u64, out: kvasir.delivery.Outbox<Pay> }
+@derive(Eq, Hash, Show, std.Json) enum PurseEvent { Paid(Pay), Post(kvasir.delivery.Step), GotBack }
+impl kvasir.persist.Remembers<PurseEvent> for Purse {
+    fn apply(mut p: Self, move e: PurseEvent) {
+        match move e {
+            .Paid(pay) => { p.cents -= pay.cents; p.out.put(move pay) }
+            .Post(step) => p.out.note(move step)
+            // The bank has refused a payment, so the shop has its money again.
+            .GotBack => if move p.out.take_returned() is .Some(r) { p.cents += r.msg.cents }
+        }
+    }
+}
+
+/// The bank: an account, and which payments it has got.
+@derive(Eq, Hash, Show, std.Json) struct Book { baker: u64 = 0, seen: kvasir.delivery.Inbox }
+@derive(Eq, Hash, Show, std.Json) enum BookEvent { PaidIn { cents: u64, ticket: kvasir.delivery.Ticket }, Refused { ticket: kvasir.delivery.Ticket, why: str } }
+impl kvasir.persist.Remembers<BookEvent> for Book {
+    fn apply(mut b: Self, move e: BookEvent) {
+        match move e {
+            .PaidIn { cents, ticket } => { b.baker += cents; b.seen.took(ticket) }
+            .Refused { ticket, why } => b.seen.refused(ticket, why)
+        }
+    }
+}
+
+/// What goes over the wire. The package writes the parcel, and Protobuf the payments in it.
+struct Bundle { parcel: kvasir.delivery.Parcel<Pay> }
+struct Slip { receipt: kvasir.delivery.Receipt }
+impl kvasir.remote.Wire for Bundle {
+    fn write(b: Self, mut out: std.bytes.Bytes) {
+        b.parcel.write(mut out, { (p: Pay, mut o: std.bytes.Bytes) -> () => o.push_bytes(Payment { cents: p.cents, to: p.to.clone() }.encode().view_of()) })
+    }
+    fn read(b: [u8]) -> Option<Self> {
+        let parcel = kvasir.delivery.Parcel.read<Pay>(b, { x: [u8] => match try Payment.decode(x, proto.Options.standard()) { .Ok(p) => .Some(Pay { cents: p.cents, to: p.to.clone() }), .Err(_) => .None } })?
+        .Some(Bundle { parcel: move parcel })
+    }
+}
+impl kvasir.remote.Wire for Slip {
+    fn write(s: Self, mut out: std.bytes.Bytes) { s.receipt.write(mut out) }
+    fn read(b: [u8]) -> Option<Self> { .Some(Slip { receipt: kvasir.delivery.Receipt.read(b)? }) }
+}
+
+enum Msg {
+    /// For the shop.
+    Pay(Pay), Bank(kvasir.remote.Far<Bundle, Slip, Msg>),
+    /// For the bank, from another program.
+    Parcel(kvasir.remote.Mail<Bundle, Slip>),
+    Link(kvasir.remote.Word<Msg>), News(kvasir.remote.Notice),
+    Store(kvasir.persist.Call<Msg>), Stored(kvasir.persist.Told<Msg>),
+}
+impl kvasir.actor.Protocol<Msg> for Msg { fn wrap(move m: Self) -> Msg { move m } }
+/// For a shop in the same program as its bank. There is none here.
+impl kvasir.actor.Protocol<Msg> for Slip { fn wrap(move _s: Self) -> Msg { .News(.Met) } }
+impl kvasir.persist.Messages for Msg {
+    fn call(move c: kvasir.persist.Call<Self>) -> Self { .Store(move c) }
+    fn told(move t: kvasir.persist.Told<Self>) -> Self { .Stored(move t) }
+}
+impl kvasir.remote.Carries for Msg {
+    fn carry(move w: kvasir.remote.Word<Self>) -> Self { .Link(move w) }
+    fn open(move m: Self) -> Option<kvasir.remote.Word<Self>> { match move m { .Link(w) => .Some(move w), _ => .None } }
+    fn read(_name: str, body: [u8], reply: Option<kvasir.actor.Reply<kvasir.remote.Raw>>) -> Option<Self> {
+        let m: Option<kvasir.remote.Mail<Bundle, Slip>> = kvasir.remote.mail(body, reply)
+        match move m { .Some(x) => .Some(.Parcel(move x)), .None => .None }
+    }
+}
+
+@derive(Copy, Eq, Show) enum Wrong { Link(kvasir.remote.Trouble), Save(kvasir.persist.SaveError), Post(kvasir.delivery.PostError), NotTaken(u64), Full }
+const STORE: u64 = 1
+const POST: u64 = 2
+
+struct Shop {
+    saved: kvasir.persist.Saved<Purse, PurseEvent, kvasir.delivery.Mark, Msg>, post: kvasir.delivery.Post<Pay>,
+    bank: Option<kvasir.remote.Far<Bundle, Slip, Msg>> = .None,
+    /// Until there is money and room, and the state is there.
+    bills: Vec<Pay>,
+    /// Whether it ends when everything is paid.
+    ends: bool,
+}
+fn Shop.handle(mut s: Shop, move e: kvasir.actor.Event<Msg, Wrong>, c: kvasir.actor.Context<Actor, Msg, Wrong>) -> Result<kvasir.actor.Next, Wrong> needs { std.sys.Clock } {
+    match move e {
+        .Message(.Pay(p)) => s.bills.push(move p)
+        // The address of the bank, and later a new one if it has moved.
+        .Message(.Bank(far)) => s.bank = .Some(move far)
+        .Answered { ask, msg: .Link(w) } => { let slip: Option<Slip> = w.answer(); if move slip is .Some(x) { let _ = s.post.heard(ask, x.receipt) } else { let _ = s.post.missed(ask) } }
+        .Answered { ask, msg: .Stored(t) } => { let _ = s.saved.heard(ask, move t) }
+        .Unanswered { ask } => if !s.post.missed(ask) { let _ = s.saved.missed(ask) }
+        _ => {}
+    }
+    if s.saved.is_ready() {
+        while move s.post.step(s.saved.state().out) is .Some(step) { s.saved.save(.Post(move step)) }
+        while s.saved.state().out.returned() is .Some(_) { s.saved.save(.GotBack) }
+        while s.bills.len() > 0 && s.bills[0].cents <= s.saved.state().cents && s.saved.state().out.has_room() {
+            if move (try s.bills.remove(0)).ok() is .Some(p) { s.saved.save(.Paid(move p)) }
+        }
+        // Everything up to here may leave as soon as it is stored.
+        s.saved.when_saved(s.saved.state().out.mark())
+    }
+    let next = match s.saved.flow(c) { .Ok(n) => n, .Err(f) => { return .Err(.Save(f)) } }
+    while s.saved.next_saved() is .Some(mark) { s.post.safe(mark) }
+    if s.saved.is_ready() && s.bank is .Some(bank) {
+        let sent = s.post.flow(c, s.saved.state().out, { (move p: kvasir.delivery.Parcel<Pay>, within: std.time.Duration) -> Result<kvasir.actor.AskId, kvasir.delivery.Unsent> =>
+            match bank.ask(c, within, Bundle { parcel: move p }) { .Ok(id) => .Ok(id), .Err(.TooLong { .. }) => .Err(.TooLarge), .Err(_) => .Err(.Later) }
+        })
+        if sent is .Err(f) { return .Err(.Post(f)) }
+    }
+    let done = s.saved.is_ready() && s.bills.len() == 0 && s.saved.state().out.kept() == 0 && !s.saved.is_busy()
+    .Ok(if s.ends && done { .Stop } else { next })
+}
+
+struct Bank { saved: kvasir.persist.Saved<Book, BookEvent, kvasir.delivery.Done, Msg>, desk: kvasir.delivery.Desk<Pay, kvasir.remote.Answer<Slip>> }
+fn Bank.handle(mut b: Bank, move e: kvasir.actor.Event<Msg, Wrong>, c: kvasir.actor.Context<Actor, Msg, Wrong>) -> Result<kvasir.actor.Next, Wrong> needs { std.sys.Clock } {
+    match move e {
+        .Message(.Parcel(m)) => { let kvasir.remote.Mail { msg, reply } = move m; if move reply is .Some(to) { b.desk.arrived(msg.parcel, move to) } }
+        .Answered { ask, msg: .Stored(t) } => { let _ = b.saved.heard(ask, move t) }
+        .Unanswered { ask } => { let _ = b.saved.missed(ask) }
+        _ => {}
+    }
+    if b.saved.is_ready() {
+        while move b.desk.next(b.saved.state().seen) is .Some(letter) {
+            let kvasir.delivery.Letter { msg, ticket, failures } = move letter
+            if msg.to != "baker" { b.saved.save(.Refused { ticket: move ticket, why: "nobody has the name ${msg.to}" }) }
+            // Something is wrong with this payment, and all others wait behind it.
+            else if failures >= 5 { b.saved.save(.Refused { ticket: move ticket, why: "this has failed 5 times" }) }
+            else { b.saved.save(.PaidIn { cents: msg.cents, ticket: move ticket }) }
+        }
+        match b.desk.mark(b.saved.state().seen) { .Ok(.Some(done)) => b.saved.when_saved(done), .Ok(.None) => {}, .Err(x) => { return .Err(.NotTaken(x.number)) } }
+    }
+    let next = match b.saved.flow(c) { .Ok(n) => n, .Err(f) => { return .Err(.Save(f)) } }
+    while b.saved.next_saved() is .Some(done) { b.desk.finished(done) }
+    while move b.desk.next_receipt() is .Some(r) { let _ = r.to.give(c, Slip { receipt: r.receipt }) }
+    .Ok(next)
+}
+
+/// How the two find each other. A test needs no network.
+@derive(Copy) enum Way { Net { at: std.sys.SocketAddr }, Hub { hub: kvasir.actor.Ref<kvasir.remote.Word<Msg>> } }
+/// The first actor of a program. It starts the others, and the link reports to it.
+struct Office {
+    way: Way, sells: bool, bills: Vec<Pay> = [], ends: bool = true,
+    /// Where a test stores.
+    shelf: Option<kvasir.persist.Shelf> = .None, peer: Option<kvasir.remote.Peer<Msg>> = .None, shop: Option<kvasir.actor.Ref<Msg>> = .None,
+}
+enum Actor { Office(Office), Shop(Shop), Bank(Bank), Journal(kvasir.persist.Journal<Msg>), Link { link: kvasir.remote.Link<Msg>, office: kvasir.actor.Ref<Msg> }, Hub(kvasir.remote.Hub<Msg>), Gone }
+
+fn hire(c: kvasir.actor.Context<Actor, Msg, Wrong>, move a: Actor) -> Result<kvasir.actor.Ref<Msg>, Wrong> {
+    let r: Result<kvasir.actor.Ref<Msg>, kvasir.actor.SpawnRefused<Actor>> = c.spawn(move a)
+    match move r { .Ok(x) => .Ok(x), .Err(_) => .Err(.Full) }
+}
+fn Office.open(mut o: Office, c: kvasir.actor.Context<Actor, Msg, Wrong>) -> Result<(), Wrong> {
+    let office: kvasir.actor.Ref<Msg> = c.self_ref()
+    let journal = hire(c, .Journal(if o.shelf is .Some(s) { kvasir.persist.Journal.memory(s) } else { kvasir.persist.Journal.new() }))?
+    let (me, peer) = if o.sells { ("shop", "bank") } else { ("bank", "shop") }
+    // A real program reads the key from a file or a variable.
+    let setup = kvasir.remote.Setup { me, peer, key: kvasir.remote.Key.new("only for this example") }
+    let offers: Vec<kvasir.remote.Offer<Msg>> = []
+    if o.sells {
+        let purse = Purse { cents: 1_000, out: kvasir.delivery.Outbox.new() }
+        o.shop = .Some(hire(c, .Shop(Shop { saved: kvasir.persist.Saved.new(STORE, "shop", journal.narrow(), purse), post: kvasir.delivery.Post.new(POST, "shop"), bills: std.mem.take(mut o.bills), ends: o.ends }))?)
+    } else {
+        let book = Book { seen: kvasir.delivery.Inbox.new() }
+        offers.push(kvasir.remote.offer("account", hire(c, .Bank(Bank { saved: kvasir.persist.Saved.new(STORE, "bank", journal.narrow(), book), desk: kvasir.delivery.Desk.new() }))?))
+    }
+    let link = match o.way {
+        .Net { at } => if o.sells { kvasir.remote.call(c, setup, at, offers, { move l: kvasir.remote.Link<Msg> => Actor.Link { link: move l, office } }).ok() }
+            else { kvasir.remote.wait(c, setup, at, offers, { move l: kvasir.remote.Link<Msg> => Actor.Link { link: move l, office } }).ok() }
+        .Hub { hub } => kvasir.remote.plug(c, setup, hub, o.sells, offers, { move l: kvasir.remote.Link<Msg> => Actor.Link { link: move l, office } }).ok()
+    }
+    let .Some(p) = move link else { return .Err(.Full) }
+    if o.shop is .Some(s) { let _ = c.tell(s, Msg.Bank(p.far("account"))) }
+    o.peer = .Some(move p)
+    .Ok(())
+}
+fn Office.handle(mut o: Office, move e: kvasir.actor.Event<Msg, Wrong>, c: kvasir.actor.Context<Actor, Msg, Wrong>) -> Result<kvasir.actor.Next, Wrong> {
+    match move e {
+        .Started => o.open(c)?
+        // Everything is paid.
+        .ChildEnded { exit: .Stopped, .. } => if o.sells && o.peer is .Some(p) { let _ = p.close(c) }
+        .ChildEnded { exit: .Failed(w), .. } => return .Err(w)
+        .Message(.News(news)) => if news is .Parted(.Closed) | .Parted(.Goodbye) { return .Ok(.Stop) }
+        // Another bill, or a new address of the bank.
+        .Message(m) => if o.shop is .Some(s) { let _ = c.tell(s, move m) }
+        _ => {}
+    }
+    .Ok(.Continue)
+}
+
+fn step(mut a: Actor, move e: kvasir.actor.Event<Msg, Wrong>, c: kvasir.actor.Context<Actor, Msg, Wrong>) -> Result<kvasir.actor.Next, Wrong> needs { kvasir.remote.Cable, kvasir.persist.Store, std.sys.Clock } {
+    let me = Actor.Gone
+    std.mem.swap(mut a, mut me)
+    match move me {
+        .Office(x) => { let o = move x; let next = o.handle(move e, c); a = .Office(move o); next }
+        .Shop(x) => { let s = move x; let next = s.handle(move e, c); a = .Shop(move s); next }
+        .Bank(x) => { let b = move x; let next = b.handle(move e, c); a = .Bank(move b); next }
+        .Journal(x) => {
+            let j = move x
+            if move e is .Message(.Store(m)) { j.called(move m, c) }
+            let r = j.flow()
+            a = .Journal(move j)
+            match r { .Ok(_) => .Ok(.Continue), .Err(f) => .Err(.Save(.Store(f))) }
+        }
+        .Link { link, office } => {
+            let l = move link
+            let next = l.handle(move e, c)
+            while l.next() is .Some(news) { let _ = c.tell(office, Msg.News(news)) }
+            a = .Link { link: move l, office }
+            match next { .Ok(n) => .Ok(n), .Err(t) => .Err(.Link(t)) }
+        }
+        .Hub(x) => { let h = move x; h.handle(move e, c); a = .Hub(move h); .Ok(.Continue) }
+        .Gone => .Ok(.Continue)
+    }
+}
+
+/// `Taken` and `Behind` do not get better with another attempt.
+fn decide(f: Wrong, past: kvasir.actor.Past) -> kvasir.actor.Directive { if f is .Post(_) { .Stop } else { kvasir.actor.Backoff.new(std.time.millis(10), std.time.seconds(1), kvasir.actor.Tries(8)).next(past) } }
+fn renew(move a: Actor) -> Actor {
+    match move a {
+        // Both ends begin again with what is stored. The other side hears of it at once.
+        .Shop(x) => { let s = move x; let (saved, post) = (s.saved.renewed(), s.post.renewed()); .Shop(Shop { saved: move saved, post: move post, ..s }) }
+        .Bank(x) => { let Bank { saved, desk } = move x; .Bank(Bank { saved: saved.renewed(), desk: desk.renewed() }) }
+        .Journal(j) => .Journal(j.renewed())
+        .Link { link, office } => .Link { link: link.renewed(), office }
+        other => move other
+    }
+}
+
+fn play(move first: Office) -> kvasir.actor.Exit<Wrong> needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, kvasir.remote.Cable, kvasir.remote.Exchange, kvasir.persist.Store } {
+    kvasir.actor.run_supervised<Actor, Msg, Wrong>(Actor.Office(move first), .{ workers: 2, max_actors: 16 },
+        { (mut a: Actor, move e: kvasir.actor.Event<Msg, Wrong>, c: kvasir.actor.Context<Actor, Msg, Wrong>) -> Result<kvasir.actor.Next, Wrong> => step(mut a, move e, c) },
+        { (_a: Actor, f: Wrong, past: kvasir.actor.Past) -> kvasir.actor.Directive => decide(f, past) },
+        { (move a: Actor) -> Actor => renew(move a) },
+        { (move a: Actor, _x: kvasir.actor.Exit<Wrong>) -> Result<(), Wrong> => {
+            match move a {
+                .Link { link, .. } => link.finish()
+                .Bank(b) => std.sys.Stdio.eprintln("the baker has ${b.saved.state().baker} cents")
+                .Shop(s) => std.sys.Stdio.eprintln("the shop has ${s.saved.state().cents} cents, and ${s.saved.state().out.kept()} payments are not finished")
+                _ => {}
+            }
+            .Ok(())
+        } },
+        { move _m: Msg => () },
+        { sys: kvasir.actor.System<Actor, Msg, Wrong> => let _ = try kvasir.remote.serve(sys) }).exit
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Env, std.sys.Fs } {
+    let args = std.os.args()
+    let sells = (args.get(0) ?? "") != "bank"
+    let cents = (try std.num.parse_u64(args.get(1) ?? "")).ok()
+    let bills: Vec<Pay> = if cents is .Some(n) { [Pay { cents: n, to: args.get(2) ?? "baker" }] } else { [] }
+    let office = Office { way: .Net { at: std.sys.SocketAddr.localhost(7701) }, sells, bills: move bills }
+    let end = provide { std.tasks.PoolTasks, kvasir.remote.Switch, kvasir.remote.Sockets, kvasir.persist.files.Files(if sells { "trade_shop" } else { "trade_bank" }) } { play(move office) }
+    if end is .Failed(w) { std.sys.Stdio.eprintln("ended with $w"); return 1 }
+    0
+}
