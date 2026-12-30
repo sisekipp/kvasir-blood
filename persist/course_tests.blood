@@ -7,7 +7,7 @@ struct Known { sent: u64 = 0, best: u64 = 0, heard: Vec<u64> = [] }
 struct Tally { lives: u64 = 0, heard: u64 = 0, lost: u64 = 0, extra: u64 = 0, whole: u64 = 0 }
 
 /// Every payment is one cent, so the balance after it is the number of the payment.
-fn bank_course(mut tape: std.Tape, mut t: Tally) -> Option<str> needs { std.test.Asserts } {
+fn bank_course(mut tape: std.Tape, mut t: Tally) -> Option<str> {
     let known: Vec<Known> = [Known {}, Known {}]
     let shelf = Shelf.new()
     for _ in 0..1 + tape.pick(4) {
@@ -78,7 +78,8 @@ fn stored_in(s: Shelf, name: str, mut t: Tally) -> u64 {
 @timeout(ms: 60000)
 test "accounts: one course" (seed: u64, mut tape: std.Tape) {
     let t = Tally {}
-    if bank_course(mut tape, mut t) is .Some(x) { std.test.fail_msg("seed $seed: $x") }
+    let wrong = bank_course(mut tape, mut t)
+    assert wrong.unwrap_or("nothing in seed $seed") == "nothing in seed $seed"
 }
 
 /// The same for `--fuzz`, which only takes tests with fibers. The fork makes it one.
@@ -89,7 +90,7 @@ test "accounts: one course, for fuzzing" (seed: u64, mut tape: std.Tape) {
         scope { let one = fork { () }; one.join_ok() }
         bank_course(mut tape, mut t)
     }
-    if wrong is .Some(x) { std.test.fail_msg("seed $seed: $x") }
+    assert wrong.unwrap_or("nothing in seed $seed") == "nothing in seed $seed"
 }
 
 @timeout(ms: 60000)
@@ -99,5 +100,6 @@ test "accounts: random courses reach everything" {
         let tape = std.tape.fresh(seed)
         if bank_course(mut tape, mut t) is .Some(x) { std.test.fail_msg("seed $seed: $x"); return }
     }
+    assert t.lives > 0
     if t.lives < 800 || t.heard < 2_000 || t.lost < 200 || t.extra < 50 || t.whole < 200 { std.test.fail_msg("${t.lives} ${t.heard} ${t.lost} ${t.extra} ${t.whole}") }
 }

@@ -55,13 +55,13 @@ The actor holds a `Saved<Account, Entry, X>` in its state. It is the third pair 
 
 | | |
 | --- | --- |
-| `Saved.new(name, journal, first, whole_after)` | Under this name, beginning with `first`. The whole state is stored after so many events |
+| `Saved.new(key, name, journal, first, saving)` | Under this name, beginning with `first`. `saving` says after how many events the whole state is stored, and how long to wait for the journal. `key` is that of its timer |
 | `state()` | Reads the state. Only `save` can change it |
 | `save(e)` | Changes the state with `e` at once, and stores `e` |
 | `when_saved(x)` | Keeps `x` until everything up to now is stored safely |
 | `next_saved()` | The next `x` whose time has come |
 | `forget()` | Forgets everything under this name |
-| `heard(...)`, `flow(c)` | For outcomes of its questions, and at the end of every event. `flow` returns the answer of the handler, or why the actor cannot go on |
+| `heard(...)`, `missed(...)`, `flow(c)` | For outcomes of its questions, and at the end of every event. `flow` returns the answer of the handler, or why the actor cannot go on |
 
 As the state can only be changed through an event, nobody can forget to store a change. The compiler sees to that.
 
@@ -111,7 +111,6 @@ The journal is an ordinary actor, started by the application like any other. All
 pub shareable service Store {
     fn append(changes: [Change]) fails { StoreError }
     fn read(name: str, from: u64, most: u64) -> Vec<Record> fails { StoreError }
-    fn last(name: str) -> u64 fails { StoreError }
     fn reopen() fails { StoreError }
 }
 ```
@@ -119,11 +118,11 @@ pub shareable service Store {
 A store is a service in Blood, so it is chosen where the program begins, and the compiler checks that there is one:
 
 ```blood
-provide { std.tasks.PoolTasks, kvasir.persist.files.Open("data") } { serve() }
-provide { std.tasks.PoolTasks, kvasir.persist.postgres.Open("postgres://...") } { serve() }
+provide { std.tasks.PoolTasks, kvasir.persist.files.Files("data") } { serve() }
+provide { std.tasks.PoolTasks, kvasir.persist.postgres.Postgres("postgres://...") } { serve() }
 ```
 
-Opening, locking and closing are part of `provide`. The store is open before the first actor starts, and closed after the last one has ended, also after a failure.
+The journal opens the store when it starts, with `reopen`. So a store that is locked, damaged or out of reach is a failure like any other, and supervision can wait and try again. `provide` closes it after the last actor has ended, also after a failure.
 
 | Store | Package | For |
 | --- | --- | --- |
@@ -133,7 +132,7 @@ Opening, locking and closing are part of `provide`. The store is open before the
 | Memory | `kvasir.persist` | Tests, and trying things out |
 
 - **Each one is a package of its own.** Whoever uses files does not load a client for PostgreSQL, and does not allow the program to use the network.
-- **A store of one's own** needs these four functions. `append` must store all changes or none, and must return only when they are safe. Kvasir comes with the tests for it: `check_store` runs any store through the same courses, compares it with a list and lets writes fail. The four above have to pass the same tests.
+- **A store of one's own** needs these three functions. `append` must store all changes or none, and must return only when they are safe. Kvasir comes with the tests for it: `check_store` runs any store through the same courses, compares it with a list and lets writes fail. The four above have to pass the same tests.
 - **The journal asks for no more than that.** So a store does not need to know actors, order or restarts.
 
 Several journals with different stores in one program are not part of this plan, because a service exists once in each scope. An application that needs them can write a store that divides by name.
@@ -164,7 +163,7 @@ So all events of an actor are next to each other, in their order. Names must not
 
 ### 6. Writing together
 
-The journal puts what arrives into the next batch. With the first piece it sends a mark to itself. The mark lands behind everything that is already in the mailbox, so all of that gets into the same batch. When the mark arrives, the store gets the batch, and everybody gets an answer. What arrives meanwhile is the next batch. So nobody waits for a timer, and batches grow with the load by themselves, as in streams. A slow store gets larger batches, and that is why PostgreSQL is not far behind.
+The journal puts what arrives into the next batch. With the first piece it sends a mark to itself. The mark lands behind everything that is already in the mailbox, so all of that gets into the same batch. When the mark arrives, the store gets the batch, and everybody gets an answer. What arrives meanwhile is the next batch. If more has arrived when the mark comes back, the journal sends another one, and stores as soon as nothing new comes. That made four workers about 10% faster, because actors that have just been answered get into the next batch together. So nobody waits for a timer, and batches grow with the load by themselves, as in streams. A slow store gets larger batches, and that is why PostgreSQL is not far behind.
 
 A `Saved` has at most one question open at the journal. What is added meanwhile goes with the next one. The questions of `kvasir.actor` have exactly one outcome, also with full mailboxes. If the journal's mailbox is full, the question comes back and is tried again after a millisecond.
 
@@ -174,7 +173,7 @@ A `Saved` has at most one question open at the journal. What is added meanwhile 
 
 **An actor that was told of a failure fails**, because its state is ahead of the store. It recovers, and then knows. The same holds if there was no answer in time.
 
-**Each piece says which number comes before it.** If that is not the last one the journal knows, it is refused. This is all it takes against two actors with the same name, and against late messages of an actor that has been started again. A second program is kept out by a lock: `kv` has one, SQLite gets a lock file, and PostgreSQL an [advisory lock](https://www.postgresql.org/docs/current/explicit-locking.html#ADVISORY-LOCKS) for as long as the connection lasts.
+**Who reads a name owns it.** The journal gives every recovery a new term, and accepts a piece only with the latest term of its name. That keeps two actors with the same name apart, and late messages of an actor that has been started again. The plan wanted to compare only the number before a piece. That is not enough: if one of two actors forgets everything and stores anew, both can agree on a number by chance. The number is still compared as a second defence. A second program is kept out by a lock: `kv` has one, SQLite gets a lock file, and PostgreSQL an [advisory lock](https://www.postgresql.org/docs/current/explicit-locking.html#ADVISORY-LOCKS) for as long as the connection lasts.
 
 ### 7. Whole states and cleaning
 
@@ -182,12 +181,12 @@ After `whole_after` events a `Saved` also sends its whole state. From then on, r
 
 Giving the space back is up to the store. `kv` compacts its files, SQLite uses free pages again, and PostgreSQL has its [autovacuum](https://www.postgresql.org/docs/current/routine-vacuuming.html). The tests check it for files and SQLite with an actor that never stops.
 
-The journal only remembers the last number of each name that has been in use since it started. So a start does not read the whole store, however large it is.
+The journal only remembers the owner and the last number of each name that has been in use since it started. So a start does not read the whole store, however large it is.
 
 ### 8. What a restart means
 
-- **The persistent actor.** `renew` throws the state away and begins with `Saved.new`. After a failure this is the point of it all: the new state comes from the disk and not from the memory of an actor that has just failed. Its mailbox stays, and waits until it has recovered. Effects that were not released are dropped. Whoever had asked gets no answer in time, which is true: it is not known.
-- **The journal.** It opens the store again, in `.Started`. Actors that send something meanwhile wait, as its mailbox stays. Those that were waiting have been told.
+- **The persistent actor.** `renew` calls `renewed()`, which throws the state away. After a failure this is the point of it all: the new state comes from the disk and not from the memory of an actor that has just failed. Its mailbox stays, and waits until it has recovered. Effects that were not released are dropped. Whoever had asked gets no answer in time, which is true: it is not known.
+- **The journal.** It opens the store again, in `.Started`, and still knows who owns which name. Actors that send something meanwhile wait, as its mailbox stays. Those that were waiting have been told.
 - **A crash of the program** is the same as both together.
 
 An event that makes `apply` fail or trap would do so again at every start. The guide says that `apply` must only calculate. What can be refused has to be refused before `save`.
@@ -210,6 +209,8 @@ An event that makes `apply` fail or trap would do so again at every start. The g
 | `linear` | The open stores. The compiler refuses a layer that forgets to close one |
 | `std.Json` | The content |
 | `--tsan`, `--asan` | Many actors and a journal on real threads |
+
+`--fuzz` runs the bank with a journal in memory. Blood's virtual machine does not run `kv` and `bsqlite`, so their random courses are seed sweeps.
 
 PostgreSQL cannot run on a simulated disk. Its tests run against a real server if there is one, with a program that is killed in the middle, and are skipped visibly otherwise. The part of the journal is covered by the other stores.
 
@@ -235,10 +236,61 @@ Reading was measured without actors, and for the two databases through `sql`.
 | Memory | At most 100 bytes in the journal for each name in use, and nothing for each event |
 | Actors that do not use it | No measurable difference, neither for messages nor for questions |
 
+**Results** with the finished code, in millions of events per second with 4 workers. Every target is met.
+
+| Case | Files | PostgreSQL | SQLite |
+| --- | --- | --- | --- |
+| 1,000 actors, each waits for each event | 0.47 to 0.51 | 0.16 to 0.17 | 0.12 to 0.13 |
+| The same for ten times as long | 0.45 | 0.19 to 0.21 | 0.05 to 0.06 |
+| 1,000 actors that do not wait | 1.5 | 0.4 to 0.6 | 0.66 |
+| 1 actor that does not wait | 1.7 to 1.9 | 0.5 to 0.7 | 0.64 |
+| Recovery of 1,000 actors with 1,000 events each | 4.5 | 1.1 to 1.4 | 1.0 |
+| 1 actor that waits for each event | 0.008 to 0.009 | 0.0055 | 0.0055 |
+
+- **Memory.** 56 bytes in the journal for each name, measured with a million names of 15 bytes, and nothing for each event.
+- **Actors that do not use it.** 7.6 million messages and 2.2 million questions per second with one worker, before and after.
+- **SQLite falls behind when its store has grown.** The primary key puts the events of an actor next to each other. If a thousand actors take turns, each event changes another page. That is the price for a quick recovery.
+- **Opening SQLite** reads every record and compares the checksums: 0.4 seconds for a million.
+
+## What came to light
+
+- **Terms instead of numbers**, see decision 6.
+- **A changed byte in SQLite could make records vanish** without any error, because SQLite has no checksums. Now every record has one, and the total over all of them is compared when the store opens.
+- **A hole in the log of `kv`.** Blood's simulated disk may lose any part of what was not flushed, also one in the middle. In about one of 200 courses `kv` then refuses to open its log. Its documentation excludes such a hole at the end of a file, which is right for the usual file systems. So the tests accept exactly this case, and the guide names it. SQLite does not have it.
+- **A server that says nothing.** `pg` waits for ever for an answer. The store gives up after 30 seconds, and asks the server to notice a dead connection, so that its lock is released.
+- **Marks that grow**, see decision 6.
+
+## How it was checked
+
+| | |
+| --- | --- |
+| Model of the journal | 4 plans proved with `liveness`, 9 planted mistakes found. The code follows it in 4 plans, and a model that differs is noticed |
+| Every order | 6 scenes proved, up to 28,425 situations. An answer that is sent too early is found |
+| Random courses of a bank | 4,000 seeds with failures of accounts and journal, small mailboxes and crashes, and 60 seconds of `--fuzz` |
+| Simulated disk | Files: 4,000 seeds, SQLite: 1,350 seeds, up to six lives each, with cuts, a full disk and lost or torn data. Changed bytes, missing files, removed records |
+| `check_store` | Accepts the four stores, finds 9 flawed ones |
+| Killed programs | `checks/kill.py`: 20 times each with files, SQLite and PostgreSQL. By hand, the PostgreSQL server was stopped 8 times without a farewell |
+| Real threads | A store that fails every ninth batch, and a shutdown in the middle, also with `--tsan` and `--asan` |
+| Planted mistakes in the finished code | 29 in journal, `Saved` and the stores. 28 were found at once, and a new test finds the last one |
+
+| Requirement | Tests |
+| --- | --- |
+| What was confirmed is stored, Recovery | `account_tests`, `scene_tests`, `course_tests` |
+| Crashes, Space comes back | `files_tests`, `sqlite_tests`, `checks/kill.py` |
+| Failures of the store | `account_tests` for unknown outcomes and time limits, `files_tests` for a full disk, `postgres_tests` for lost connections |
+| One owner for each name | `account_tests`, `scene_tests`, the model, and a second program in the tests of each store |
+| Whole states | `account_tests`, `scene_tests`, `course_tests` |
+| Damage is noticed | `files_tests`, `sqlite_tests`, and `account_tests` for gaps |
+| Events outlive the program that wrote them | `account_tests` |
+| Shutdown | `thread_tests` |
+| The application chooses the store | `piggy_tests`, `persist_bench`. The package of the files does not ask for the network, and the compiler holds it to that |
+| Stores of one's own | `check_tests` |
+| Testing without a disk | `scene_tests`, `piggy_tests` |
+
 ## Risks / Trade-offs
 
 - [An answer is sent directly, and not with `when_saved`] → The most likely mistake. The guide begins with it, and scenes with a failure at any point find it.
-- [Blood's packages are young] → Each store is one small package behind the same four functions, so one can be replaced without touching the rest. `check_store` and the simulated disk test exactly what we rely on, also after every new version of Blood.
+- [Blood's packages are young] → Each store is one small package behind the same three functions, so one can be replaced without touching the rest. `check_store` and the simulated disk test exactly what we rely on, also after every new version of Blood.
 - [PostgreSQL over a network] → Blood calls its [encryption unaudited and not for production](https://github.com/anomalyco/blood/blob/v0.0.26/pkg/README.md). The guide says so, and recommends the same machine or a private network for now.
 - [Changing the store later] → The records are the same everywhere, but nothing moves them. A small program that copies them can follow when somebody needs it.
 - [`fsync` lies on some hardware] → Nobody can notice that from a program. The guide says it.

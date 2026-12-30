@@ -1,0 +1,137 @@
+/// A piggy bank that survives the end of the program. Every start puts 5 cents into it, and
+/// `piggy.blood` is a chapter of the guide of `kvasir.persist`.
+namespace kvasir.examples.piggy
+
+/// What the piggy bank is, and what can happen to it. Both are stored as JSON.
+@derive(Copy, Eq, Hash, Show, std.Json) struct Purse { cents: u64 }
+@derive(Copy, Eq, Hash, Show, std.Json) enum Event { PaidIn { cents: u64 }, Emptied }
+
+/// The only place where the state changes: now, and again at every start.
+impl kvasir.persist.Remembers<Event> for Purse {
+    fn apply(mut p: Self, move e: Event) {
+        match e {
+            .PaidIn { cents } => p.cents += cents
+            .Emptied => p.cents = 0
+        }
+    }
+}
+
+@derive(Eq, Hash, Show)
+enum Msg {
+    PayIn { cents: u64, reply: kvasir.actor.Reply<Msg> },
+    /// Takes everything out.
+    Empty(kvasir.actor.Reply<Msg>),
+    /// The answer to both.
+    Cents(u64),
+    /// Between the piggy bank and the journal.
+    Journal(kvasir.persist.Call<Msg>), Saved(kvasir.persist.Told<Msg>),
+}
+impl kvasir.actor.Protocol<Msg> for Msg { fn wrap(move m: Self) -> Msg { m } }
+impl kvasir.persist.Messages for Msg {
+    fn call(move c: kvasir.persist.Call<Self>) -> Self { Msg.Journal(move c) }
+    fn told(move t: kvasir.persist.Told<Self>) -> Self { Msg.Saved(move t) }
+}
+
+/// An answer that waits until everything before it is safe.
+@derive(Eq, Hash, Show) struct Answer { to: kvasir.actor.Reply<Msg>, cents: u64 }
+
+@derive(Eq, Hash, Show)
+struct Piggy { saved: kvasir.persist.Saved<Purse, Event, Answer, Msg> }
+
+fn Piggy.handle(mut p: Piggy, move e: kvasir.actor.Event<Msg, kvasir.persist.SaveError>, c: kvasir.actor.Context<Actor, Msg, kvasir.persist.SaveError>) -> Result<kvasir.actor.Next, kvasir.persist.SaveError> needs { std.sys.Clock } {
+    match move e {
+        .Message(.PayIn { cents, reply }) => {
+            p.saved.save(Event.PaidIn { cents })
+            p.saved.when_saved(Answer { to: move reply, cents: p.saved.state().cents })
+        }
+        .Message(.Empty(to)) => {
+            let cents = p.saved.state().cents
+            p.saved.save(Event.Emptied)
+            p.saved.when_saved(Answer { to: move to, cents })
+        }
+        .Answered { ask, msg: .Saved(t) } => { let _ = p.saved.heard(ask, move t) }
+        .Unanswered { ask } => { let _ = p.saved.missed(ask) }
+        _ => {}
+    }
+    let next = p.saved.flow(c)
+    while move p.saved.next_saved() is .Some(a) { let _ = c.answer(a.to, Msg.Cents(a.cents)) }
+    next
+}
+
+/// The actor that stores for all others.
+fn keep(mut j: kvasir.persist.Journal<Msg>, move e: kvasir.actor.Event<Msg, kvasir.persist.SaveError>, c: kvasir.actor.Context<Actor, Msg, kvasir.persist.SaveError>) -> Result<kvasir.actor.Next, kvasir.persist.SaveError> needs { kvasir.persist.Store } {
+    if move e is .Message(.Journal(m)) { j.called(move m, c) }
+    match j.flow() { .Ok(_) => .Ok(.Continue), .Err(why) => .Err(.Store(why)) }
+}
+
+/// The states of all actors of the application.
+@derive(Eq, Hash, Show)
+enum Actor {
+    /// Starts the other two, pays in and leaves with the answer.
+    Child { cents: u64, heard: Option<u64> },
+    Journal(kvasir.persist.Journal<Msg>),
+    Piggy(Piggy),
+    /// For the moment in which a handler has the state in its hands.
+    Away,
+}
+
+fn handle(mut a: Actor, move e: kvasir.actor.Event<Msg, kvasir.persist.SaveError>, c: kvasir.actor.Context<Actor, Msg, kvasir.persist.SaveError>) -> Result<kvasir.actor.Next, kvasir.persist.SaveError> needs { kvasir.persist.Store, std.sys.Clock } {
+    let me = Actor.Away
+    std.mem.swap(mut a, mut me)
+    match move me {
+        .Journal(x) => { let j = move x; let next = keep(mut j, move e, c); a = .Journal(move j); next }
+        .Piggy(x) => { let p = move x; let next = p.handle(move e, c); a = .Piggy(move p); next }
+        .Child { cents, heard } => {
+            let now = heard
+            match move e {
+                .Started => {
+                    let journal: Result<kvasir.actor.Ref<kvasir.persist.Call<Msg>>, kvasir.actor.SpawnRefused<Actor>> = c.spawn(Actor.Journal(kvasir.persist.Journal.new()))
+                    let .Ok(j) = journal else { return .Err(.NoJournal) }
+                    let piggy: Result<kvasir.actor.Ref<Msg>, kvasir.actor.SpawnRefused<Actor>> = c.spawn(Actor.Piggy(Piggy { saved: kvasir.persist.Saved.new(1, "piggy", j, Purse { cents: 0 }) }))
+                    let .Ok(p) = piggy else { return .Err(.NoJournal) }
+                    if (c.ask(p, std.time.seconds(10), { move reply: kvasir.actor.Reply<Msg> => Msg.PayIn { cents, reply: move reply } })).is_err() { return .Err(.NoAnswer) }
+                }
+                .Answered { msg: .Cents(n), .. } => now = .Some(n)
+                .Unanswered { .. } => return .Err(.NoAnswer)
+                _ => {}
+            }
+            a = .Child { cents, heard: now }
+            .Ok(if now is .Some(_) { .Stop } else { .Continue })
+        }
+        .Away => .Ok(.Stop)
+    }
+}
+
+/// A journal and a persistent actor begin again after a failure, and read what is stored.
+fn renew(move a: Actor) -> Actor {
+    match move a {
+        .Journal(j) => .Journal(j.renewed())
+        .Piggy(p) => .Piggy(Piggy { saved: p.saved.renewed() })
+        .Child { cents, heard } => .Child { cents, heard }
+        .Away => .Away
+    }
+}
+/// Several times in case the store only has a moment of weakness.
+fn decide(past: kvasir.actor.Past) -> kvasir.actor.Directive { kvasir.actor.Backoff.new(std.time.millis(10), std.time.seconds(1), kvasir.actor.Tries(5)).next(past) }
+
+/// Pays in and says how much there is now, as soon as it is safe.
+fn pay_in(cents: u64) -> Option<u64> needs { kvasir.persist.Store, std.tasks.Tasks, std.sys.Clock } {
+    let result: std.sync.Mutex<Option<u64>> = std.sync.Mutex.new(.None)
+    let _ = kvasir.actor.run_supervised<Actor, Msg, kvasir.persist.SaveError>(Actor.Child { cents, heard: .None }, .{ workers: 2, max_actors: 3 },
+        { (mut a: Actor, move e: kvasir.actor.Event<Msg, kvasir.persist.SaveError>, c: kvasir.actor.Context<Actor, Msg, kvasir.persist.SaveError>) -> Result<kvasir.actor.Next, kvasir.persist.SaveError> => handle(mut a, move e, c) },
+        { (_a: Actor, _f: kvasir.persist.SaveError, past: kvasir.actor.Past) -> kvasir.actor.Directive => decide(past) },
+        { (move a: Actor) -> Actor => renew(move a) },
+        { (move a: Actor, _x: kvasir.actor.Exit<kvasir.persist.SaveError>) -> Result<(), kvasir.persist.SaveError> => if a is .Child { heard, .. } { result.with({ mut r => { r = heard } }) }; .Ok(()) },
+        { move _m: Msg => () },
+        { _sys: kvasir.actor.System<Actor, Msg, kvasir.persist.SaveError> => () })
+    result.into_inner()
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs } {
+    // The one line that decides where everything is stored.
+    let cents = provide { std.tasks.PoolTasks, kvasir.persist.files.Files("piggy") } { pay_in(5) }
+    match cents {
+        .Some(n) => { std.sys.Stdio.eprintln("$n cents in the piggy bank"); 0 }
+        .None => { std.sys.Stdio.eprintln("the piggy bank does not answer"); 1 }
+    }
+}

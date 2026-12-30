@@ -1,7 +1,7 @@
 Package {
     name: "kvasir.examples"
     entry: "kvasir.examples.account.main"
-    deps: [Dep { name: "kvasir.actor", source: .Path { path: "../actor" }, caps: [] }, Dep { name: "kvasir.stream", source: .Path { path: "../stream" }, caps: [] }]
+    deps: [Dep { name: "kvasir.actor", source: .Path { path: "../actor" }, caps: [] }, Dep { name: "kvasir.stream", source: .Path { path: "../stream" }, caps: [] }, Dep { name: "kvasir.persist", source: .Path { path: "../persist" }, caps: [] }, Dep { name: "kvasir.persist.files", source: .Path { path: "../persist_files" }, caps: [.Fs] }]
     test_deps: [Dep { name: "kvasir.testkit", source: .Path { path: "../testkit" }, caps: [] }, Dep { name: "verify", source: .Blood }]
-    caps: [.Scheduler, .Stdio, .Clock]
+    caps: [.Scheduler, .Stdio, .Clock, .Fs]
 }

@@ -216,6 +216,21 @@ $ blood run kvasir.examples.offers.main
 best price 210, 1 without an answer
 ```
 
+### Waiting for an answer
+
+Sometimes an actor cannot go on without the answer: it needs a price before it can take the next order. Return `.Await` instead of
+`.Continue`, for example as long as something is missing:
+
+```rust
+    .Ok(if s.left > 0 { .Await } else { .Continue })
+```
+
+From then on, messages stay in the mailbox and keep their order. Outcomes of questions, timers and news of other actors still
+arrive, and each of them can decide anew. No thread waits. A mailbox that fills up in the meantime refuses messages as usual.
+
+An actor that returns `.Await` without an open question or a timer stands still until it is stopped. After a restart nobody waits
+any more. [Persistent actors](../persist/README.md) use this while they recover.
+
 ### A duty to answer
 
 Whoever forgets a question lets the asker wait until the limit. If that must not happen, put the `Reply` into a `linear` struct.

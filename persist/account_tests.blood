@@ -452,3 +452,11 @@ test "saved: the journal begins again, and nobody notices who has nothing at sta
     assert t.heard() == [5, 11] && t.r.restarts() == 1
     t.r.close()
 }
+
+/// An event as the next version of an application might have it: one field more, and one less.
+@derive(Eq, Show, std.Json) struct Later { cents: u64, from: str = "nobody", why: Option<str> }
+test "saved: what an older version has stored still fits after harmless changes" {
+    assert read_json<Later>("{\"cents\":5}") == .Some(Later { cents: 5, from: "nobody", why: .None })
+    assert read_json<Purse>("{\"cents\":5,\"from\":\"anna\"}") == .Some(Purse { cents: 5 })
+    assert read_json<Ev>("{\"Refunded\":{\"cents\":5}}") == .None
+}
