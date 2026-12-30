@@ -21,4 +21,4 @@ mkdir -p "$studio/src/examples/flagship/kvasir"
 cp main.blood logo.blood jetbrains-mono-bold.ttf "$studio/src/examples/flagship/kvasir/"
 (cd "$studio" && ./scripts/bloodshot verify kvasir && ./scripts/bloodshot render kvasir "$assets/kvasir.mp4")
 ffmpeg -v error -y -i "$assets/kvasir.mp4" -an -vf "fps=25,scale=960:-1:flags=lanczos:in_color_matrix=bt709:in_range=tv,format=bgra" \
-    -c:v libwebp_anim -quality 82 -compression_level 6 -loop 0 "$assets/kvasir.webp"
+    -c:v libwebp_anim -quality 80 -compression_level 6 -loop 0 "$assets/kvasir.webp"
