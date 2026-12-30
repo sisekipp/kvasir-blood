@@ -1,0 +1,138 @@
+namespace kvasir.delivery
+
+/// Which message it is. The receiver stores it with the effect of the message, see `Inbox.took`.
+@derive(Eq, Hash, Show, std.Json)
+pub struct Ticket {
+    pub from: str,
+    priv term: u64,
+    pub number: u64,
+    /// The sender will not ask for anything up to here again.
+    priv settled: u64,
+}
+
+/// Some messages of one sender, in their order.
+@derive(Eq, Hash, Show)
+pub struct Parcel<T> {
+    priv from: str,
+    priv term: u64,
+    /// Up to here, everything is finished. The sender has heard of it, and up to `settled` it has also
+    /// stored that. So it can still ask for what is between the two.
+    priv base: u64,
+    priv settled: u64,
+    /// The number of the first one.
+    priv first: u64,
+    priv items: Vec<T>,
+}
+pub fn Parcel.len<T>(p: Parcel<T>) -> u64 { p.items.len() }
+
+/// How far the receiver is. It is the answer to a parcel, and only for the `Post` that sent it.
+@derive(Eq, Hash, Show)
+pub struct Receipt { priv what: Verdict }
+@derive(Eq, Hash, Show)
+priv enum Verdict {
+    /// Everything up to `upto` is finished, without the refused ones among them.
+    Done { term: u64, upto: u64, refused: Vec<Refusal> },
+    /// The receiver has failed and begins again.
+    Lost,
+}
+@derive(Eq, Hash, Show, std.Json)
+priv struct Refusal { number: u64, why: str }
+
+// The numbers are little-endian. The first byte is the version, so that a later one can be recognised.
+priv const VERSION: u8 = 1
+/// No name and no reason is longer than this on its way.
+priv const MAX_TEXT: u64 = 65_535
+
+priv fn put_text(mut out: std.bytes.Bytes, s: str) { out.push_u32_le(s.len().to_u32()); out.push_str(s) }
+
+/// Writes a parcel down, for another program. `one` writes a single message.
+pub fn Parcel.write<T>(p: Parcel<T>, mut out: std.bytes.Bytes, one: (T, mut std.bytes.Bytes) -> ()) {
+    out.push_byte(VERSION)
+    put_text(mut out, p.from)
+    out.push_u64_le(p.term)
+    out.push_u64_le(p.base)
+    out.push_u64_le(p.settled)
+    out.push_u64_le(p.first)
+    out.push_u32_le(p.items.len().to_u32())
+    for x in p.items {
+        let b = std.bytes.Bytes.new()
+        one(x, mut b)
+        out.push_u32_le(b.len().to_u32())
+        out.push_bytes(b.view_of())
+    }
+}
+/// `None` if this is not a parcel, or `one` cannot read one of the messages.
+pub fn Parcel.read<T: std.Storable>(b: [u8], one: ([u8]) -> Option<T>) -> Option<Parcel<T>> {
+    let r = Eye { at: 0 }
+    if r.version(b)? != VERSION { return .None }
+    let from = r.text(b)?
+    let term = r.long(b)?
+    let base = r.long(b)?
+    let settled = r.long(b)?
+    let first = r.long(b)?
+    let n = r.short(b)?
+    if n == 0 || term == 0 || first <= base || settled > base || first > std.u64.MAX - n { return .None }
+    let items: Vec<T> = []
+    for _ in 0..n {
+        let len = r.short(b)?
+        let from_here = r.skip(b, len)?
+        items.push(one(b[from_here..from_here + len])?)
+    }
+    if r.at != b.len { return .None }
+    .Some(Parcel { from: move from, term, base, settled, first, items: move items })
+}
+
+pub fn Receipt.write(r: Receipt, mut out: std.bytes.Bytes) {
+    out.push_byte(VERSION)
+    match r.what {
+        .Lost => out.push_byte(0)
+        .Done { term, upto, refused } => {
+            out.push_byte(1)
+            out.push_u64_le(term)
+            out.push_u64_le(upto)
+            out.push_u32_le(refused.len().to_u32())
+            for x in refused { out.push_u64_le(x.number); put_text(mut out, x.why) }
+        }
+    }
+}
+pub fn Receipt.read(b: [u8]) -> Option<Receipt> {
+    let r = Eye { at: 0 }
+    if r.version(b)? != VERSION { return .None }
+    let kind = r.version(b)?
+    let what: Verdict = .Lost
+    if kind == 1 {
+        let term = r.long(b)?
+        let upto = r.long(b)?
+        let n = r.short(b)?
+        let refused: Vec<Refusal> = []
+        for _ in 0..n { let number = r.long(b)?; refused.push(Refusal { number, why: r.text(b)? }) }
+        what = .Done { term, upto, refused: move refused }
+    } else if kind != 0 { return .None }
+    if r.at != b.len { return .None }
+    .Some(Receipt { what: move what })
+}
+
+/// Where somebody reads.
+@derive(Copy) priv struct Eye { at: u64 }
+/// Where the next `n` bytes begin, if there are so many.
+priv fn Eye.skip(mut e: Eye, b: [u8], n: u64) -> Option<u64> {
+    if n > b.len - e.at { return .None }
+    let from = e.at
+    e.at += n
+    .Some(from)
+}
+priv fn Eye.number(mut e: Eye, b: [u8], n: u64) -> Option<u64> {
+    let from = e.skip(b, n)?
+    let x: u64 = 0
+    for i in 0..n { x = x | (b[from + n - 1 - i].to_u64() << (8 * (n - 1 - i))) }
+    .Some(x)
+}
+priv fn Eye.version(mut e: Eye, b: [u8]) -> Option<u8> { let x = e.number(b, 1)?; .Some(x.to_u8()) }
+priv fn Eye.short(mut e: Eye, b: [u8]) -> Option<u64> { e.number(b, 4) }
+priv fn Eye.long(mut e: Eye, b: [u8]) -> Option<u64> { e.number(b, 8) }
+priv fn Eye.text(mut e: Eye, b: [u8]) -> Option<str> {
+    let n = e.short(b)?
+    if n > MAX_TEXT { return .None }
+    let from = e.skip(b, n)?
+    (try b[from..from + n].to_str()).ok()
+}

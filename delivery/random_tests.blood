@@ -1,0 +1,79 @@
+/// Random courses: up to three shops, a bank and their journals, with failures, crashes of all of them,
+/// strangers that fill the mailboxes, and bad payments.
+namespace kvasir.delivery
+
+@derive(Copy, Show) struct Rare { restarted: bool = false, crashed: bool = false, refused: bool = false, waited: bool = false, full: bool = false }
+
+/// Answers what is wrong, if anything. `who`: which sides store.
+fn course(mut t: std.Tape, who: Sides, mut rare: Rare) -> Option<str> {
+    let shelf = kvasir.persist.Shelf.new()
+    let n = 1 + t.pick(3)
+    let bad = if t.pick(2) == 0 { 1 + t.pick(20) } else { 0 }
+    let posting = Posting { parcel: 1 + t.pick(8) }
+    let most = 1 + t.pick(12)
+    let mailbox = 3 + t.pick(6)
+    // Only if both store can everything die.
+    let lives = if who.shop && who.bank { 1 + t.pick(5) } else { 1 }
+    for life in 0..lives {
+        let last = life + 1 == lives
+        let s = street(.Some(shelf.clone()), mailbox)
+        let bank = s.bank(Clerk { hates: bad, gives_up: 2, ..bank_new("city", if who.bank { s.book } else { .None }) })
+        let shops: Vec<kvasir.actor.Ref<Tm>> = []
+        for i in 0..n { shops.push(s.shop(Seller { wants: t.pick(30), ..shop_new("s$i", .Some(bank), if who.shop { s.book } else { .None }, most, posting) })) }
+        for _ in 0..t.pick(200) {
+            match t.pick(20) {
+                0 => { let from = s.r.now(); if s.r.tick() && s.r.now() > from { rare.waited = true } }
+                1 => { let _ = s.r.me().tell(bank, Tm.Hate(0)) }
+                2 => { let _ = s.r.me().tell(shops[t.pick(n)], Tm.Hate(0)) }
+                3 => if s.r.me().tell(bank, Tm.GoOn).is_err() { rare.full = true }
+                4 => { let _ = s.r.me().tell(shops[t.pick(n)], Tm.Buy(t.pick(5))) }
+                5 => if s.whole is .Some(b) && t.pick(6) == 0 { let _ = s.r.me().tell(b, Tm.Hate(0)) }
+                _ => { let all = s.r.ready(); if all.len() > 0 { let _ = s.r.turn(all[t.pick(all.len())]) } }
+            }
+        }
+        if s.r.restarts() > 0 { rare.restarted = true }
+        if last {
+            for _ in 0u64..400 { s.r.settle_by(mut t); if !s.r.tick() { break } }
+            let wrong = outcome(s, bank, shops, bad, mut rare)
+            let _ = s.crash()
+            return wrong
+}
+        rare.crashed = true
+        shelf = s.crash()
+    }
+    .None
+}
+/// Whether everything has arrived at the end.
+fn outcome(s: Street, bank: kvasir.actor.Ref<Tm>, shops: Vec<kvasir.actor.Ref<Tm>>, bad: u64, mut rare: Rare) -> Option<str> {
+    let got = s.vault(bank)
+    let want: Vec<u64> = []
+    for x in shops {
+        let till = s.till(x)
+        if till.out.kept() > 0 { return .Some("${till.out.kept()} stay") }
+        let back: Vec<u64> = if bad > 0 && till.paid >= bad { [bad] } else { [] }
+        if back.len() > 0 { rare.refused = true }
+        if till.back != back { return .Some("came back: ${till.back}") }
+        for k in 1..till.paid + 1 { if k != bad { want.push(k) } }
+    }
+    // With one shop they are in order as well.
+    if shops.len() > 1 { got.sort(); want.sort() }
+    if got != want { .Some("the bank has $got instead of $want") } else { .None }
+}
+fn courses(who: Sides, mut tape: std.Tape) -> Option<str> { let r = Rare {}; course(mut tape, who, mut r) }
+test "random: both store" (_seed: u64, mut tape: std.Tape) { assert courses(ALL_SIDES[3], mut tape) == .None }
+test "random: nobody stores, and actors fail" (_seed: u64, mut tape: std.Tape) { assert courses(ALL_SIDES[0], mut tape) == .None }
+test "random: only one side stores, and actors fail" (seed: u64, mut tape: std.Tape) { assert courses(ALL_SIDES[1 + seed % 2], mut tape) == .None }
+test "random courses reach the rare situations" {
+    let rt = verify.ReachTracker.new()
+    verify.property(.{ name: "courses", trials: 60 }) { mut t =>
+        let rare = Rare {}
+        let bad = course(mut t, ALL_SIDES[3], mut rare)
+        let _ = rt.sometimes("somebody was started again", rare.restarted)
+        let _ = rt.sometimes("everything ended", rare.crashed)
+        let _ = rt.sometimes("a payment was refused", rare.refused)
+        let _ = rt.sometimes("somebody waited", rare.waited)
+        let _ = rt.sometimes("a mailbox was full", rare.full)
+        bad is .None
+    }
+    rt.assert_all()
+}

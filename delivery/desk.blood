@@ -1,0 +1,150 @@
+namespace kvasir.delivery
+
+/// One message for the application of the receiver.
+@derive(Eq, Hash, Show)
+pub struct Letter<T> {
+    pub msg: T,
+    pub ticket: Ticket,
+    /// How often this receiver has failed with it.
+    pub failures: u64,
+}
+
+/// The last letter was neither taken nor refused, and `Desk.hold` was not called. Without this error, it
+/// would be processed again and again.
+@derive(Copy, Eq, Hash, Show)
+pub struct NotTaken { pub number: u64 }
+
+/// Some parcels that are finished. Once everything before is stored, it goes to `Desk.finished`.
+@derive(Copy, Eq, Hash, Show)
+pub struct Done { priv number: u64 }
+
+/// A receipt that has to be sent, and the right to answer that came with the parcel.
+@derive(Eq, Hash, Show)
+pub struct Return<R> { pub to: R, pub receipt: Receipt }
+
+/// The parcels that a receiver works on. It lies beside its state and is not stored. `R` is the right
+/// to answer, such as a `Reply`.
+@derive(Eq, Hash, Show)
+pub struct Desk<T, R> {
+    /// The oldest first.
+    priv line: Vec<Pile<T, R>>,
+    /// The letter that the application has.
+    priv hand: Option<Ticket>,
+    priv holds: bool,
+    /// Those that the receiver has failed with, at most one for each sender.
+    priv fails: Vec<Bad>,
+    /// Parcels that are finished, before and after `mark`.
+    priv done: Vec<Over<R>>,
+    priv marked: Vec<Marked<R>>,
+    priv marks: u64,
+    priv out: Vec<Return<R>>,
+}
+/// A parcel with its next message last.
+@derive(Eq, Hash, Show)
+priv struct Pile<T, R> { from: str, term: u64, base: u64, settled: u64, next: u64, items: Vec<T>, to: R }
+@derive(Eq, Hash, Show) priv struct Over<R> { from: str, settled: u64, to: R }
+@derive(Eq, Hash, Show) priv struct Marked<R> { number: u64, back: Return<R> }
+@derive(Eq, Hash, Show) priv struct Bad { ticket: Ticket, times: u64 }
+
+pub fn Desk.new<T, R>() -> Desk<T, R> { Desk { line: [], hand: .None, holds: false, fails: [], done: [], marked: [], marks: 0, out: [] } }
+
+/// For a parcel that has arrived. `to` is the right to answer it.
+pub fn Desk.arrived<T: std.Storable, R: std.Storable>(mut d: Desk<T, R>, move p: Parcel<T>, move to: R) {
+    let Parcel { from, term, base, settled, first, items } = move p
+    let all = move items
+    all.reverse()
+    d.line.push(Pile { from: move from, term, base, settled, next: first, items: move all, to: move to })
+}
+
+/// The next message that is not finished. There is none until the last one was taken or refused.
+pub fn Desk.next<T: std.Storable, R: std.Storable>(mut d: Desk<T, R>, i: Inbox) -> Option<Letter<T>> {
+    if !d.lays_down(i) { return .None }
+    while d.line.len() > 0 {
+        let (term, upto) = i.known(d.line[0].from)
+        let (mine, base) = (d.line[0].term, d.line[0].base)
+        // Up to here, the receiver or the sender knows that it is finished.
+        let at = if mine == term { std.num.max(upto, base) } else { base }
+        while d.line[0].items.len() > 0 && d.line[0].next <= at { let _ = try d.line[0].items.pop(); d.line[0].next += 1 }
+        if mine < term || d.line[0].items.len() == 0 || d.line[0].next != at + 1 { d.clear_first(); continue }
+        let number = d.line[0].next
+        d.line[0].next += 1
+        let .Ok(msg) = try d.line[0].items.pop() else { return .None }
+        let ticket = Ticket { from: d.line[0].from.clone(), term: mine, number, settled: d.line[0].settled }
+        d.hand = .Some(ticket.clone())
+        let failures: u64 = 0
+        for b in d.fails { if b.ticket.is(ticket) { failures = b.times } }
+        return .Some(Letter { msg: move msg, ticket: move ticket, failures })
+    }
+    .None
+}
+/// The application goes on with this letter later, for example after an answer from somebody else. Call
+/// `next` and `mark` again when it was taken.
+pub fn Desk.hold<T, R>(mut d: Desk<T, R>) { d.holds = d.hand is .Some(_) }
+
+/// Which parcels are finished now. Call it when `next` has nothing more. If the state is stored, keep
+/// the result until everything up to now is, with `Saved.when_saved`.
+pub fn Desk.mark<T, R: std.Storable>(mut d: Desk<T, R>, i: Inbox) -> Result<Option<Done>, NotTaken> {
+    if !d.lays_down(i) && !d.holds { return .Err(NotTaken { number: if d.hand is .Some(t) { t.number } else { 0 } }) }
+    if d.done.len() == 0 { return .Ok(.None) }
+    d.marks += 1
+    let all: Vec<Over<R>> = []
+    std.mem.swap(mut all, mut d.done)
+    for o in move all {
+        let Over { from, settled, to } = move o
+        d.marked.push(Marked { number: d.marks, back: Return { to: move to, receipt: i.receipt(from, settled) } })
+    }
+    .Ok(.Some(Done { number: d.marks }))
+}
+/// What was finished at this mark is stored, or does not have to be. Now the senders may know.
+pub fn Desk.finished<T, R: std.Storable>(mut d: Desk<T, R>, m: Done) {
+    let all: Vec<Marked<R>> = []
+    std.mem.swap(mut all, mut d.marked)
+    for x in move all { if x.number <= m.number { let Marked { back, .. } = move x; d.out.push(move back) } else { d.marked.push(move x) } }
+}
+/// The next receipt that has to be sent. Call it until there is none, at the end of every event. If
+/// nobody waits for one any more, it does not matter.
+pub fn Desk.next_receipt<T, R: std.Storable>(mut d: Desk<T, R>) -> Option<Return<R>> { (try d.out.pop()).ok() }
+
+/// For `renew`. The senders hear that the receiver has failed, and send everything again that is not
+/// finished.
+pub fn Desk.renewed<T: std.Storable, R: std.Storable>(move d: Desk<T, R>) -> Desk<T, R> {
+    let Desk { line, hand, fails, done, marked, out, marks, .. } = move d
+    let (back, bad) = (move out, move fails)
+    for x in move line { let Pile { to, .. } = move x; back.push(Return { to: move to, receipt: Receipt { what: .Lost } }) }
+    for x in move done { let Over { to, .. } = move x; back.push(Return { to: move to, receipt: Receipt { what: .Lost } }) }
+    for x in move marked { let Marked { back: b, .. } = move x; let Return { to, .. } = move b; back.push(Return { to: move to, receipt: Receipt { what: .Lost } }) }
+    if move hand is .Some(t) {
+        let times: u64 = 1
+        let others: Vec<Bad> = []
+        for b in bad { if b.ticket.is(t) { times += b.times } else if b.ticket.from != t.from { others.push(b.clone()) } }
+        others.push(Bad { ticket: move t, times })
+        bad = move others
+    }
+    Desk { line: [], hand: .None, holds: false, fails: move bad, done: [], marked: [], marks, out: move back }
+}
+
+/// False if the application still has a letter.
+priv fn Desk.lays_down<T, R>(mut d: Desk<T, R>, i: Inbox) -> bool {
+    let .Some(t) = d.hand else { return true }
+    let (term, upto) = i.known(t.from)
+    if term < t.term || (term == t.term && upto < t.number) { return false }
+    if d.fails.len() > 0 {
+        let kept: Vec<Bad> = []
+        for b in d.fails { if b.ticket.from != t.from || b.ticket.term > t.term || (b.ticket.term == t.term && b.ticket.number > t.number) { kept.push(b.clone()) } }
+        d.fails = move kept
+    }
+    d.hand = .None
+    d.holds = false
+    true
+}
+priv fn Ticket.is(a: Ticket, b: Ticket) -> bool { a.number == b.number && a.term == b.term && a.from == b.from }
+priv fn Desk.clear_first<T: std.Storable, R: std.Storable>(mut d: Desk<T, R>) {
+    if (try d.line.remove(0)) is .Ok(x) { let Pile { from, settled, to, .. } = move x; d.done.push(Over { from: move from, settled, to: move to }) }
+}
+priv fn Inbox.receipt(i: Inbox, from: str, settled: u64) -> Receipt {
+    let (k, there) = i.find(from)
+    if !there { return Receipt { what: .Lost } }
+    let refused: Vec<Refusal> = []
+    for r in i.all[k].refused { if r.number > settled { refused.push(r.clone()) } }
+    Receipt { what: .Done { term: i.all[k].term, upto: i.all[k].upto, refused: move refused } }
+}

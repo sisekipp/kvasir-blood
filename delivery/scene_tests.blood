@@ -1,0 +1,94 @@
+/// Small scenes with real actors and real journals in memory, in every order in which they can happen.
+namespace kvasir.delivery
+
+@derive(Copy) struct Scenario {
+    buys: u64 = 2, shop: bool = true, bank: bool = true,
+    /// Somebody lets the shop, the bank or the journal fail at any moment.
+    kick_shop: bool = false, kick_bank: bool = false, kick_book: bool = false,
+    bad: u64 = 0, flaw: Flaw = Flaw.None, parcel: u64 = 1,
+}
+fn kick(to: kvasir.actor.Ref<Tm>) -> Person { Person.Stranger { to, says: Tm.Hate(0) } }
+impl kvasir.testkit.Scene<People, Person, Tm, Tf> for Scenario {
+    fn app(_s: Self) -> People { People { lives: 3 } }
+    fn config(_s: Self) -> kvasir.actor.Config { .{ max_actors: 7, mailbox: 6, calm: std.time.seconds(1_000_000) } }
+    fn begin(s: Self, r: kvasir.actor.Rehearsal<People, Person, Tm, Tf>) {
+        // Each side has a journal of its own, as in two programs.
+        let books: Vec<kvasir.actor.Ref<Tm>> = []
+        for yes in [s.shop, s.bank] { if yes { books.push(r.start(Person.Book(kvasir.persist.Journal.memory()))) } }
+        let first: Option<kvasir.actor.Ref<kvasir.persist.Call<Tm>>> = if s.shop { .Some(books[0].narrow()) } else { .None }
+        let last: Option<kvasir.actor.Ref<kvasir.persist.Call<Tm>>> = if s.bank { .Some(books[books.len() - 1].narrow()) } else { .None }
+        let bank: kvasir.actor.Ref<Tm> = r.start(Person.Bank(Clerk { hates: s.bad, gives_up: 1, flaw: s.flaw, ..bank_new("city", last) }))
+        let shop: kvasir.actor.Ref<Tm> = r.start(Person.Shop(Seller { wants: s.buys, flaw: s.flaw, ..shop_new("anna", .Some(bank), first, 1000, .{ parcel: s.parcel }) }))
+        if s.kick_bank { let _k: kvasir.actor.Ref<Tm> = r.start(kick(bank)) }
+        if s.kick_shop { let _k: kvasir.actor.Ref<Tm> = r.start(kick(shop)) }
+        if s.kick_book { let _k: kvasir.actor.Ref<Tm> = r.start(kick(books[0])) }
+    }
+    /// Only if nobody has anything to do. The model covers the other cases.
+    fn time_passes(_s: Self, now: kvasir.actor.Picture<Person, Tm, Tf>) -> bool { !now.busy() }
+    fn check(s: Self, now: kvasir.actor.Picture<Person, Tm, Tf>, mut broken: Vec<str>) {
+        // What is stored, or in memory if somebody does not store.
+        let paid: Option<Till> = .None
+        let got: Option<Vault> = .None
+        let n: u64 = 0
+        for p in now.states() {
+            match p {
+                .Book(j) => { let shelf = j.shelf(); if n == 0 && s.shop { paid = .Some(till_in(shelf, mut broken)) } else { got = .Some(vault_in(shelf, mut broken)) }; n += 1 }
+                .Shop(x) => if !s.shop { paid = .Some(x.mem.clone()) }
+                .Bank(x) => if !s.bank { got = .Some(x.mem.clone()) }
+                _ => {}
+            }
+        }
+        let (.Some(t), .Some(v)) = (paid, got) else { return }
+        // In order, once, and without a gap.
+        let next: u64 = 1
+        for x in v.got { if next == s.bad { next += 1 }; if x != next { broken.push("the bank has ${v.got}") }; next = x + 1 }
+        if v.got.len() > 0 && v.got[v.got.len() - 1] > t.paid { broken.push("the bank has what was not paid") }
+        // What the shop regards as finished is so.
+        let sure = t.out.first - 1
+        let (_, upto) = v.seen.known("anna")
+        if sure > upto { broken.push("$sure payments are finished for the shop, and $upto for the bank") }
+        if now.settled() {
+            let count: u64 = 0
+            for p in now.states() { if p is .Shop(x) { count += 1; if x.state().out.kept() > 0 || x.wants > 0 { broken.push("a payment stays") } } else if p is .Bank(_) { count += 1 } }
+            // Whoever fails too often is not there any more.
+            if count == 2 && s.bad > 0 && s.bad <= s.buys && t.back.len() != 1 { broken.push("the bad one did not come back") }
+        }
+    }
+}
+fn till_in(shelf: kvasir.persist.Shelf, mut broken: Vec<str>) -> Till {
+    let t = Till { out: Outbox.new() }
+    for r in shelf.read("shop/anna", 0, 1000) {
+        if r.whole { if (try std.json.decode<Till>(r.body)) is .Ok(x) { t = x } else { broken.push("a state cannot be read") } }
+        else if (try std.json.decode<TillEvent>(r.body)) is .Ok(e) { kvasir.persist.Remembers.apply(mut t, move e) } else { broken.push("an event cannot be read") }
+    }
+    t
+}
+fn vault_in(shelf: kvasir.persist.Shelf, mut broken: Vec<str>) -> Vault {
+    let t = Vault { seen: Inbox.new() }
+    for r in shelf.read("bank/city", 0, 1000) {
+        if r.whole { if (try std.json.decode<Vault>(r.body)) is .Ok(x) { t = x } else { broken.push("a state cannot be read") } }
+        else if (try std.json.decode<VaultEvent>(r.body)) is .Ok(e) { kvasir.persist.Remembers.apply(mut t, move e) } else { broken.push("an event cannot be read") }
+    }
+    t
+}
+fn play(s: Scenario, name: str) -> kvasir.testkit.Findings<Scenario, People, Person, Tm, Tf> { kvasir.testkit.every_order<Scenario, People, Person, Tm, Tf>(s, .{ name: name.clone() }) }
+
+@timeout(ms: 90000)
+test "every order: both store" { play(Scenario {}, "both").assert_proved() }
+@timeout(ms: 90000)
+test "every order: nobody stores, and both fail" { play(Scenario { shop: false, bank: false, kick_shop: true, kick_bank: true }, "nobody").assert_proved() }
+@timeout(ms: 90000)
+test "every order: both store, and the bank fails" { play(Scenario { buys: 1, kick_bank: true }, "bank fails").assert_proved() }
+@timeout(ms: 90000)
+test "every order: both store, and the shop fails" { play(Scenario { buys: 1, kick_shop: true }, "shop fails").assert_proved() }
+@timeout(ms: 90000)
+test "every order: both store, and the journal of the shop fails" { play(Scenario { buys: 1, kick_book: true }, "journal fails").assert_proved() }
+@timeout(ms: 90000)
+test "every order: a payment is refused" { play(Scenario { bad: 1, shop: false }, "refused").assert_proved() }
+@timeout(ms: 90000)
+test "every order: confirming and sending too early are found" {
+    for (flaw, says) in [(Flaw.ConfirmsEarly, "for the bank"), (Flaw.SendsEarly, "was not paid")] {
+        let f = play(Scenario { buys: 1, flaw }, "early")
+        assert f.proof is .Violated { id, .. } && id.text().contains(says)
+    }
+}

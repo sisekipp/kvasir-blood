@@ -1,0 +1,230 @@
+/// A shop that pays and a bank that is paid, each with or without a store. The payments are the numbers
+/// 1, 2, 3 ..., so that it is easy to see what is missing and what came twice.
+namespace kvasir.delivery
+
+@derive(Eq, Hash, Show) enum Tm {
+    /// Pays so many times.
+    Buy(u64),
+    Parcel { parcel: Parcel<u64>, reply: kvasir.actor.Reply<Tm> },
+    Receipt(Receipt),
+    /// Sends to somebody else from now on.
+    Move(kvasir.actor.Ref<Tm>),
+    /// The bank fails with this payment, or as soon as it hears this if it is 0.
+    Hate(u64),
+    /// The held payment goes on.
+    GoOn,
+    Quit,
+    Asks(kvasir.persist.Call<Tm>), Told(kvasir.persist.Told<Tm>),
+}
+impl kvasir.actor.Protocol<Tm> for Tm { fn wrap(move m: Self) -> Tm { move m } }
+impl kvasir.persist.Messages for Tm {
+    fn call(move c: kvasir.persist.Call<Self>) -> Self { .Asks(move c) }
+    fn told(move t: kvasir.persist.Told<Self>) -> Self { .Told(move t) }
+}
+
+/// How many payments the shop has made, and those that came back.
+@derive(Eq, Hash, Show, std.Json) struct Till { paid: u64 = 0, back: Vec<u64> = [], out: Outbox<u64> }
+@derive(Eq, Hash, Show, std.Json) enum TillEvent { Paid, Out(Step), Back }
+impl kvasir.persist.Remembers<TillEvent> for Till {
+    fn apply(mut t: Self, move e: TillEvent) {
+        match move e {
+            .Paid => { t.paid += 1; t.out.put(t.paid) }
+            .Out(s) => t.out.note(move s)
+            .Back => if move t.out.take_returned() is .Some(x) { t.back.push(x.msg) }
+        }
+    }
+}
+@derive(Eq, Hash, Show, std.Json) struct Vault { got: Vec<u64> = [], seen: Inbox }
+@derive(Eq, Hash, Show, std.Json) enum VaultEvent { Got { n: u64, ticket: Ticket }, Refused(Ticket) }
+impl kvasir.persist.Remembers<VaultEvent> for Vault {
+    fn apply(mut v: Self, move e: VaultEvent) {
+        match move e {
+            .Got { n, ticket } => { v.got.push(n); v.seen.took(ticket) }
+            .Refused(t) => v.seen.refused(t, "no such account")
+        }
+    }
+}
+
+/// Mistakes for the tests of the tests.
+@derive(Copy, Eq, Hash, Show) enum Flaw { None, ConfirmsEarly, SendsEarly, ForgetsToTake }
+
+@derive(Eq, Hash, Show) struct Seller {
+    bank: Option<kvasir.actor.Ref<Tm>>, post: Post<u64>, mem: Till, 
+    /// One, or none if everything is in memory.
+    saved: Vec<kvasir.persist.Saved<Till, TillEvent, Mark, Tm>>, flaw: Flaw = Flaw.None,
+    /// What it still wants to buy.
+    wants: u64 = 0,
+}
+@derive(Eq, Hash, Show) struct Clerk {
+    desk: Desk<u64, kvasir.actor.Reply<Tm>>, mem: Vault, saved: Vec<kvasir.persist.Saved<Vault, VaultEvent, Done, Tm>>, flaw: Flaw = Flaw.None,
+    hates: u64 = 0, gives_up: u64 = 1_000_000, holds: u64 = 0, held: Option<(u64, Ticket)> = .None,
+    /// How often it was given a payment.
+    handed: u64 = 0,
+    /// Counts what it was given, only for tests that want to know.
+    counts: bool = false,
+}
+@derive(Eq, Hash, Show) enum Person {
+    Nobody, Book(kvasir.persist.Journal<Tm>), Shop(Seller), Bank(Clerk),
+    /// Says one thing to somebody.
+    Stranger { to: kvasir.actor.Ref<Tm>, says: Tm },
+}
+@derive(Copy, Eq, Hash, Show) enum Tf { Save(kvasir.persist.SaveError), Post(PostError), Bad(u64), Kicked, NotTaken(u64) }
+
+const STORE: u64 = 1
+const POST: u64 = 2
+
+/// Changes the state, in memory or with an event.
+fn Seller.does(mut s: Seller, move e: TillEvent) { if s.saved.len() > 0 { s.saved[0].save(move e) } else { kvasir.persist.Remembers.apply(mut s.mem, move e) } }
+fn Seller.state(s: Seller) -> view Till from { s } { till_of(s.saved, s.mem) }
+fn till_of(saved: Vec<kvasir.persist.Saved<Till, TillEvent, Mark, Tm>>, mem: Till) -> view Till from { saved, mem } { if saved.len() > 0 { saved[0].state() } else { mem } }
+fn Seller.is_ready(s: Seller) -> bool { s.saved.len() == 0 || s.saved[0].is_ready() }
+fn Clerk.does(mut s: Clerk, move e: VaultEvent) { if s.saved.len() > 0 { s.saved[0].save(move e) } else { kvasir.persist.Remembers.apply(mut s.mem, move e) } }
+fn Clerk.state(s: Clerk) -> view Vault from { s } { vault_of(s.saved, s.mem) }
+fn vault_of(saved: Vec<kvasir.persist.Saved<Vault, VaultEvent, Done, Tm>>, mem: Vault) -> view Vault from { saved, mem } { if saved.len() > 0 { saved[0].state() } else { mem } }
+fn Clerk.is_ready(s: Clerk) -> bool { s.saved.len() == 0 || s.saved[0].is_ready() }
+
+fn sell(mut s: Seller, move e: kvasir.actor.Event<Tm, Tf>, c: kvasir.actor.Context<Person, Tm, Tf>) -> Result<kvasir.actor.Next, Tf> needs { std.sys.Clock } {
+    let ends = false
+    match move e {
+        .Message(.Buy(n)) => s.wants += n
+        .Message(.Move(to)) => s.bank = .Some(to)
+        .Message(.Hate(_)) => { return .Err(.Kicked) }
+        .Message(.Quit) => ends = true
+        .Answered { ask, msg: .Receipt(r) } => { let _ = s.post.heard(ask, move r) }
+        .Answered { ask, msg: .Told(t) } => if s.saved.len() > 0 { let _ = s.saved[0].heard(ask, move t) }
+        .Unanswered { ask } => if !s.post.missed(ask) && s.saved.len() > 0 { let _ = s.saved[0].missed(ask) }
+        _ => {}
+    }
+    let ready = s.is_ready()
+    if ready {
+        while s.post.step(till_of(s.saved, s.mem).out) is .Some(x) { s.does(.Out(x)) }
+        while s.state().out.returned() is .Some(_) { s.does(.Back) }
+        while s.wants > 0 && s.state().out.has_room() { s.does(.Paid); s.wants -= 1 }
+    }
+    let mark = s.state().out.mark()
+    let next: kvasir.actor.Next = .Continue
+    if s.saved.len() == 0 { s.post.safe(mark) } else {
+        if s.flaw == Flaw.SendsEarly { s.post.safe(mark) } else if ready { s.saved[0].when_saved(mark) }
+        match s.saved[0].flow(c) { .Ok(n) => next = n, .Err(f) => return .Err(.Save(f)) }
+        while s.saved[0].next_saved() is .Some(m) { s.post.safe(m) }
+    }
+    if ready && s.bank is .Some(b) {
+        let sent = s.post.flow(c, till_of(s.saved, s.mem).out, { move p: Parcel<u64>, within: std.time.Duration => {
+            match c.ask(b, within, { move r: kvasir.actor.Reply<Tm> => Tm.Parcel { parcel: p.clone(), reply: move r } }) { .Ok(id) => .Ok(id), .Err(_) => .Err(.Later) }
+        } })
+        if sent is .Err(f) { return .Err(.Post(f)) }
+    }
+    .Ok(if ends { .Stop } else { next })
+}
+
+fn count(mut s: Clerk, move e: kvasir.actor.Event<Tm, Tf>, c: kvasir.actor.Context<Person, Tm, Tf>) -> Result<kvasir.actor.Next, Tf> needs { std.sys.Clock } {
+    let ends = false
+    let goes_on = false
+    match move e {
+        .Message(.Parcel { parcel, reply }) => s.desk.arrived(move parcel, move reply)
+        .Message(.Hate(n)) => { if n == 0 { return .Err(.Kicked) }; s.hates = n }
+        .Message(.GoOn) => goes_on = true
+        .Message(.Quit) => ends = true
+        .Answered { ask, msg: .Told(t) } => if s.saved.len() > 0 { let _ = s.saved[0].heard(ask, move t) }
+        .Unanswered { ask } => if s.saved.len() > 0 { let _ = s.saved[0].missed(ask) }
+        _ => {}
+    }
+    let ready = s.is_ready()
+    let mark: Option<Done> = .None
+    if ready {
+        if goes_on { if move std.mem.take(mut s.held) is .Some(h) { let (n, ticket) = move h; s.holds = 0; s.does(.Got { n, ticket: move ticket }) } }
+        while move s.desk.next(vault_of(s.saved, s.mem).seen) is .Some(letter) {
+            if s.counts { s.handed += 1 }
+            let Letter { msg, ticket, failures } = move letter
+            if msg == s.holds { s.held = .Some((msg, ticket)); s.desk.hold(); break }
+            if msg == s.hates && failures >= s.gives_up { s.does(.Refused(ticket)); continue }
+            if msg == s.hates { return .Err(.Bad(msg)) }
+            if s.flaw != Flaw.ForgetsToTake { s.does(.Got { n: msg, ticket }) }
+        }
+        match s.desk.mark(vault_of(s.saved, s.mem).seen) { .Ok(m) => mark = m, .Err(x) => return .Err(.NotTaken(x.number)) }
+    }
+    let next: kvasir.actor.Next = .Continue
+    if s.saved.len() == 0 { if mark is .Some(m) { s.desk.finished(m) } } else {
+        if mark is .Some(m) { if s.flaw == Flaw.ConfirmsEarly { s.desk.finished(m) } else { s.saved[0].when_saved(m) } }
+        match s.saved[0].flow(c) { .Ok(n) => next = n, .Err(f) => return .Err(.Save(f)) }
+        while s.saved[0].next_saved() is .Some(m) { s.desk.finished(m) }
+    }
+    while move s.desk.next_receipt() is .Some(r) { let _ = c.answer(r.to, Tm.Receipt(r.receipt)) }
+    .Ok(if ends { .Stop } else { next })
+}
+
+fn person(mut a: Person, move e: kvasir.actor.Event<Tm, Tf>, c: kvasir.actor.Context<Person, Tm, Tf>) -> Result<kvasir.actor.Next, Tf> needs { kvasir.persist.Store, std.sys.Clock } {
+    let me: Person = .Nobody
+    std.mem.swap(mut a, mut me)
+    match move me {
+        .Book(x) => {
+            let j = move x
+            match move e { .Message(.Asks(m)) => j.called(move m, c), .Message(.Hate(_)) => { a = .Book(move j); return .Err(.Kicked) }, _ => {} }
+            let r = j.flow()
+            a = .Book(move j)
+            match r { .Ok(_) => .Ok(.Continue), .Err(f) => .Err(.Save(.Store(f))) }
+        }
+        .Shop(x) => { let s = move x; let r = sell(mut s, move e, c); a = .Shop(move s); r }
+        .Bank(x) => { let s = move x; let r = count(mut s, move e, c); a = .Bank(move s); r }
+        .Stranger { to, says } => { if e is .Started { let _ = c.tell(to, says.clone()) }; a = .Stranger { to, says: move says }; .Ok(.Stop) }
+        .Nobody => .Ok(.Stop)
+    }
+}
+fn again(move a: Person) -> Person {
+    match move a {
+        .Book(j) => .Book(j.renewed())
+        .Shop(s) => { let x = move s; let saved: Vec<kvasir.persist.Saved<Till, TillEvent, Mark, Tm>> = []; for v in x.saved { saved.push(v.renewed()) }; let post = x.post.renewed(); .Shop(Seller { post: move post, saved: move saved, ..x }) }
+        .Bank(s) => {
+            let Clerk { desk, mem, saved, flaw, hates, gives_up, counts, handed, holds, .. } = move s
+            let fresh: Vec<kvasir.persist.Saved<Vault, VaultEvent, Done, Tm>> = []
+            for v in saved { fresh.push(v.renewed()) }
+            .Bank(Clerk { desk: desk.renewed(), mem: move mem, saved: move fresh, flaw, hates, gives_up, holds, counts, handed })
+        }
+        other => move other
+    }
+}
+
+/// `lives`: how often an actor may fail in a row.
+@derive(Copy) struct People { lives: u64 = 100 }
+impl kvasir.actor.App<Person, Tm, Tf> for People {
+    fn handle(_t: Self, now: u64, mut s: Person, move e: kvasir.actor.Event<Tm, Tf>, c: kvasir.actor.Context<Person, Tm, Tf>) -> Result<kvasir.actor.Next, Tf> { provide { kvasir.actor.RehearsalClock(now), kvasir.persist.NoStore } { person(mut s, move e, c) } }
+    fn decide(t: Self, _s: Person, f: Tf, p: kvasir.actor.Past) -> kvasir.actor.Directive { if p.failures > t.lives || f is .Post(_) || f is .NotTaken(_) { .Stop } else { .Restart { after: std.time.Duration { ns: 0 } } } }
+    fn renew(_t: Self, move s: Person) -> Person { again(move s) }
+    fn finish(_t: Self, move _s: Person, _x: kvasir.actor.Exit<Tf>) -> Result<(), Tf> { .Ok(()) }
+    fn discard(_t: Self, move _m: Tm) {}
+}
+
+fn shop_new(name: str, bank: Option<kvasir.actor.Ref<Tm>>, book: Option<kvasir.actor.Ref<kvasir.persist.Call<Tm>>>, most: u64 = 1000, posting: Posting = Posting {}) -> Seller {
+    let saved: Vec<kvasir.persist.Saved<Till, TillEvent, Mark, Tm>> = if book is .Some(b) { [kvasir.persist.Saved.new(STORE, "shop/$name", b, Till { out: Outbox.new(most) }, .{ whole_after: 20 })] } else { [] }
+    Seller { bank, post: Post.new(POST, name, posting), mem: Till { out: Outbox.new(most) }, saved: move saved }
+}
+fn bank_new(name: str, book: Option<kvasir.actor.Ref<kvasir.persist.Call<Tm>>>) -> Clerk {
+    let saved: Vec<kvasir.persist.Saved<Vault, VaultEvent, Done, Tm>> = if book is .Some(b) { [kvasir.persist.Saved.new(STORE, "bank/$name", b, Vault { seen: Inbox.new() }, .{ whole_after: 20 })] } else { [] }
+    Clerk { desk: Desk.new(), mem: Vault { seen: Inbox.new() }, saved: move saved }
+}
+
+/// A rehearsal in which the test is the customer.
+struct Street { r: kvasir.actor.Rehearsal<People, Person, Tm, Tf>, book: Option<kvasir.actor.Ref<kvasir.persist.Call<Tm>>>, whole: Option<kvasir.actor.Ref<Tm>> }
+fn street(shelf: Option<kvasir.persist.Shelf> = .None, mailbox: u64 = 32) -> Street {
+    let r = kvasir.actor.Rehearsal.open<People, Person, Tm, Tf>(People {}, .{ max_actors: 40, mailbox: kvasir.actor.MailboxSize(mailbox) })
+    let book: Option<kvasir.actor.Ref<kvasir.persist.Call<Tm>>> = .None
+    let whole: Option<kvasir.actor.Ref<Tm>> = .None
+    if shelf is .Some(s) { let b: kvasir.actor.Ref<Tm> = r.start(Person.Book(kvasir.persist.Journal.memory(s))); book = .Some(b.narrow()); whole = .Some(b) }
+    Street { r: move r, book, whole }
+}
+fn Street.bank(t: Street, move b: Clerk) -> kvasir.actor.Ref<Tm> { t.r.start(Person.Bank(move b)) }
+fn Street.shop(t: Street, move s: Seller) -> kvasir.actor.Ref<Tm> { t.r.start(Person.Shop(move s)) }
+fn Street.say(t: Street, to: kvasir.actor.Ref<Tm>, move m: Tm) { assert t.r.me().tell(to, move m).is_ok() }
+/// Everything happens, with all waiting that is necessary, for a day at most.
+fn Street.run(t: Street) { t.r.settle(); let end = t.r.now() + 86_400_000_000_000; while t.r.now() < end && t.r.tick() { t.r.settle() } }
+fn Street.crash(move t: Street) -> kvasir.persist.Shelf {
+    let out = kvasir.persist.Shelf.new()
+    for s in t.r.picture().states() { if s is .Book(j) { out = j.shelf() } }
+    t.r.close()
+    out
+}
+fn Street.vault(t: Street, b: kvasir.actor.Ref<Tm>) -> Vec<u64> { let p = t.r.picture(); if p.of(b.id()) is .Some(s) { if s.state is .Some(.Bank(x)) { return x.state().got.clone() } }; [] }
+fn Street.clerk(t: Street, b: kvasir.actor.Ref<Tm>) -> Clerk { let p = t.r.picture(); if p.of(b.id()) is .Some(s) { if s.state is .Some(.Bank(x)) { return x.clone() } }; bank_new("nobody", .None) }
+fn Street.till(t: Street, b: kvasir.actor.Ref<Tm>) -> Till { let p = t.r.picture(); if p.of(b.id()) is .Some(s) { if s.state is .Some(.Shop(x)) { let s = x.state(); return Till { paid: s.paid, back: s.back.clone(), out: s.out.clone() } } }; Till { out: Outbox.new() } }
+fn Street.ended(t: Street, b: kvasir.actor.Ref<Tm>) -> Option<Tf> { while move t.r.next() is .Some(e) { if e is .ChildEnded { child, exit: .Failed(f) } && child == b.id() { return .Some(f) } }; .None }
+fn upto(n: u64) -> Vec<u64> { let out: Vec<u64> = []; for i in 1..n + 1 { out.push(i) }; out }

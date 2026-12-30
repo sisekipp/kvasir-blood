@@ -1,0 +1,84 @@
+namespace kvasir.delivery
+
+/// The messages of one sender for one receiver, until the receiver is finished with them. It is a part
+/// of the state of the sender. If that is stored, `put` belongs into `Remembers.apply`.
+@derive(Eq, Hash, Show, std.Json)
+pub struct Outbox<T> {
+    /// 0 until there is one.
+    priv term: u64,
+    /// The number of the oldest message.
+    priv first: u64,
+    /// A queue in two parts: the older ones with the oldest last, and the newer ones.
+    priv old: Vec<T>,
+    priv new: Vec<T>,
+    priv back: Vec<Returned<T>>,
+    priv most: u64,
+}
+
+/// A message that the receiver has refused.
+@derive(Eq, Hash, Show, std.Json)
+pub struct Returned<T> { pub msg: T, pub why: str }
+
+/// What a sender has to remember besides its messages. It comes from `Post.step` and goes to
+/// `Outbox.note`, through an event if the sender stores its state.
+@derive(Eq, Hash, Show, std.Json)
+pub struct Step { priv what: Stride }
+@derive(Eq, Hash, Show, std.Json)
+priv enum Stride { Began { term: u64 }, Finished { upto: u64, refused: Vec<Refusal> } }
+
+/// Everything in an outbox up to some moment. Once it is stored, it goes to `Post.safe`.
+@derive(Copy, Eq, Hash, Show)
+pub struct Mark { priv term: u64, priv upto: u64, priv first: u64 }
+
+/// Room for `most` messages.
+pub fn Outbox.new<T>(most: u64 = 1000) -> Outbox<T> { Outbox { term: 0, first: 1, old: [], new: [], back: [], most } }
+
+/// Adds a message. Ask `has_room` before that, where something can still be refused.
+pub fn Outbox.put<T: std.Storable>(mut o: Outbox<T>, move msg: T) { o.new.push(move msg) }
+
+/// How many messages are not finished, or came back and wait for `take_returned`.
+pub fn Outbox.kept<T>(o: Outbox<T>) -> u64 { o.waiting() + o.back.len() }
+fn Outbox.waiting<T>(o: Outbox<T>) -> u64 { o.old.len() + o.new.len() }
+pub fn Outbox.room<T>(o: Outbox<T>) -> u64 { o.most.saturating_sub(o.kept()) }
+pub fn Outbox.has_room<T>(o: Outbox<T>) -> bool { o.room() > 0 }
+/// The number of the newest message.
+fn Outbox.last<T>(o: Outbox<T>) -> u64 { o.first + o.waiting() - 1 }
+
+/// The unfinished messages, the oldest first, for whoever wants to report them.
+pub fn Outbox.unfinished<T: std.Clone + std.Storable>(o: Outbox<T>) -> Vec<T> { o.some(o.first, o.waiting()) }
+/// `n` messages, beginning with this number.
+fn Outbox.some<T: std.Clone + std.Storable>(o: Outbox<T>, from: u64, n: u64) -> Vec<T> {
+    let out: Vec<T> = Vec.with_capacity(n)
+    for i in from - o.first..from - o.first + n {
+        if i < o.old.len() { out.push(o.old[o.old.len() - 1 - i].clone()) } else { out.push(o.new[i - o.old.len()].clone()) }
+    }
+    out
+}
+
+/// The oldest message that came back, without taking it.
+pub fn Outbox.returned<T>(o: Outbox<T>) -> Option<view Returned<T>> from { o } { if o.back.len() > 0 { .Some(o.back[0]) } else { .None } }
+/// Takes the oldest message that came back. If the state is stored, this belongs into
+/// `Remembers.apply`, for example together with giving back the money.
+pub fn Outbox.take_returned<T: std.Storable>(mut o: Outbox<T>) -> Option<Returned<T>> { if o.back.len() == 0 { .None } else { (try o.back.remove(0)).ok() } }
+
+/// Everything that is in it now.
+pub fn Outbox.mark<T>(o: Outbox<T>) -> Mark { Mark { term: o.term, upto: o.last(), first: o.first } }
+
+/// Remembers a step. If the state is stored, this belongs into `Remembers.apply`.
+pub fn Outbox.note<T: std.Storable>(mut o: Outbox<T>, move s: Step) {
+    let Step { what } = move s
+    match move what {
+        .Began { term } => o.term = term
+        .Finished { upto, refused } => {
+            let why = move refused
+            while o.first <= upto && o.waiting() > 0 {
+                if o.old.len() == 0 { std.mem.swap(mut o.old, mut o.new); o.old.reverse() }
+                let one: Option<T> = (try o.old.pop()).ok()
+                let reason: Option<str> = .None
+                for r in why { if r.number == o.first { reason = .Some(r.why.clone()) } }
+                if move one is .Some(msg) { if move reason is .Some(w) { o.back.push(Returned { msg: move msg, why: move w }) } }
+                o.first += 1
+            }
+        }
+    }
+}
