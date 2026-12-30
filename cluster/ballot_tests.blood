@@ -3,9 +3,9 @@
 namespace kvasir.cluster
 
 struct Voter { ballot: Option<Ballot> = .None, disk: Option<Vec<u8>> = .None, seat: u64 = 0, side: u64 = 0 }
-struct Letter { from: u64, to: u64, body: Vec<u8> }
+struct Mailed { from: u64, to: u64, body: Vec<u8> }
 struct Senate {
-    all: Vec<Voter>, letters: Vec<Letter> = [], life: u64 = 0,
+    all: Vec<Voter>, letters: Vec<Mailed> = [], life: u64 = 0,
     /// What was applied at each place, and who has led in each term.
     pages: std.Map<u64, Vec<u8>> = std.Map.new(), leaders: std.Map<u64, u64> = std.Map.new(),
     /// Questions of a leader: who, which, and how far anybody was at that moment.
@@ -38,7 +38,7 @@ fn Senate.settle(mut t: Senate, i: u64, move b: Ballot, cut: u64 = 9) {
     if cut == 0 && out.dirty { t.count.torn += 1; t.all[i].ballot = .None; return }
     if out.dirty { t.all[i].disk = .Some(b.write()) }
     if cut == 1 && out.dirty { t.count.torn += 1; t.all[i].ballot = .None; return }
-    for (to, body) in out.letters { if t.letters.len() < 300 { t.letters.push(Letter { from: mine, to, body: body.clone() }) } }
+    for (to, body) in out.letters { if t.letters.len() < 300 { t.letters.push(Mailed { from: mine, to, body: body.clone() }) } }
     if b.applied() > was {
         t.highest = std.num.max(t.highest, b.applied())
         let page = b.page()
@@ -132,7 +132,7 @@ fn course3(n: u64, seed: u64, mut tape: std.Tape, mut total: Tally) -> Option<st
                 let k = if tape.pick(4) == 0 { tape.pick(t.letters.len()) } else { 0 }
                 let cut = if tape.pick(60) == 0 { tape.pick(2) } else { 9 }
                 t.deliver(k, cut)
-                if k == 0 { let rest: Vec<Letter> = []; for z in 1..t.letters.len() { rest.push(t.letters[z].clone()) }; t.letters = move rest } else { t.drop_letter(k) }
+                if k == 0 { let rest: Vec<Mailed> = []; for z in 1..t.letters.len() { rest.push(t.letters[z].clone()) }; t.letters = move rest } else { t.drop_letter(k) }
             }
         }
         if t.wrong is .Some(x) { return .Some(x.clone()) }

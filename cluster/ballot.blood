@@ -51,14 +51,19 @@ fn start(seat: u64, move store: pact.MemoryStorage, voters: pact.pb.ConfState, s
     let applied = pact.Storage.first_index(store) - 1
     let config = pact.Config { id: seat, election_tick: PATIENCE, heartbeat_tick: 1, applied, max_size_per_msg: LONGEST, max_inflight_msgs: 16, check_quorum: true, pre_vote: true, step_down_on_removal: true, disable_proposal_forwarding: true, seed }
     // It only refuses settings that make no sense.
-    loop { match try pact.RawNode.new(config, store.clone()) { .Ok(node) => return Ballot { node: move node, voters: voters.clone() }, .Err(_) => assert false } }
+    loop { match try pact.RawNode.new(config, store.clone()) { .Ok(node) => {
+        let b = Ballot { node: move node, voters: voters.clone() }
+        // Nobody else can lead, so there is nothing to wait for.
+        if voters.voters == [seat] && voters.voters_outgoing.len() == 0 { let _ = (try b.node.campaign()).is_ok() }
+        return b
+    }, .Err(_) => assert false } }
 }
 
 /// Everything that this voter must not forget.
 pub fn Ballot.write(b: Ballot) -> Vec<u8> {
     let store = b.node.raft.raft_log.storage
     let snap = (try pact.Storage.snapshot(store)).ok() ?? pact.pb.Snapshot {}
-    let kept = kvasir.cluster.words.Kept { seat: b.node.raft.id, snapshot: snap.encode(), promise: store.hard_state().encode() }
+    let kept = Kept { seat: b.node.raft.id, snapshot: snap.encode(), promise: store.hard_state().encode() }
     for e in b.entries() { kept.entries.push(e.encode()) }
     kept.encode()
 }
@@ -72,7 +77,7 @@ fn Ballot.entries(b: Ballot) -> Vec<pact.pb.Entry> {
 /// `None` if this was not written by `write`.
 pub fn Ballot.read(bytes: [u8], seed: u64) -> Option<Ballot> {
     let standard = proto.Options.standard()
-    let kept = (try kvasir.cluster.words.Kept.decode(bytes, standard)).ok()?
+    let kept = (try Kept.decode(bytes, standard)).ok()?
     let snap = (try pact.pb.Snapshot.decode(kept.snapshot.view_of(), standard)).ok()?
     let promise = (try pact.pb.HardState.decode(kept.promise.view_of(), standard)).ok()?
     if kept.seat == 0 || kept.seat >= HIGHEST || (!snap.is_empty() && !is_fine(snap)) { return .None }

@@ -1,0 +1,82 @@
+/// The page that the cluster agrees on: who belongs to it, who votes, and who owns which slot.
+namespace kvasir.cluster
+
+impl std.Hash for Page { fn hash(p: Self) -> u64 { p.encode().hash() } }
+impl std.Hash for Asking { fn hash(p: Self) -> u64 { p.encode().hash() } }
+impl std.Hash for Held { fn hash(p: Self) -> u64 { p.slot.wrapping_mul(0x9E3779B97F4A7C15) ^ p.term } }
+
+/// Nobody has a cluster with more, because every two nodes have a link.
+const MOST_MEMBERS: u64 = 256
+
+/// The member with this start.
+pub fn Page.member(p: Page, run: u64) -> Option<Member> { for m in p.members { if m.run == run { return .Some(m.clone()) } }; .None }
+pub fn Page.named(p: Page, name: str) -> Option<Member> { for m in p.members { if m.name == name { return .Some(m.clone()) } }; .None }
+/// The number of the voter with this name, for letters. The one that was replaced last counts as well.
+fn Page.seat_of(p: Page, name: str) -> Option<u64> {
+    for s in p.seats { if s.name == name { return .Some(s.number) } }
+    for s in p.before { if s.name == name { return .Some(s.number) } }
+    .None
+}
+fn Page.name_of(p: Page, seat: u64) -> Option<str> {
+    for s in p.seats { if s.number == seat { return .Some(s.name.clone()) } }
+    for s in p.before { if s.number == seat { return .Some(s.name.clone()) } }
+    .None
+}
+/// Whether this can be a page at all. It comes from a node that knows the key, so this finds mistakes.
+fn Page.is_fine(p: Page) -> bool {
+    if p.number == 0 || p.cluster == 0 || p.lease == 0 || p.slots.len() == 0 || p.members.len() > MOST_MEMBERS || p.seats.len() == 0 { return false }
+    for i in 0..p.members.len() { for k in 0..i { if p.members[i].name == p.members[k].name || p.members[i].run == p.members[k].run { return false } } }
+    true
+}
+
+/// Spreads the slots. Each owner keeps what it has, up to its share, and the rest goes to those that have
+/// least. So the numbers differ by one at most, and no more slots move than necessary.
+fn Page.spread(mut p: Page) {
+    let owners: Vec<u64> = []
+    for m in p.members { if m.owns && !m.leaves { owners.push(m.run) } }
+    let place: std.Map<u64, u64> = std.Map.new()
+    for i in 0..owners.len() { let _ = place.replace(owners[i], i) }
+    // Who has each slot when everything has moved that is moving.
+    let now: Vec<u64> = []
+    for s in p.slots { now.push(if s.next != 0 && place.contains(s.next) { s.next } else { s.owner }) }
+    let new = shares(now, owners, place)
+    for i in 0..p.slots.len() {
+        let s = p.slots[i].clone()
+        if s.owner == 0 {
+            if new[i] != 0 { s.owner = new[i]; s.term += 1 }
+            s.next = 0
+        } else { s.next = if new[i] == s.owner { 0 } else { new[i] } }
+        p.slots[i] = move s
+    }
+}
+fn shares(now: Vec<u64>, owners: Vec<u64>, place: std.Map<u64, u64>) -> Vec<u64> {
+    let new: Vec<u64> = []
+    for _ in 0..now.len() { new.push(0) }
+    let n = owners.len()
+    if n == 0 { return new }
+    let has: Vec<u64> = []
+    for _ in 0..n { has.push(0) }
+    for o in now { if place.lookup(o) is .Some(i) { has[i] += 1 } }
+    // Those that have most get one more, if it does not come out even.
+    let quota: Vec<u64> = []
+    for _ in 0..n { quota.push(now.len() / n) }
+    for _ in 0..now.len() % n {
+        let best = n
+        for i in 0..n { if quota[i] == now.len() / n && (best == n || has[i] > has[best]) { best = i } }
+        quota[best] += 1
+    }
+    let got: Vec<u64> = []
+    for _ in 0..n { got.push(0) }
+    for s in 0..now.len() { if place.lookup(now[s]) is .Some(i) { if got[i] < quota[i] { new[s] = now[s]; got[i] += 1 } } }
+    // The rest goes round, so that a new node gets slots from everybody.
+    let i: u64 = 0
+    for s in 0..now.len() { if new[s] == 0 {
+        while got[i] >= quota[i] { i = (i + 1) % n }
+        new[s] = owners[i]
+        got[i] += 1
+        i = (i + 1) % n
+    } }
+    new
+}
+/// How many slots this one owns.
+pub fn Page.owned(p: Page, run: u64) -> u64 { let n: u64 = 0; for s in p.slots { if s.owner == run { n += 1 } }; n }

@@ -1,7 +1,116 @@
 // What the nodes of a cluster say to each other and write down. `remote_gen` makes `words_proto.blood`
 // from it.
 syntax = "proto3";
-package kvasir.cluster.words;
+package kvasir.cluster;
+
+// What the cluster has agreed on.
+message Page {
+  // Grows by one with each change.
+  uint64 number = 1;
+  // Tells this cluster from every other one.
+  fixed64 cluster = 2;
+  // How long a lease holds, in milliseconds.
+  uint64 lease = 3;
+  // The last number that was given to a voter. None is ever given twice.
+  uint64 seats_given = 4;
+  repeated Member members = 5;
+  repeated Seat seats = 6;
+  repeated Slot slots = 7;
+  // The voter that was replaced last. It still has a say until the replacement is complete.
+  repeated Seat before = 8;
+}
+message Member {
+  string name = 1;
+  // This start of the program. A node that has lost its lease gets a new one.
+  fixed64 run = 2;
+  // Which start of this notebook it is. So a later one is known to be later.
+  uint64 start = 8;
+  string at = 3;
+  // The mark of its notebook. A new notebook has a new one.
+  fixed64 disk = 4;
+  bool can_vote = 5;
+  bool owns = 6;
+  bool leaves = 7;
+}
+// The place of a voter. It stays when the member is away.
+message Seat {
+  uint64 number = 1;
+  string name = 2;
+  fixed64 disk = 3;
+}
+// Owners are the runs of members, and 0 is nobody.
+message Slot {
+  uint64 term = 1;
+  fixed64 owner = 2;
+  // Who gets it when the owner has given it up.
+  fixed64 next = 3;
+}
+
+message Letter {
+  // 0 if the sender knows of none.
+  fixed64 cluster = 1;
+  oneof what {
+    Hello hello = 2;
+    bytes ballot = 3;
+    Asking asking = 4;
+    Answer answer = 5;
+    Page page = 6;
+  }
+}
+// A founder that knows of no cluster says this to all others.
+message Hello {
+  repeated string founders = 1;
+  uint64 slots = 2;
+  uint64 lease = 3;
+  fixed64 disk = 4;
+  // The disks of all founders in their order, as far as it knows them.
+  repeated fixed64 seen = 5;
+}
+// A node wants to become a member, or stay one.
+message Asking {
+  Member who = 1;
+  uint64 count = 2;
+  // The page that it has.
+  uint64 page = 3;
+  uint64 slots = 4;
+  // The slots that it has given up.
+  repeated Held given = 5;
+  // Slots for which the store knows a greater term.
+  repeated Held higher = 6;
+  // The voter that has passed this on.
+  string via = 7;
+}
+message Held {
+  uint64 slot = 1;
+  uint64 term = 2;
+}
+message Answer {
+  string to = 1;
+  fixed64 run = 2;
+  uint64 count = 3;
+  Verdict verdict = 4;
+  string leader = 5;
+  // Only if the asker has an older one.
+  Page page = 6;
+}
+enum Verdict {
+  WAIT = 0;
+  HOLDS = 1;
+  NAME_TAKEN = 2;
+  OTHER_SLOTS = 3;
+}
+
+// What a node writes down.
+message Note {
+  fixed64 disk = 1;
+  // Empty if it does not vote.
+  bytes ballot = 2;
+  // How often a node has begun with this notebook.
+  uint64 starts = 3;
+  // The last page of a node that does not vote. Whoever has one never founds another cluster, and knows
+  // whom to ask.
+  Page page = 4;
+}
 
 // What a voter must not forget, as the library for Raft writes it.
 message Kept {
