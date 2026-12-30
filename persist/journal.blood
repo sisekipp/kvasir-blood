@@ -66,7 +66,8 @@ pub struct Journal<M> {
     priv waits: Vec<kvasir.actor.Reply<Told<M>>>,
     /// Counts the batches.
     priv batch: u64,
-    priv marked: bool,
+    /// How many waited when it last sent itself a mark, and 0 without one.
+    priv marked: u64,
     priv broken: Option<StoreError>,
     /// The data, if it is not in a `Store`.
     priv shelf: Option<Shelf>,
@@ -99,7 +100,7 @@ impl std.Show for Owners { fn show(o: Self, mut out: str) { o.sorted().show(mut 
 
 /// A journal that keeps everything in the `Store` that the program provides.
 pub fn Journal.new<M>() -> Journal<M> {
-    Journal { open: false, life: 0, terms: 0, owners: Owners { all: std.Map.new() }, changes: [], bytes: 0, waits: [], batch: 1, marked: false, broken: .None, shelf: .None, fault: .None }
+    Journal { open: false, life: 0, terms: 0, owners: Owners { all: std.Map.new() }, changes: [], bytes: 0, waits: [], batch: 1, marked: 0, broken: .None, shelf: .None, fault: .None }
 }
 
 /// A journal that has its data in its own state, for tests. It does not use the `Store`. Unlike a
@@ -126,7 +127,12 @@ pub fn Journal.called<A: ?Discard + std.Portable + std.Storable, M: std.Portable
     if !j.open { let _ = j.flow() }
     let Call { what, reply } = move m
     match move what {
-        .Mark => { j.marked = false; j.commit(c) }
+        // As long as others arrive, it pays to wait for them: they would need a batch of their own.
+        .Mark => {
+            let before = j.marked
+            j.marked = 0
+            if j.waits.len() > before { j.mark(c) } else { j.commit(c) }
+        }
         .Read { name, term, from } => {
             let a = j.page(name, term, from, c)
             if reply is .Some(r) { let _ = c.answer(r, Told<M> { what: move a }) }
@@ -137,12 +143,16 @@ pub fn Journal.called<A: ?Discard + std.Portable + std.Storable, M: std.Portable
             if !j.take(move p) { let _ = c.answer(r, Told<M> { what: .Taken }); return }
             j.waits.push(r)
             if j.changes.len() >= MANY || j.bytes >= HEAVY { j.commit(c) }
-            else if !j.marked {
-                // With a full mailbox there is enough for a batch.
-                if c.tell(c.self_ref(), Call<M> { what: .Mark, reply: .None }).is_ok() { j.marked = true } else { j.commit(c) }
-            }
+            else if j.marked == 0 { j.mark(c) }
         }
     }
+}
+/// Comes back when everything that is in the mailbox now has been read.
+priv fn Journal.mark<A: ?Discard + std.Portable + std.Storable, M: std.Portable + std.Storable + Messages, F: std.Portable + std.Storable>(
+    mut j: Journal<M>, c: kvasir.actor.Context<A, M, F>,
+) needs { Store } {
+    // With a full mailbox there is enough for a batch.
+    if c.tell(c.self_ref(), Call<M> { what: .Mark, reply: .None }).is_ok() { j.marked = j.waits.len() } else { j.commit(c) }
 }
 
 /// Call it at the end of every event, also of `Started`. After a failure the journal has to be

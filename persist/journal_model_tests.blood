@@ -33,7 +33,7 @@ fn members(sum: u16) -> u8 { let m: u8 = 0; for e: u8 in 0..8 { if (sum >> (2 * 
 @derive(Copy, Eq, Hash, Show) struct Title { who: u8 = 9, last: u8 = 0, next: bool = false }
 @derive(Eq, Hash, Show) struct Office {
     a: Party, b: Party,
-    open: bool = false, marked: bool = false,
+    open: bool = false, marked: u8 = 0,
     mail: Vec<Letter> = [],
     titles: Vec<Title> = [Title {}, Title {}],
     /// The next batch and who waits for it.
@@ -175,7 +175,7 @@ fn commit(m: Plan, mut o: Office, end: End) -> bool {
     end == End.Good
 }
 /// The journal begins again. It still knows the owners.
-fn trip(o: Office) -> Office { Office { open: false, marked: false, waits: [], batch: [], ..o.clone() } }
+fn trip(o: Office) -> Office { Office { open: false, marked: 0, waits: [], batch: [], ..o.clone() } }
 
 /// One event of the journal. `None` if it stores nothing, but `end` is a failure.
 fn run(m: Plan, o: Office, end: End) -> Option<Office> {
@@ -194,7 +194,12 @@ fn run(m: Plan, o: Office, end: End) -> Option<Office> {
     let good = true
     let stores = false
     match letter {
-        .Mark => { x.marked = false; stores = x.waits.len() > 0; good = commit(m, mut x, end) }
+        .Mark => {
+            let before = x.marked.to_u64()
+            x.marked = 0
+            if x.waits.len() > before && x.mail.len() < m.room { x.mail.push(.Mark); x.marked = x.waits.len().to_u8() }
+            else { stores = x.waits.len() > 0; good = commit(m, mut x, end) }
+        }
         .Read { who, live } => {
             let n = x.party(who).name.to_u64()
             if x.titles[n].next && m.sin != Sin.ReadsEarly { stores = x.waits.len() > 0; good = commit(m, mut x, end) }
@@ -210,8 +215,8 @@ fn run(m: Plan, o: Office, end: End) -> Option<Office> {
                 x.titles[n] = Title { who: t.who, last: pack.last, next: true }
                 x.batch.push((n.to_u8(), pack.clone()))
                 if m.sin == Sin.Hasty { say(mut x, who, live, .Kept); x.waits.push((who, false)) } else { x.waits.push((who, live)) }
-                if !x.marked && m.sin != Sin.NoMark {
-                    if x.mail.len() < m.room { x.mail.push(.Mark); x.marked = true } else { stores = true; good = commit(m, mut x, end) }
+                if x.marked == 0 && m.sin != Sin.NoMark {
+                    if x.mail.len() < m.room { x.mail.push(.Mark); x.marked = x.waits.len().to_u8() } else { stores = true; good = commit(m, mut x, end) }
                 }
             }
         }

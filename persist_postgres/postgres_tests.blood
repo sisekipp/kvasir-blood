@@ -26,7 +26,7 @@ fn order(url: str, what: str) -> str needs { std.sys.Net, std.sys.Dns, std.sys.P
 }
 
 test "postgres: keeps every promise" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
     let .Some(url) = place("promises") else { return }
     let wrong = provide { Postgres(url) } { kvasir.persist.check_store(1) }
     if wrong is .Some(x) { std.test.fail_msg(x) }
@@ -34,7 +34,7 @@ test "postgres: keeps every promise" {
 }
 
 test "postgres: several lives, and a connection that is cut off" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
     let .Some(url) = place("lives") else { return }
     let tape = std.tape.fresh(3)
     let t = kvasir.persist.Trial.new()
@@ -54,7 +54,7 @@ test "postgres: several lives, and a connection that is cut off" {
 }
 
 test "postgres: a second program is refused, and the first one goes on" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
     let .Some(url) = place("second") else { return }
     provide { Postgres(url) } {
         kvasir.persist.Store.reopen()?
@@ -67,7 +67,7 @@ test "postgres: a second program is refused, and the first one goes on" {
 }
 
 test "postgres: a batch that fails in the middle leaves nothing" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
     let .Some(url) = place("middle") else { return }
     provide { Postgres(url) } {
         kvasir.persist.Store.reopen()?
@@ -78,5 +78,26 @@ test "postgres: a batch that fails in the middle leaves nothing" {
         kvasir.persist.Store.reopen()?
         assert kvasir.persist.Store.read("a", 0, 9)?.len() == 1 && kvasir.persist.Store.read("b", 0, 9)?.len() == 0
     }
+    }
+}
+
+test "postgres: a server that does not answer is given up" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(url) = place("silent") else { return }
+        provide { Hasty(url) } {
+            let one: kvasir.persist.Change = .Put { name: "a", record: kvasir.persist.Record { number: 1, whole: false, body: "1" } }
+            kvasir.persist.Store.reopen()?
+            let c = pg.Config.from_url(url)?
+            let other = pg.connect(c)?
+            let _ = try other.simple_query("BEGIN; LOCK TABLE kvasir_record")
+            let from = std.sys.Clock.now()
+            assert (try kvasir.persist.Store.append([one.clone()])) == .Err(.Failed)
+            assert std.sys.Clock.now() - from < 10_000_000_000
+            pg.Conn.close(move other)
+            // The outcome was unknown. Whatever it is, it does not change any more once the store is open.
+            for _ in 0..100 { if (try kvasir.persist.Store.reopen()).is_ok() { break }; std.sys.Clock.sleep(std.time.millis(20)) }
+            if kvasir.persist.Store.read("a", 0, 9)?.len() == 0 { kvasir.persist.Store.append([one])? }
+            assert kvasir.persist.Store.read("a", 0, 9)?.len() == 1
+        }
     }
 }

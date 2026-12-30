@@ -6,21 +6,50 @@ namespace kvasir.persist.postgres
 ///
 /// It connects when the journal starts, so a problem is a failure of the journal. A lost connection
 /// is one as well, and starting the journal again connects again.
-pub layer Postgres(url: str): kvasir.persist.Store needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+///
+/// Anything that takes longer than 30 seconds has failed.
+pub layer Postgres(url: str): kvasir.persist.Store needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
     let line: std.sync.Mutex<Line> = line_new(url)
     defer line_drop(move line)
-    fn append(changes: [kvasir.persist.Change]) fails { kvasir.persist.StoreError } { if !line.with({ mut l => l.append(changes) }) { fail kvasir.persist.StoreError.Failed } }
-    fn read(name: str, from: u64, most: u64) -> Vec<kvasir.persist.Record> fails { kvasir.persist.StoreError } {
-        match move line.with({ mut l => l.read(name, from, most) }) { .Ok(v) => move v, .Err(e) => fail e }
+    fn append(changes: [kvasir.persist.Change]) fails { kvasir.persist.StoreError } {
+        let done: Option<bool> = try { with_timeout(PATIENCE) { line.with({ mut l => l.append(changes) }) } }
+        if done != .Some(true) { fail kvasir.persist.StoreError.Failed }
     }
-    fn reopen() fails { kvasir.persist.StoreError } { if line.with({ mut l => l.reopen() }) is .Some(e) { fail e } }
+    fn read(name: str, from: u64, most: u64) -> Vec<kvasir.persist.Record> fails { kvasir.persist.StoreError } {
+        let got: Option<Option<Vec<kvasir.persist.Record>>> = try { with_timeout(PATIENCE) { line.with({ mut l => l.read(name, from, most) }) } }
+        if move got is .Some(.Some(v)) { move v } else { fail kvasir.persist.StoreError.Failed }
+    }
+    fn reopen() fails { kvasir.persist.StoreError } {
+        let wrong: Option<Option<kvasir.persist.StoreError>> = try { with_timeout(PATIENCE) { line.with({ mut l => l.reopen() }) } }
+        if (wrong ?? .Some(.Failed)) is .Some(e) { fail e }
+    }
+}
+/// The same with less patience, for tests.
+layer Hasty(url: str): kvasir.persist.Store needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    let line: std.sync.Mutex<Line> = line_new(url)
+    defer line_drop(move line)
+    fn append(changes: [kvasir.persist.Change]) fails { kvasir.persist.StoreError } {
+        let done: Option<bool> = try { with_timeout(std.time.millis(300)) { line.with({ mut l => l.append(changes) }) } }
+        if done != .Some(true) { fail kvasir.persist.StoreError.Failed }
+    }
+    fn read(name: str, from: u64, most: u64) -> Vec<kvasir.persist.Record> fails { kvasir.persist.StoreError } {
+        let got: Option<Option<Vec<kvasir.persist.Record>>> = try { with_timeout(std.time.millis(300)) { line.with({ mut l => l.read(name, from, most) }) } }
+        if move got is .Some(.Some(v)) { move v } else { fail kvasir.persist.StoreError.Failed }
+    }
+    fn reopen() fails { kvasir.persist.StoreError } {
+        let wrong: Option<Option<kvasir.persist.StoreError>> = try { with_timeout(std.time.seconds(5)) { line.with({ mut l => l.reopen() }) } }
+        if (wrong ?? .Some(.Failed)) is .Some(e) { fail e }
+    }
 }
 
-/// The lock ends with the connection. A commit waits until it is safe, whatever the server's own
-/// setting is, unless it is stricter.
+/// The lock ends with the connection, and the server notices a dead connection within two minutes.
+/// A commit waits until it is safe on the server's disk, also if the server's own setting is less.
 priv const LOCK: str = "SELECT pg_try_advisory_lock(1802924915, hashtext(current_schema()))"
-priv const SETUP: str = "SET client_min_messages = warning; SET standard_conforming_strings = on; SELECT set_config('synchronous_commit', CASE WHEN current_setting('synchronous_commit') = 'off' THEN 'on' ELSE current_setting('synchronous_commit') END, false); CREATE TABLE IF NOT EXISTS kvasir_record(name text COLLATE \"C\" NOT NULL, number bigint NOT NULL, whole boolean NOT NULL, body text NOT NULL, PRIMARY KEY(name, number))"
+priv const SETUP: str = "SET client_min_messages = warning; SET tcp_keepalives_idle = 30; SET tcp_keepalives_interval = 10; SET tcp_keepalives_count = 6; SET tcp_user_timeout = 90000; SET standard_conforming_strings = on; SELECT set_config('synchronous_commit', CASE WHEN current_setting('synchronous_commit') = 'off' THEN 'on' ELSE current_setting('synchronous_commit') END, false); CREATE TABLE IF NOT EXISTS kvasir_record(name text COLLATE \"C\" NOT NULL, number bigint NOT NULL, whole boolean NOT NULL, body text NOT NULL, PRIMARY KEY(name, number))"
 
+/// How long a write or a read may take. Without a limit, a server that disappears without a word
+/// would hold up the journal for good.
+const PATIENCE: std.time.Duration = std.time.seconds(30)
 /// `None` before the first connection and after a failure.
 priv linear struct Line { url: str, now: Option<pg.Conn> }
 
@@ -110,17 +139,20 @@ priv fn escape(mut out: Vec<u8>, s: str) {
     out.push_bytes(b[from..])
 }
 
-priv fn Line.read(mut l: Line, name: str, from: u64, most: u64) -> Result<Vec<kvasir.persist.Record>, kvasir.persist.StoreError> from {} needs { std.sys.Net, std.sys.Poll } {
-    let .Some(x) = move l.change(.None) else { return .Err(.Failed) }
+priv fn Line.read(mut l: Line, name: str, from: u64, most: u64) -> Option<Vec<kvasir.persist.Record>> from {} needs { std.sys.Net, std.sys.Poll } {
+    let .Some(x) = move l.change(.None) else { return .None }
     let db = move x
     let got = try find(mut db, name, from, most)
     match move got {
-        .Err(_) => { hang_up(.Some(move db)); .Err(.Failed) }
-        .Ok(all) => { hang_up(l.change(.Some(move db))); .Ok(move all) }
+        .Ok(all) => { hang_up(l.change(.Some(move db))); .Some(move all) }
+        .Err(_) => { hang_up(.Some(move db)); .None }
     }
 }
+/// A parameter as text.
+priv fn word(s: str) -> pg.Param { pg.Param { oid: 0, binary: false, bytes: .Some(std.bytes.of_str(s).view_of().to_vec()) } }
 priv fn find(mut db: pg.Conn, name: str, from: u64, most: u64) -> Vec<kvasir.persist.Record> from {} needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
-    let all = db.simple_query("SELECT number, whole, body FROM kvasir_record WHERE name = ${pg.quote_literal(name)?} AND number >= ${std.num.min(from, std.i64.MAX.to_u64())} ORDER BY number LIMIT $most")?
+    let least = std.num.min(from, std.i64.MAX.to_u64())
+    let all: Vec<pg.QueryResult> = [db.query("SELECT number, whole, body FROM kvasir_record WHERE name = $$1::text AND number >= $$2::bigint ORDER BY number LIMIT $$3::bigint", [word(name), word("$least"), word("$most")], 1, .Auto)?]
     let out: Vec<kvasir.persist.Record> = []
     if all.len() == 0 { return out }
     for i in 0..all[all.len() - 1].rows.len() {

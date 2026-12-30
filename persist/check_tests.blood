@@ -57,7 +57,8 @@ test "check: failures alone are no reason" {
         let tape = std.tape.fresh(seed)
         let t = Trial.new()
         provide { Bad(.None) } { for _ in 0..8 { assert t.life(mut tape, 40) == .None } }
-        assert t.batches > 20 && t.lost > 0 && t.kept == 0
+        // A batch that changes nothing in the end counts as kept.
+        assert t.batches > 20 && t.lost > 0 && t.kept < t.lost
     }
 }
 

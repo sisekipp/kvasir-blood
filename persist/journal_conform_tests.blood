@@ -173,7 +173,7 @@ fn desk_look(d: Desk, guess: Office) -> Office {
             // It has failed, and forgets the rest when it begins again.
             let down = next_of(d, d.book.id()) == "its restart"
             x.open = j.open && !down
-            x.marked = j.marked && !down
+            x.marked = if down { 0 } else { j.marked.to_u8() }
             for n: u8 in 0..2 {
                 let t = x.titles[n.to_u64()]
                 let o = j.owners.all.lookup_str(name_of(n))

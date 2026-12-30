@@ -1,0 +1,12 @@
+Package {
+    name: "kvasir.persist.bench"
+    entry: "kvasir.persist.bench.main"
+    deps: [
+        Dep { name: "kvasir.actor", source: .Path { path: "../actor" }, caps: [] },
+        Dep { name: "kvasir.persist", source: .Path { path: "../persist" }, caps: [] },
+        Dep { name: "kvasir.persist.files", source: .Path { path: "../persist_files" }, caps: [.Fs] },
+        Dep { name: "kvasir.persist.sqlite", source: .Path { path: "../persist_sqlite" }, caps: [.Clock, .Fs, .Stdio] },
+        Dep { name: "kvasir.persist.postgres", source: .Path { path: "../persist_postgres" }, caps: [.Clock, .Fs, .Net, .Random] },
+    ]
+    caps: [.Clock, .Env, .Fs, .Net, .Random, .Scheduler, .Stdio]
+}
