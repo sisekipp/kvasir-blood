@@ -51,7 +51,7 @@ impl kvasir.persist.Remembers<Entry> for Account {
 }
 ```
 
-The actor holds a `Saved<Account, Entry, X>` in its state. It is the third pair of hands beside `Outlet` and `Inlet` of [streams](../../../stream/README.md), and is used the same way:
+The actor holds a `Saved<Account, Entry, X>` in its state. It is the third pair of hands beside `Outlet` and `Inlet` of [streams](../../../../stream/README.md), and is used the same way:
 
 | | |
 | --- | --- |

@@ -1,7 +1,7 @@
 # kvasir.persist
 
 Actors whose state survives the end of the program. This is the guide. The
-[design](../openspec/changes/persistence/design.md) explains why it is built this way. You should know
+[design](../openspec/changes/archive/2026-12-30-persistence/design.md) explains why it is built this way. You should know
 [actors](../actor/README.md) first.
 
 [State and events](#state-and-events) · [Messages](#messages) · [The handler](#the-handler) · [The journal](#the-journal) ·
