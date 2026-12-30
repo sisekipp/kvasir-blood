@@ -13,45 +13,80 @@ fn harm(mut tape: std.Tape) needs { std.sim.Disk } {
     std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: if kind == 1 { 1 + tape.pick(60_000) } else { 0 }, drop_dirty_on_sync_eio: tape.pick(2) == 0 })
     let _ = try std.sim.Disk.run(.Cut { at: if kind < 2 { 0 } else { 1 + tape.pick(150) }, before: tape.pick(2) == 0 })
 }
-/// The end of a life: the program ends, or it is killed, or the machine stops. True if there was a cut.
-fn over(mut tape: std.Tape) -> bool needs { std.sim.Disk } {
+/// The end of a life: the program ends, or it is killed, or the machine stops. Whether there was a
+/// cut, and whether the crash has left a hole in a log.
+fn over(mut tape: std.Tape) -> (bool, bool) needs { std.sim.Disk } {
     let hit = (try std.sim.Disk.run(.CutState)).ok() is .Some(.Cut { hit: true, .. })
     std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
     let _ = try std.sim.Disk.run(.Cut { at: 0, before: false })
-    if tape.pick(4) > 0 { std.sim.Disk.crash_from(mut tape) }
-    hit
+    if tape.pick(4) == 0 { return (hit, false) }
+    provide { std.sys.SimFs } {
+        let before = logs()
+        std.sim.Disk.crash_from(mut tape)
+        (hit, has_hole(before, logs()))
+    }
+}
+fn logs() -> Vec<(str, Vec<u8>)> needs { std.sys.Fs } {
+    let out: Vec<(str, Vec<u8>)> = []
+    let all: Vec<std.sys.DirEntry> = (try std.sys.Fs.list("db")).ok() ?? []
+    for e in all { if e.name.ends_with(".log") { match move try std.sys.Fs.read("db/${e.name}") { .Ok(b) => out.push((e.name.clone(), move b)), .Err(_) => {} } } }
+    out
+}
+/// The simulated disk may lose any part of what was not yet safe, also one in the middle. `kv` relies
+/// on a file system that never does this at the end of a file, and refuses such a log untouched.
+/// So this is the only reason why a store may not open after a crash.
+fn has_hole(before: Vec<(str, Vec<u8>)>, after: Vec<(str, Vec<u8>)>) -> bool {
+    for (name, old) in before { for (other, now) in after { if name == other {
+        let lost = false
+        for i in 0..std.num.min(old.len(), now.len()) {
+            if old[i] != now[i] { lost = true } else if lost && old[i] != 0 { return true }
+        }
+    } } }
+    false
+}
+
+struct Course { cuts: u64 = 0, holes: u64 = 0, hole: bool = false }
+/// After a life. True if there can be another one.
+fn Course.goes_on(mut c: Course, mut tape: std.Tape, wrong: Option<str>, l: u64) -> bool needs { std.sim.Disk, std.test.Asserts } {
+    if c.hole && wrong == .Some("opening: StoreError.Damaged") { c.holes += 1; c.hole = false; return false }
+    if wrong is .Some(x) { std.test.fail_msg("life $l: $x"); return false }
+    let (hit, hole) = over(mut tape)
+    if hit { c.cuts += 1 }
+    c.hole = hole
+    true
 }
 
 test "files: nothing is lost in any life" {
-    let (lost, kept, batches, cuts) = (0u64, 0u64, 0u64, 0u64)
+    let (lost, kept, batches) = (0u64, 0u64, 0u64)
+    let c = Course {}
     for seed in 0..150u64 {
         let tape = std.tape.fresh(seed)
         let t = kvasir.persist.Trial.new()
+        c.hole = false
         provide { std.sim.SimDisk } {
             for l in 0..6 {
                 harm(mut tape)
                 let wrong = provide { std.sys.SimFs } { provide { Busy("db") } { t.life(mut tape, 12) } }
-                if wrong is .Some(x) { std.test.fail_msg("seed $seed, life $l: $x") }
-                if over(mut tape) { cuts += 1 }
+                if !c.goes_on(mut tape, wrong, l) { break }
             }
         }
         lost += t.lost
         kept += t.kept
         batches += t.batches
     }
-    // Both ends of a batch without an answer have to occur.
-    if lost < 100 || kept < 10 || batches < 3000 || cuts < 200 { std.test.fail_msg("lost $lost kept $kept batches $batches cuts $cuts") }
+    // Both ends of a batch without an answer have to occur, and holes have to be rare.
+    if lost < 100 || kept < 10 || batches < 3000 || c.cuts < 200 || c.holes > 10 { std.test.fail_msg("lost $lost kept $kept batches $batches cuts ${c.cuts} holes ${c.holes}") }
 }
 
 /// For `--seeds` and `--fuzz`.
 test "files: one course" (seed: u64, mut tape: std.Tape) {
     let t = kvasir.persist.Trial.new()
+    let c = Course {}
     provide { std.sim.SimDisk } {
         for l in 0..6 {
             harm(mut tape)
             let wrong = provide { std.sys.SimFs } { provide { Busy("db") } { t.life(mut tape, 12) } }
-            if wrong is .Some(x) { std.test.fail_msg("life $l: $x") }
-            let _ = over(mut tape)
+            if !c.goes_on(mut tape, wrong, l) { break }
         }
     }
 }
