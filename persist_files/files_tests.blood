@@ -44,7 +44,7 @@ test "files: nothing is lost in any life" {
 }
 
 /// For `--seeds` and `--fuzz`.
-test "files: one course" (mut tape: std.Tape) {
+test "files: one course" (seed: u64, mut tape: std.Tape) {
     let t = kvasir.persist.Trial.new()
     provide { std.sim.SimDisk } {
         for l in 0..6 {
