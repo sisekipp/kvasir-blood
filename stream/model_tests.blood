@@ -1,0 +1,415 @@
+/// A stream as a model: one producer, two consumers that share it, and mailboxes that are too small.
+/// One step is one event of an actor or one message that it sends, because the others can do
+/// something in between. The question is whether every element arrives once and in order, whether
+/// the limit holds, and whether everybody learns how the stream ends, also if somebody fails, leaves
+/// or ends at the worst moment.
+namespace kvasir.stream
+
+/// What waits in a mailbox. `Room` and `Leave` are for the producer, the others for a consumer. A
+/// batch has the elements from `at` up to `to`, without `to`.
+@derive(Copy, Eq, Hash, Show) enum Post { Room(u8), Leave(u8), Items { at: u8, to: u8 }, End, Gone }
+/// Whether an actor waits for an event, is sending, or has ended.
+@derive(Copy, Eq, Hash, Show) enum Mood { Waits, Sends, Over }
+@derive(Copy, Eq, Hash, Show) enum Known { Never, Yes, Told, Gone }
+
+fn strangers() -> (Known, Known) { (Known.Never, Known.Never) }
+fn blind() -> (bool, bool) { (false, false) }
+
+/// What all three have in common.
+@derive(Eq, Hash, Show)
+struct Desk {
+    mood: Mood = Mood.Waits, mail: Vec<Post> = [],
+    start: bool = true,
+    /// Its parent wants it to end. It still finishes what it is doing.
+    stops: bool = false,
+    /// The timer: is set, and has rung. After a timer a message goes first.
+    timer: bool = false, rung: bool = false, yields: bool = false,
+    /// Whose end it is about to be told.
+    news: Vec<u8> = [],
+    /// Whether a mailbox was full since the last event.
+    full: bool = false,
+    /// A restart has ended its watches, but it does not know.
+    cut: bool = false,
+    /// How far it is with sending.
+    at: u8 = 0,
+}
+@derive(Eq, Hash, Show)
+struct Source { d: Desk, made: u8 = 0, sent: u8 = 0, turns: Vec<u8> = [], users: (Known, Known) = strangers(), sees: (bool, bool) = blind(), tried: u8 = 0 }
+@derive(Eq, Hash, Show)
+struct Drain { d: Desk, holds: Vec<Post> = [], empty: u8 = 0, state: Flow = Flow.Open, leaves: bool = false, mark: bool = false, sees: bool = false, last: u8 = 0 }
+@derive(Eq, Hash, Show)
+struct River { p: Source, a: Drain, b: Drain,
+    /// Elements that were taken, and those that went down with somebody.
+    taken: u8 = 0, sunk: u8 = 0,
+    /// How many more accidents there can be.
+    harm: u8 = 1, wrong: str = "" }
+
+/// Who does something: 0 is the producer, 1 and 2 are the consumers. `Fails` is an event whose
+/// handler fails after it has taken one element, so that the actor is started again.
+@derive(Copy, Eq, Hash, Show) enum Move { Turn(u8), Send(u8), Fails(u8), Leaves(u8), Stop(u8), Ring(u8), Time }
+@derive(Copy, Eq) enum Slip { None, DropsRefused, CopiesBasket, EndTooEarly, LostTooEarly, StoppedIsLost, Deaf, NoStart, KeepsWatch, IgnoresLeave }
+@derive(Copy) struct Bed {
+    slip: Slip = Slip.None, elements: u8 = 3, size: u8 = 2, 
+    /// The baskets of the first consumer. The second one has a single one.
+    window: u8 = 1, mailbox: u64 = 1, harm: u8 = 1,
+    /// A whole event with everything that it sends is one step, as in a rehearsal.
+    whole: bool = false,
+    unchecked: bool = false,
+}
+
+fn spring(m: Bed) -> River {
+    let one = Drain { d: Desk {}, empty: m.window }
+    River { p: Source { d: Desk {}, made: 0 }, a: one, b: Drain { d: Desk {}, empty: 1 }, harm: m.harm }
+}
+fn desk(mut r: River, who: u8, use: (mut Desk) -> ()) { match who { 0 => use(mut r.p.d), 1 => use(mut r.a.d), _ => use(mut r.b.d) } }
+fn desk_of(r: River, who: u8) -> Desk { match who { 0 => r.p.d.clone(), 1 => r.a.d.clone(), _ => r.b.d.clone() } }
+fn drain_of(r: River, who: u8) -> Drain { if who == 1 { r.a.clone() } else { r.b.clone() } }
+fn put_drain(mut r: River, who: u8, move d: Drain) { if who == 1 { r.a = move d } else { r.b = move d } }
+fn known(p: Source, who: u8) -> Known { if who == 1 { p.users.0 } else { p.users.1 } }
+fn put_known(mut p: Source, who: u8, k: Known) { if who == 1 { p.users.0 = k } else { p.users.1 = k } }
+fn bits(at: u8, to: u8) -> u8 { let n: u8 = 0; for i: u8 in at..to { n |= (1u32 << i.to_u32()).to_u8() }; n }
+fn sink_all(mut r: River, all: Vec<Post>) { for x in all { if x is .Items { at, to } { r.sunk |= bits(at, to) } } }
+
+@derive(Copy, Eq) enum Told { Yes, Full, Stopped }
+fn tell_to(m: Bed, mut r: River, who: u8, x: Post) -> Told {
+    let d = desk_of(r, who)
+    if d.mood == Mood.Over || d.stops { return .Stopped }
+    if d.mail.len() >= m.mailbox { return .Full }
+    desk(mut r, who) { mut d => d.mail.push(x) }
+    .Yes
+}
+
+/// The actor has ended, and those who watch it will be told.
+fn bury(mut r: River, who: u8) {
+    let d = desk_of(r, who)
+    desk(mut r, who) { mut d => d = Desk { mood: Mood.Over, start: false, stops: true } }
+    if who == 0 {
+        if r.a.sees && !r.a.d.cut && r.a.d.mood != Mood.Over { r.a.d.news.push(0) }
+        if r.b.sees && !r.b.d.cut && r.b.d.mood != Mood.Over { r.b.d.news.push(0) }
+        let left = r.p.made - r.p.sent
+        r.sunk |= bits(r.p.sent, r.p.sent + left)
+        r.p = Source { d: r.p.d.clone(), made: r.p.made, sent: r.p.sent, users: r.p.users }
+    } else {
+        sink_all(mut r, d.mail)
+        let x = drain_of(r, who)
+        sink_all(mut r, x.holds)
+        put_drain(mut r, who, Drain { d: desk_of(r, who), state: x.state, last: x.last })
+        if (if who == 1 { r.p.sees.0 } else { r.p.sees.1 }) && !r.p.d.cut && r.p.d.mood != Mood.Over { r.p.d.news.push(who) }
+    }
+}
+
+/// What the next event is. `None` if there is nothing.
+@derive(Copy, Eq) enum Happens { Nothing, Start, News(u8), Timer, Mail(Post) }
+fn next_event(mut d: Desk) -> Happens {
+    if d.start { d.start = false; return .Start }
+    if d.news.len() > 0 { return .News((try d.news.pop()).ok() ?? 0) }
+    if d.rung && !(d.yields && d.mail.len() > 0) { d.rung = false; d.yields = true; return .Timer }
+    if d.mail.len() > 0 { let x = (try d.mail.remove(0)).ok() ?? Post.End; if d.rung { d.yields = false }; return .Mail(x) }
+    .Nothing
+}
+
+fn hears_source(m: Bed, mut r: River, e: Happens) {
+    match e {
+        .News(who) => {
+            put_known(mut r.p, who, .Gone)
+            r.p.turns.retain { x => x != who }
+            // If one of its messages is still in the mailbox, it is watched once more.
+            if who == 1 { r.p.sees.0 = false } else { r.p.sees.1 = false }
+        }
+        .Mail(.Room(who)) => {
+            put_known(mut r.p, who, .Yes)
+            r.p.turns.push(who)
+        }
+        .Mail(.Leave(who)) => if m.slip != Slip.IgnoresLeave { put_known(mut r.p, who, .Gone); r.p.turns.retain { x => x != who } }
+        _ => {}
+    }
+}
+fn fill(m: Bed, mut p: Source) {
+    let room = m.size.to_u64() * std.num.max(1, p.turns.len())
+    while p.made < m.elements && (p.made - p.sent).to_u64() < room { p.made += 1 }
+}
+
+fn hears_drain(m: Bed, mut r: River, who: u8, e: Happens) {
+    let x = drain_of(r, who)
+    match e {
+        .News(_) => match m.slip { .Deaf => {}, .LostTooEarly => if x.state == Flow.Open { x.state = .Lost }, _ => if x.state == Flow.Open { x.mark = true } }
+        .Mail(b) => match b {
+            .Items { at, to } => if x.state == Flow.Open { x.holds.push(b) } else {
+                if x.state != Flow.Cancelled { r.wrong = "a batch after the end" }
+                r.sunk |= bits(at, to)
+            }
+            .End => if x.state == Flow.Open { x.state = .Done; x.empty = 0; x.mark = false }
+            .Gone => if x.state == Flow.Open { x.state = .Lost }
+            _ => {}
+        }
+        _ => {}
+    }
+    put_drain(mut r, who, move x)
+}
+/// Takes one element, or all.
+fn takes(m: Bed, mut r: River, who: u8, one: bool) {
+    let x = drain_of(r, who)
+    while x.holds.len() > 0 {
+        let .Items { at, to } = x.holds[0] else { break }
+        if at < x.last || (r.taken & bits(at, at + 1)) != 0 { r.wrong = "twice or in the wrong order" }
+        r.taken |= bits(at, at + 1)
+        x.last = at + 1
+        if at + 1 == to { let _ = try x.holds.remove(0); x.empty += if m.slip == Slip.CopiesBasket { 2 } else { 1 } } else { x.holds[0] = .Items { at: at + 1, to } }
+        if one { break }
+    }
+    if x.state != Flow.Open { x.empty = 0 }
+    put_drain(mut r, who, move x)
+}
+
+fn begin_sending(mut r: River, who: u8) { desk(mut r, who) { mut d => d.mood = .Sends; d.full = false; d.at = 0 }; if who == 0 { r.p.tried = 0 } }
+/// The end of an event: the timer, and whether the actor stops.
+fn rest(m: Bed, mut r: River, who: u8) {
+    desk(mut r, who) { mut d => d.mood = .Waits; if d.full { d.timer = true; d.rung = false }; d.full = false; d.at = 0 }
+    let over = if who == 0 {
+        r.p.tried = 0
+        let (a, b) = r.p.users
+        let open = a == Known.Never || b == Known.Never || a == Known.Yes || b == Known.Yes
+        !open
+    } else { false }
+    let _ = m
+    if over || desk_of(r, who).stops { bury(mut r, who) }
+}
+
+/// One message of the producer. The first step is to watch its consumers.
+fn send_source(m: Bed, mut r: River) {
+    if r.p.d.at == 0 {
+        for who: u8 in 1..3 {
+            let sees = if who == 1 { r.p.sees.0 } else { r.p.sees.1 }
+            if known(r.p, who) is .Yes | .Told && !sees {
+                if who == 1 { r.p.sees.0 = true } else { r.p.sees.1 = true }
+                if desk_of(r, who).mood == Mood.Over { r.p.d.news.push(who) }
+            }
+        }
+        r.p.d.at = 1
+        if !m.whole { return }
+    }
+    let i = (r.p.d.at - 1).to_u64()
+    if i < r.p.turns.len() && r.p.sent < r.p.made {
+        let who = r.p.turns[i]
+        let to = std.num.min(r.p.sent + m.size, r.p.made)
+        match tell_to(m, mut r, who, .Items { at: r.p.sent, to }) {
+            .Yes => { let _ = try r.p.turns.remove(i); r.p.sent = to }
+            .Full => { r.p.d.full = true; r.p.d.at += 1; if m.slip == Slip.DropsRefused { r.p.sent = to } }
+            .Stopped => { put_known(mut r.p, who, .Gone); r.p.turns.retain { x => x != who } }
+        }
+        return
+    }
+    let ended = r.p.made == m.elements
+    if ended && (r.p.sent == r.p.made || m.slip == Slip.EndTooEarly) {
+        r.p.turns.clear()
+        for who: u8 in 1..3 {
+            if known(r.p, who) == Known.Yes && (r.p.tried & bits(who, who + 1)) == 0 {
+                r.p.tried |= bits(who, who + 1)
+                if tell_to(m, mut r, who, .End) == Told.Full { r.p.d.full = true } else { put_known(mut r.p, who, .Told) }
+                return
+            }
+        }
+    }
+    rest(m, mut r, 0)
+}
+
+/// One message of a consumer.
+fn send_drain(m: Bed, mut r: River, who: u8) {
+    let x = drain_of(r, who)
+    if x.leaves {
+        match tell_to(m, mut r, 0, .Leave(who)) { .Full => { x.d.full = true; put_drain(mut r, who, move x); rest(m, mut r, who); return }, _ => {} }
+        x.leaves = false
+        put_drain(mut r, who, move x)
+        return
+    }
+    if x.state != Flow.Open { rest(m, mut r, who); return }
+    if x.d.at == 0 {
+        if !x.sees { x.sees = true; if r.p.d.mood == Mood.Over { x.d.news.push(0) } }
+        x.d.at = 1
+        put_drain(mut r, who, move x)
+        return
+    }
+    if x.d.at == 1 && x.empty > 0 {
+        match tell_to(m, mut r, 0, .Room(who)) {
+            .Yes => x.empty -= 1
+            .Full => { x.d.full = true; x.d.at = 2 }
+            .Stopped => { x.empty = 0; if m.slip == Slip.StoppedIsLost { x.mark = true } }
+        }
+        put_drain(mut r, who, move x)
+        return
+    }
+    if x.mark {
+        put_drain(mut r, who, x.clone())
+        let sent = tell_to(m, mut r, who, .Gone)
+        x = drain_of(r, who)
+        if sent == Told.Full { x.d.full = true } else { x.mark = false }
+        put_drain(mut r, who, move x)
+    }
+    rest(m, mut r, who)
+}
+
+/// The state goes on, but timers and watches have ended, and so has the news.
+fn again(m: Bed, mut r: River, who: u8) {
+    desk(mut r, who) { mut d => d.start = m.slip != Slip.NoStart; d.timer = false; d.rung = false; d.yields = false; d.news.clear(); d.mood = .Waits }
+    if m.slip == Slip.KeepsWatch { desk(mut r, who) { mut d => d.cut = true }; return }
+    match who { 0 => r.p.sees = (false, false), 1 => r.a.sees = false, _ => r.b.sees = false }
+}
+
+fn flow_on(m: Bed, mut r: River, who: u8) { if who == 0 { send_source(m, mut r) } else { send_drain(m, mut r, who) } }
+fn run_out(m: Bed, mut r: River, who: u8) { begin_sending(mut r, who); if m.whole { while desk_of(r, who).mood == Mood.Sends { flow_on(m, mut r, who) } } }
+
+impl verify.Named<Move> for Bed {
+    fn action_name(_m: Self, a: Move) -> str { match a { .Turn(w) => "event of $w", .Send(w) => "$w sends", .Fails(w) => "$w fails", .Leaves(w) => "$w leaves", .Stop(w) => "$w is stopped", .Ring(w) => "timer of $w", .Time => "time" } }
+}
+impl verify.Model<River, Move> for Bed {
+    fn init(m: Self, mut out: Vec<River>) { out.push(spring(m)) }
+    fn actions(m: Self, r: River, mut out: Vec<Move>) {
+        for w: u8 in 0..3 { for a in [Move.Turn(w), Move.Send(w), Move.Fails(w), Move.Leaves(w), Move.Stop(w), Move.Ring(w)] { if verify.Model.step(m, r, a) is .Some(_) { out.push(a) } } }
+        if verify.Model.step(m, r, .Time) is .Some(_) { out.push(.Time) }
+    }
+    fn step(m: Self, old: River, a: Move) -> Option<River> {
+        let r = old.clone()
+        match a {
+            .Turn(w) | .Fails(w) | .Leaves(w) => {
+                let fails = a is .Fails(_)
+                let leaves = a is .Leaves(_)
+                let d = desk_of(r, w)
+                if d.mood != Mood.Waits || ((fails || leaves) && r.harm == 0) || (leaves && w == 0) { return .None }
+                let e = next_event(mut d)
+                if e == Happens.Nothing { return .None }
+                desk(mut r, w) { mut x => x = d.clone() }
+                if w == 0 { hears_source(m, mut r, e); if !fails { fill(m, mut r.p) } } else {
+                    hears_drain(m, mut r, w, e)
+                    if leaves {
+                        let x = drain_of(r, w)
+                        if x.state != Flow.Open { return .None }
+                        sink_all(mut r, x.holds)
+                        put_drain(mut r, w, Drain { state: .Cancelled, leaves: true, holds: [], empty: 0, mark: false, ..x })
+                    } else { takes(m, mut r, w, fails) }
+                }
+                if fails || leaves { r.harm -= 1 }
+                if fails { again(m, mut r, w) } else { run_out(m, mut r, w) }
+            }
+            .Send(w) => {
+                if desk_of(r, w).mood != Mood.Sends { return .None }
+                flow_on(m, mut r, w)
+            }
+            .Stop(w) => {
+                let d = desk_of(r, w)
+                if d.mood == Mood.Over || d.stops || r.harm == 0 { return .None }
+                // The real one is still told `Started` before it ends. That is no different from
+                // being stopped right after it.
+                if m.whole && d.start { return .None }
+                r.harm -= 1
+                desk(mut r, w) { mut d => d.stops = true }
+                if d.mood == Mood.Waits { bury(mut r, w) }
+            }
+            .Ring(w) => {
+                if m.whole || !desk_of(r, w).timer { return .None }
+                desk(mut r, w) { mut d => d.timer = false; d.rung = true }
+            }
+            .Time => {
+                if !m.whole || !(r.p.d.timer || r.a.d.timer || r.b.d.timer) { return .None }
+                for w: u8 in 0..3 { if desk_of(r, w).timer { desk(mut r, w) { mut d => d.timer = false; d.rung = true } } }
+            }
+        }
+        .Some(move r)
+    }
+    fn check(m: Self, r: River, mut broken: Vec<verify.FailureId>) {
+        if m.unchecked { return }
+        if r.wrong != "" { flag(mut broken, r.wrong) }
+        if (r.taken & r.sunk) != 0 { flag(mut broken, "taken and lost") }
+        for w: u8 in 1..3 {
+            let x = drain_of(r, w)
+            if x.d.mood == Mood.Over { continue }
+            if x.state == Flow.Lost && known(r.p, w) == Known.Told { flag(mut broken, "a complete stream looks broken") }
+            // A stream is complete if nothing of it went down with the producer.
+            if x.state == Flow.Done && r.p.sent != m.elements { flag(mut broken, "a broken stream looks complete") }
+            if x.state != Flow.Open || x.d.stops || r.p.d.mood == Mood.Over || r.p.d.stops { continue }
+            let all: u64 = if w == 1 { m.window.to_u64() } else { 1 }
+            let baskets = x.empty.to_u64() + x.holds.len()
+            for b in x.d.mail { if b is .Items { .. } { baskets += 1 } }
+            for b in r.p.d.mail { if b == Post.Room(w) { baskets += 1 } }
+            for t in r.p.turns { if t == w { baskets += 1 } }
+            if r.p.sent < m.elements && baskets != all { flag(mut broken, if baskets > all { "too many baskets" } else { "a basket is lost" }) }
+        }
+        // Nothing more can happen: everything that was made is accounted for.
+        if verify.Model.step(m, r, .Turn(0)) is .None && verify.Model.step(m, r, .Turn(1)) is .None && verify.Model.step(m, r, .Turn(2)) is .None && calm(r) && r.p.d.mood == Mood.Over {
+            if (r.taken | r.sunk) != bits(0, r.p.made) { flag(mut broken, "an element is missing") }
+        }
+    }
+}
+fn calm(r: River) -> bool { for w: u8 in 0..3 { let d = desk_of(r, w); if d.mood == Mood.Sends || d.timer { return false } }; true }
+fn flag(mut broken: Vec<verify.FailureId>, what: str) { broken.push(verify.FailureId.invariant("stream", .Custom(what.clone()))) }
+
+@derive(Copy, Eq, Hash) enum Hope { Begun, Ended }
+@derive(Copy, Eq, Hash) struct Fair { who: u8 }
+impl verify.Temporal<River, Move, Hope, Fair> for Bed {
+    fn holds(_m: Self, h: Hope, r: River) -> bool {
+        match h {
+            .Begun => true
+            // The producer has ended, and every consumer knows how it went.
+            // A consumer that has ended before the producer has heard of it is beyond its knowledge.
+            .Ended => (r.a.d.mood == Mood.Over && known(r.p, 1) == Known.Never) || (r.b.d.mood == Mood.Over && known(r.p, 2) == Known.Never) || r.p.d.mood == Mood.Over && (r.a.state != Flow.Open || r.a.d.mood == Mood.Over) && (r.b.state != Flow.Open || r.b.d.mood == Mood.Over)
+        }
+    }
+    /// Everybody gets a turn, and time passes.
+    fn law(_m: Self, a: Move) -> Option<Fair> { match a { .Turn(w) => .Some(Fair { who: w }), .Send(w) => .Some(Fair { who: 3 + w }), .Ring(w) => .Some(Fair { who: 6 + w }), .Time => .Some(Fair { who: 9 }), _ => .None } }
+    fn law_bit(_m: Self, l: Fair) -> u8 { l.who }
+    fn properties(_m: Self, mut props: Vec<verify.Property<Hope>>, mut fair: Vec<verify.Fairness<Fair>>) {
+        props.push(.LeadsTo { trigger: .Begun, response: .Ended })
+        for i: u8 in 0..10 { fair.push(.Weak(Fair { who: i })) }
+    }
+}
+fn bed(m: Bed) -> verify.Spec<Bed, River, Move, verify.Exact<Bed, River>> { verify.spec<Bed, River, Move>(m) }
+
+/// Explores the model, and shows the way to what is wrong.
+fn dive(m: Bed, most: u64) -> verify.Space<River, Move, verify.Exact<Bed, River>> needs { std.test.Asserts } {
+    let sp = bed(m)
+    let verify.Explored { space, verdict } = sp.try_explore(.{ name: "stream", max_states: .Some(most) })
+    if verdict is .Violated { id, witness: .Trace { steps, .. }, .. } {
+        let text = "${id.text()}"
+        for s in steps { text.push("\n  ${verify.Named.action_name(m, s)}") }
+        std.test.fail_msg(text)
+    }
+    verdict.assert_proved()
+    space
+}
+@timeout(ms: 60000)
+test "model: every element arrives, and everybody learns the end" {
+    let sp = bed(Bed {})
+    let space = dive(Bed {}, 3_000_000)
+    assert space.states_len() > 100_000
+    sp.liveness(space, .{ name: "stream" })
+}
+
+@timeout(ms: 60000)
+test "model: more baskets than places in the mailbox" {
+    let m = Bed { window: 2, size: 1, elements: 2, harm: 0 }
+    let space = dive(m, 3_000_000)
+    assert space.states_len() > 100_000
+    bed(m).liveness(space, .{ name: "stream" })
+}
+
+fn slips(name: str, s: Slip) -> verify.BreakVerdict { verify.breaks(name, bed(Bed { slip: s, window: 2, size: 1, elements: 2 }).try_explore(.{ name: "slip" }).verdict, .{}) }
+/// Mistakes after which something never happens.
+fn stalls(name: str, s: Slip) -> verify.BreakVerdict needs { std.test.Asserts } {
+    let sp = bed(Bed { slip: s, elements: 1, harm: if s == Slip.KeepsWatch { 2 } else { 1 } })
+    let space = sp.explore(.{ name: "stall" })
+    verify.breaks(name, sp.try_liveness(space, .{ name: "stall" }), .{})
+}
+
+@timeout(ms: 60000)
+test "model: planted mistakes are caught" {
+    verify.assert_all_break([
+        slips("a batch that comes back is dropped", .DropsRefused),
+        slips("a basket is sent twice", .CopiesBasket),
+        slips("the end goes before the last batch", .EndTooEarly),
+        slips("the end of the producer counts at once", .LostTooEarly),
+        slips("a producer that is stopping counts as gone", .StoppedIsLost),
+        stalls("nobody notices the end of the producer", .Deaf),
+        stalls("nothing is tried again after a restart", .NoStart),
+        stalls("a restart ends the watch, and nobody knows", .KeepsWatch),
+        stalls("a consumer that has left still counts", .IgnoresLeave),
+    ])
+}

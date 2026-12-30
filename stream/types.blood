@@ -1,0 +1,75 @@
+/// Streams between actors: many elements, at the pace of the slower one. See `stream/README.md`.
+namespace kvasir.stream
+
+/// How many elements travel together at most.
+pub type BatchSize = u64 where self >= 1 && self <= 16777216
+/// How many batches a consumer allows on their way.
+pub type Window = u64 where self >= 1 && self <= 4096
+
+/// What flows in a stream: a type of your own, for example a struct around a number. It says in
+/// which messages of the application `M` it travels. There is a variant for each direction, and
+/// both functions usually just name it.
+pub trait Element<M: ?Discard> {
+    fn pull(move p: Pull<Self>) -> M from {};
+    fn batch(move b: Batch<Self>) -> M from {};
+}
+impl<M: ?Discard, T: Element<M>> kvasir.actor.Protocol<M> for Pull<T> { fn wrap(move p: Self) -> M { Element.pull(move p) } }
+impl<M: ?Discard, T: Element<M>> kvasir.actor.Protocol<M> for Batch<T> { fn wrap(move b: Self) -> M { Element.batch(move b) } }
+
+/// What a consumer sends to its producer: an empty basket, which is the right to send one batch, or
+/// `None` if it leaves. For `Outlet.pulled`.
+@derive(Eq, Hash, Show)
+pub struct Pull<T> {
+    priv who: Consumer<T>,
+    priv basket: Option<Vec<T>>,
+    /// Whether this is the first message of its inlet. A later one can still be in the mailbox when
+    /// the producer already knows that the consumer has ended, and must not count as somebody new.
+    priv first: bool,
+}
+
+/// What a producer sends to its consumer. For `Inlet.arrived`.
+@derive(Eq, Hash, Show)
+pub struct Batch<T> { priv from: kvasir.actor.Id, priv key: u64, priv cargo: Cargo<T> }
+@derive(Eq, Hash, Show)
+priv enum Cargo<T> {
+    Items(Vec<T>),
+    /// There are no more elements.
+    End,
+    /// The producer has ended. The consumer sends this to itself, so that it arrives behind
+    /// everything that the producer has sent.
+    Gone,
+}
+
+/// One inlet of an actor.
+@derive(Copy, Eq, Hash, Show)
+priv struct Consumer<T> { at: kvasir.actor.Ref<Batch<T>>, key: u64 }
+priv fn same<T>(a: Consumer<T>, b: Consumer<T>) -> bool { a.at.id() == b.at.id() && a.key == b.key }
+
+/// How things are with one end of a stream.
+@derive(Copy, Eq, Hash, Show)
+pub enum Flow {
+    Open,
+    /// Complete. For an `Inlet`: every element was taken. For an `Outlet`: every element was sent,
+    /// and all consumers know that these were all.
+    Done,
+    /// Broken. For an `Inlet`: the producer has ended too early, and what it had sent was taken. For
+    /// an `Outlet`: nobody is left who wants the elements.
+    Lost,
+    /// `Inlet.cancel` was called.
+    Cancelled,
+}
+
+/// How long to wait before trying again if a mailbox was full and nothing else happens.
+priv const AGAIN: i64 = 1_000_000
+
+/// Rings if something came back, so that it is tried again. False if this actor has too many timers.
+@cold
+priv fn try_again<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(
+    c: kvasir.actor.Context<A, M, F>, key: u64,
+) -> Result<(), kvasir.actor.TimerRefused> needs { std.sys.Clock } {
+    match c.set_timer(key, std.time.Duration { ns: AGAIN }) {
+        .Err(.TooMany) => .Err(.TooMany)
+        // A stopping actor has nothing to try any more.
+        _ => .Ok(())
+    }
+}

@@ -91,6 +91,7 @@ pub fn Seat.upcoming<A, M: std.Show, F: std.Show>(s: Seat<A, M, F>) -> str {
     match s.mood.phase {
         2 | 3 => { if s.ended.len() == 0 { return "its end" } }
         4 => { return "its restart" }
+        5 => { return "Started" }
         _ => {}
     }
     if s.ended.len() > 0 { let x = s.ended[s.ended.len() - 1]; return "ChildEnded(${x.0}, ${x.1})" }

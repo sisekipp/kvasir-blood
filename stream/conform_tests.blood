@@ -1,0 +1,196 @@
+/// Ties the code to the model of `model_tests.blood`: both ends are the real ones, and their three
+/// actors are played by the test. After every step both must agree.
+namespace kvasir.stream
+
+/// The actors of `station_tests.blood`, but the next event can be an accident.
+///
+/// `plan` names a number outside of the actors, because an `App` can only keep plain values.
+@derive(Copy) struct Swimmers { plan: u64 }
+const FAILS: u64 = 1
+const LEAVES: u64 = 2
+impl kvasir.actor.App<Station, Msg, u16> for Swimmers {
+    fn handle(t: Self, now: u64, mut s: Station, move e: kvasir.actor.Event<Msg, u16>, c: kvasir.actor.Context<Station, Msg, u16>) -> Result<kvasir.actor.Next, u16> {
+        let plan = std.hot.with_box_mut<u64, u64>(t.plan) { mut x => let y = x; x = 0; y }
+        if plan == FAILS {
+            let _ = hear(mut s, move e)
+            if s.ins.len() > 0 { if s.ins[0].next() is .Some(x) { s.got.push(x) } }
+            return .Err(0)
+        }
+        // It leaves before it takes anything.
+        if plan == LEAVES { let _ = hear(mut s, move e); s.ins[0].cancel(); return provide { kvasir.actor.RehearsalClock(now) } { work(mut s, .Started, c) } }
+        provide { kvasir.actor.RehearsalClock(now) } { work(mut s, move e, c) }
+    }
+    fn decide(_t: Self, _s: Station, f: u16, _past: kvasir.actor.Past) -> kvasir.actor.Directive { if f == 0 { .Restart { after: std.time.Duration { ns: 1 } } } else { .Stop } }
+    fn renew(_t: Self, move s: Station) -> Station { go_on(move s) }
+    fn finish(_t: Self, move _s: Station, _x: kvasir.actor.Exit<u16>) -> Result<(), u16> { .Ok(()) }
+    fn discard(_t: Self, move _m: Msg) {}
+}
+
+struct Pool {
+    r: kvasir.actor.Rehearsal<Swimmers, Station, Msg, u16>,
+    plan: u64,
+    ids: Vec<kvasir.actor.Id>,
+    /// What the model says. It fills in what a test cannot see, such as the timers, and what the
+    /// next event is, which is compared in every state.
+    guess: River,
+    m: Bed,
+}
+struct Basin { all: std.sync.Mutex<Vec<Pool>>, plan: u64, m: Bed }
+@derive(Copy) struct Water { b: view Basin }
+
+fn pool(m: Bed, plan: u64) -> Pool {
+    let r: kvasir.actor.Rehearsal<Swimmers, Station, Msg, u16> = kvasir.actor.Rehearsal.open<Swimmers, Station, Msg, u16>(Swimmers { plan }, .{ max_actors: 4, mailbox: kvasir.actor.MailboxSize(m.mailbox) })
+    let a: kvasir.actor.Ref<Msg> = r.start(Station { outs: [Outlet.new(OUT, BatchSize(m.size.to_u64()), 2)], ..maker(m.elements.to_u16(), 1) })
+    let b: kvasir.actor.Ref<Msg> = r.start(taker([a], m.window.to_u64()))
+    let c: kvasir.actor.Ref<Msg> = r.start(taker([a], 1))
+    Pool { r, plan, ids: [a.id(), b.id(), c.id()], guess: spring(m), m }
+}
+fn pool_close(move p: Pool) { let Pool { r, .. } = move p; r.close() }
+
+/// 1 or 2 for a consumer.
+fn number_of(p: Pool, id: kvasir.actor.Id) -> u8 { for i: u8 in 0..3 { if p.ids[i.to_u64()] == id { return i } }; 9 }
+fn upcoming(p: Pool, who: u8) -> str { match p.r.picture().of(p.ids[who.to_u64()]) { .Some(s) => if s.ready { s.upcoming() } else { "nothing" }, .None => "gone" } }
+/// Lets an actor that has stopped end.
+fn see_off(p: Pool, who: u8) { while upcoming(p, who) == "its end" { let _ = p.r.turn(p.ids[who.to_u64()]) } }
+
+fn pool_act(mut p: Pool, a: Move) -> bool {
+    let next: Option<River> = verify.Model.step(p.m, p.guess, a)
+    let .Some(after) = next else { return false }
+    match a {
+        .Turn(w) | .Fails(w) | .Leaves(w) => {
+            let id = p.ids[w.to_u64()]
+            let next = match a { .Fails(_) => FAILS, .Leaves(_) => LEAVES, _ => 0 }
+            std.hot.with_box_mut<u64, ()>(p.plan) { mut x => x = next }
+            if !p.r.turn(id) { return false }
+            // Its own restart is the first deadline, because the timers are later.
+            if a is .Fails(_) { while p.r.turn(id) {}; let _ = p.r.tick() }
+            see_off(p, w)
+        }
+        .Stop(w) => { let _ = p.r.me().stop(p.ids[w.to_u64()]); see_off(p, w) }
+        // All timers were set since the last time, so they are all due at the same time.
+        .Time => while p.r.tick() {}
+        _ => { return false }
+    }
+    p.guess = pool_look(p, after)
+    true
+}
+
+/// What the model expects to be the next event, in the words of the picture. `Batch` and `Pull` are
+/// compared with the mailbox instead.
+fn expected(d: Desk) -> str {
+    if d.mood == Mood.Over { return "gone" }
+    match next_event(mut d.clone()) { .Nothing => "nothing", .Start => "Started", .News(_) => "WatchedEnded", .Timer => "Timer", .Mail(.Room(_)) | .Mail(.Leave(_)) => "Msg.Pull", .Mail(_) => "Msg.Batch" }
+}
+
+/// The state of the model, with everything that the real actors say.
+fn pool_look(p: Pool, guess: River) -> River {
+    let r = guess.clone()
+    let all = p.r.picture()
+    for w: u8 in 0..3 {
+        let want = expected(desk_of(guess, w))
+        if !upcoming(p, w).starts_with(want) { r.wrong = "another event is next" }
+        let .Some(seat) = all.of(p.ids[w.to_u64()]) else { continue }
+        let mail: Vec<Post> = []
+        for x in seat.mail {
+            mail.push(match x {
+                .Pull(y) => if y.basket is .None { Post.Leave(number_of(p, y.who.at.id())) } else { Post.Room(number_of(p, y.who.at.id())) }
+                .Batch(y) => match y.cargo { .Items(e) => post_of(e), .End => .End, .Gone => .Gone }
+                .Do(_) => Post.End
+            })
+        }
+        desk(mut r, w) { mut d => d.mail = mail.clone() }
+        let .Some(s) = seat.state else { continue }
+        if w == 0 { look_source(p, mut r, s) } else { look_drain(mut r, w, s) }
+    }
+    r
+}
+fn post_of(e: Vec<u16>) -> Post { Post.Items { at: e[0].to_u8(), to: e[e.len() - 1].to_u8() + 1 } }
+fn look_source(p: Pool, mut r: River, s: Station) {
+    r.p.made = s.next.to_u8()
+    r.p.sent = (s.next.to_u64() - s.outs[0].waiting()).to_u8()
+    r.p.turns.clear()
+    for t in s.outs[0].turns { r.p.turns.push(number_of(p, t.at.id())) }
+    for w: u8 in 1..3 {
+        let k: Known = if known(r.p, w) == Known.Never { .Never } else { .Gone }
+        let sees = false
+        for u in s.outs[0].users { if number_of(p, u.who.at.id()) == w { k = if u.told { .Told } else { .Yes }; sees = u.watched } }
+        put_known(mut r.p, w, k)
+        // Whether it has watched somebody who is gone does not matter any more.
+        if k != Known.Gone { if w == 1 { r.p.sees.0 = sees } else { r.p.sees.1 = sees } }
+    }
+}
+fn look_drain(mut r: River, w: u8, s: Station) {
+    let x = drain_of(r, w)
+    let i = s.ins[0].clone()
+    x.holds.clear()
+    if i.now.len() > 0 { x.holds.push(.Items { at: i.now[i.now.len() - 1].to_u8(), to: i.now[0].to_u8() + 1 }) }
+    for b in i.full { x.holds.push(post_of(b)) }
+    x.empty = (i.empty.len() + if i.open && i.now.len() == 0 && i.state == Flow.Open { 1 } else { 0 }).to_u8()
+    x.state = i.state
+    x.leaves = i.leaves
+    x.mark = i.mark
+    x.sees = i.watched
+    x.last = if s.got.len() == 0 { 0 } else { s.got[s.got.len() - 1].to_u8() + 1 }
+    for e in s.got { if (r.taken & bits(e.to_u8(), e.to_u8() + 1)) == 0 { r.wrong = "took something else" } }
+    put_drain(mut r, w, move x)
+}
+
+impl verify.Sut<River, Move> for Water {
+    fn reset(mut w: Self) {
+        w.b.all.with { mut v =>
+            if move (try v.pop()).ok() is .Some(p) { pool_close(move p) }
+            v.push(pool(w.b.m, w.b.plan))
+        }
+    }
+    fn apply(mut w: Self, a: Move) fails { verify.Refused } { if !w.b.all.with({ mut v => pool_act(mut v[0], a) }) { fail verify.Refused {} } }
+    fn observe(w: Self) -> River { w.b.all.with { mut v => v[0].guess.clone() } }
+}
+
+/// The code against a model that may have a mistake. The smaller model is the one of the rehearsal.
+fn compare(m: Bed, slip: Slip) -> (u64, verify.Proof<Move>) needs { std.test.Asserts } {
+    // A model with a mistake breaks its own rules as well. Here only the comparison counts.
+    let sp = bed(Bed { slip, unchecked: true, ..m })
+    let space = sp.explore(.{ name: "whole", max_states: .Some(1_000_000) })
+    let plan = std.hot.box_new<u64>(0)
+    let b = Basin { all: std.sync.Mutex.new([pool(m, plan)]), plan, m }
+    let w = Water { b }
+    let proof = sp.try_conform(space, mut w, .{ name: "whole" })
+    let Basin { all, .. } = move b
+    all.into_inner().drain_with() { move p => pool_close(move p) }
+    std.hot.box_drop<u64>(plan)
+    (space.states_len(), proof)
+}
+
+/// The way to the first difference, and what differs.
+fn differs(m: Bed, way: [Move]) -> str {
+    let plan = std.hot.box_new<u64>(0)
+    let p = pool(m, plan)
+    let text = ""
+    for a in way {
+        let want: Option<River> = verify.Model.step(m, p.guess, a)
+        let ok = pool_act(mut p, a)
+        if !ok || want != .Some(p.guess.clone()) { text = "$a $ok\n want $want\n got ${p.guess}\n ${upcoming(p, 0)} | ${upcoming(p, 1)} | ${upcoming(p, 2)}"; break }
+    }
+    pool_close(move p)
+    std.hot.box_drop<u64>(plan)
+    text
+}
+
+@timeout(ms: 60000)
+test "conform: the code follows the model in every step" {
+    let (n, proof) = compare(Bed { whole: true, elements: 2 }, .None)
+    // Says what differs, which `verify` does not know.
+    if proof is .Violated { witness: .Edge { steps, .. }, .. } { std.test.fail_msg(differs(Bed { whole: true, elements: 2 }, steps)) }
+    proof.assert_proved()
+    assert n > 5_000
+}
+
+@timeout(ms: 60000)
+test "conform: a model that differs from the code is noticed" {
+    let all: Vec<verify.BreakVerdict> = []
+    for (name, s) in [("a batch that comes back is dropped", Slip.DropsRefused), ("the end of the producer counts at once", Slip.LostTooEarly), ("the watch ends with a restart", Slip.KeepsWatch), ("leaving is ignored", Slip.IgnoresLeave)] {
+        let (_, proof) = compare(Bed { whole: true, elements: 2, size: 1, window: 2, harm: if s == Slip.DropsRefused { 0 } else { 1 } }, s)
+        all.push(verify.breaks(name, proof, .{}))
+    }
+    verify.assert_all_break(all)
+}

@@ -1,0 +1,43 @@
+/// Streams on real threads.
+namespace kvasir.stream
+
+/// Answers what all consumers have taken, sorted, and how each stream has ended.
+fn row(w: Crew, workers: u64, mailbox: u64) -> (Vec<u16>, Vec<Flow>) needs { std.tasks.Tasks, std.sys.Clock } {
+    let none: (Vec<u16>, Vec<Flow>) = ([], [])
+    let all = std.sync.Mutex.new(move none)
+    let _: kvasir.actor.Outcome<u16> = kvasir.actor.run_supervised<Station, Msg, u16>(Station { outs: [], ins: [], crew: .Some(w) },
+        kvasir.actor.Config { workers: kvasir.actor.Workers(workers), max_actors: 9, mailbox: kvasir.actor.MailboxSize(mailbox) },
+        { (mut s: Station, move e: kvasir.actor.Event<Msg, u16>, c: kvasir.actor.Context<Station, Msg, u16>) -> Result<kvasir.actor.Next, u16> => work(mut s, move e, c) },
+        { (_s: Station, f: u16, _p: kvasir.actor.Past) -> kvasir.actor.Directive => verdict(f) },
+        { (move s: Station) -> Station => go_on(move s) },
+        { (move s: Station, _x: kvasir.actor.Exit<u16>) -> Result<(), u16> => { all.with { mut v => for x in s.got { v.0.push(x) }; for f in s.ends_in { v.1.push(f) } }; .Ok(()) } },
+        { move _m: Msg => () },
+        { _sys: kvasir.actor.System<Station, Msg, u16> => () })
+    let (got, ends) = all.into_inner()
+    got.sort()
+    (move got, move ends)
+}
+
+@timeout(ms: 60000)
+test "threads: every element arrives, whatever the shape" {
+    let t = std.tape.fresh(1)
+    for _ in 0..60 {
+        let w = Crew { n: t.pick(3000).to_u16(), size: 1 + t.pick(8), window: 1 + t.pick(3), stages: t.pick(4), ends: 1 + t.pick(3), fails: false, open: 0 }
+        let (got, ends) = provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock = std.sys.Clock.Live } { row(w, 1 + t.pick(4), 2 + t.pick(4)) }
+        assert got == count(w.n) && ends.all({ f => f == Flow.Done })
+    }
+}
+
+@timeout(ms: 60000)
+test "threads: restarts on both sides lose only what was taken" {
+    let t = std.tape.fresh(2)
+    for _ in 0..40 {
+        let w = Crew { n: 600 + t.pick(2000).to_u16(), size: 1 + t.pick(8), window: 1 + t.pick(3), stages: t.pick(3), ends: 1 + t.pick(3), fails: true, open: 0 }
+        let (got, ends) = provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock = std.sys.Clock.Live } { row(w, 1 + t.pick(4), 2 + t.pick(4)) }
+        // Each consumer fails with one element, if it gets it.
+        let missing = count(w.n).filter { x => !got.contains(x) }
+        assert got.len() + missing.len() == w.n.to_u64() && missing.len() <= w.ends && ends.all({ f => f == Flow.Done })
+        for x in missing { assert x >= w.n / 3 && x < w.n / 3 + w.ends.to_u16() }
+        assert w.ends > 1 || missing.len() == 1
+    }
+}

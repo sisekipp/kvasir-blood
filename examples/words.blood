@@ -1,0 +1,141 @@
+/// Streams between actors. One actor reads lines, three count the words in them, and the first one
+/// adds everything up. The lines go to whoever has time, and nobody gets more than it can take.
+namespace kvasir.examples.words
+
+/// What flows in the two streams: lines, and the number of words in each.
+struct Line { text: str }
+@derive(Copy) struct Count { words: u64 }
+
+/// Both can go in both directions: room for more, and what fills it.
+enum Msg {
+    WantLines(kvasir.stream.Pull<Line>), Lines(kvasir.stream.Batch<Line>),
+    WantCounts(kvasir.stream.Pull<Count>), Counts(kvasir.stream.Batch<Count>),
+}
+impl kvasir.stream.Element<Msg> for Line {
+    fn pull(move p: kvasir.stream.Pull<Line>) -> Msg { Msg.WantLines(move p) }
+    fn batch(move b: kvasir.stream.Batch<Line>) -> Msg { Msg.Lines(move b) }
+}
+impl kvasir.stream.Element<Msg> for Count {
+    fn pull(move p: kvasir.stream.Pull<Count>) -> Msg { Msg.WantCounts(move p) }
+    fn batch(move b: kvasir.stream.Batch<Count>) -> Msg { Msg.Counts(move b) }
+}
+impl kvasir.actor.Protocol<Msg> for Msg { fn wrap(move m: Self) -> Msg { move m } }
+@derive(Copy, Eq, Show) enum Failure { NoPlace, TooManyTimers, Broken }
+
+/// The timers with which the two ends of a stream try again.
+const OUT: u64 = 1
+const IN: u64 = 2
+const COUNTERS: u64 = 3
+
+struct Reader { text: Vec<str>, next: u64, lines: kvasir.stream.Outlet<Line> }
+struct Counter { lines: kvasir.stream.Inlet<Line>, counts: kvasir.stream.Outlet<Count> }
+/// Starts the others and has one inlet for each counter.
+struct Total { text: Vec<str>, counts: Vec<kvasir.stream.Inlet<Count>>, words: u64 }
+enum Actor { Total(Total), Reader(Reader), Counter(Counter), Nobody }
+
+fn Reader.handle(mut r: Reader, move e: kvasir.actor.Event<Msg, Failure>, c: kvasir.actor.Context<Actor, Msg, Failure>) -> Result<kvasir.actor.Next, Failure> needs { std.sys.Clock } {
+    match move e {
+        .Message(.WantLines(p)) => r.lines.pulled(move p)
+        .WatchedEnded { id } => r.lines.gone(id)
+        _ => {}
+    }
+    while r.next < r.text.len() && r.lines.room() > 0 {
+        let _ = r.lines.push(Line { text: r.text[r.next].clone() })
+        r.next += 1
+    }
+    if r.next == r.text.len() { r.lines.end() }
+    if r.lines.flow(c).is_err() { return .Err(.TooManyTimers) }
+    // Not before everybody knows that there is no more.
+    if r.lines.state() == kvasir.stream.Flow.Open { .Ok(.Continue) } else { .Ok(.Stop) }
+}
+
+fn Counter.handle(mut w: Counter, move e: kvasir.actor.Event<Msg, Failure>, c: kvasir.actor.Context<Actor, Msg, Failure>) -> Result<kvasir.actor.Next, Failure> needs { std.sys.Clock } {
+    match move e {
+        .Message(.Lines(b)) => { let _ = w.lines.arrived(move b) }
+        .Message(.WantCounts(p)) => w.counts.pulled(move p)
+        .WatchedEnded { id } => { w.lines.gone(id); w.counts.gone(id) }
+        _ => {}
+    }
+    // As long as the next actor has room, take one, count, pass it on.
+    while w.counts.room() > 0 {
+        let .Some(line) = w.lines.next() else { break }
+        let _ = w.counts.push(Count { words: std.text.split_whitespace(line.text).len() })
+    }
+    if w.lines.state() == kvasir.stream.Flow.Done { w.counts.end() }
+    // A stream that breaks here is broken for the next actor as well.
+    if w.lines.state() == kvasir.stream.Flow.Lost { return .Err(.Broken) }
+    if w.lines.flow(c).is_err() || w.counts.flow(c).is_err() { return .Err(.TooManyTimers) }
+    if w.counts.state() == kvasir.stream.Flow.Open { .Ok(.Continue) } else { .Ok(.Stop) }
+}
+
+fn Total.handle(mut t: Total, move e: kvasir.actor.Event<Msg, Failure>, c: kvasir.actor.Context<Actor, Msg, Failure>) -> Result<kvasir.actor.Next, Failure> needs { std.sys.Clock } {
+    match move e {
+        .Started => match try t.hire(c) { .Ok(_) => {}, .Err(f) => { return .Err(f) } }
+        .Message(.Counts(b)) => t.arrived(move b)
+        // The counters are its children.
+        .ChildEnded { child, .. } => for i in 0..t.counts.len() { t.counts[i].gone(child) }
+        _ => {}
+    }
+    for i in 0..t.counts.len() {
+        while t.counts[i].next() is .Some(n) { t.words += n.words }
+        if t.counts[i].flow(c).is_err() { return .Err(.TooManyTimers) }
+        if t.counts[i].state() == kvasir.stream.Flow.Lost { return .Err(.Broken) }
+    }
+    if t.counts.all({ i => i.state() == kvasir.stream.Flow.Done }) { .Ok(.Stop) } else { .Ok(.Continue) }
+}
+
+/// Each batch goes to the inlet it belongs to.
+fn Total.arrived(mut t: Total, move b: kvasir.stream.Batch<Count>) {
+    let rest: Option<kvasir.stream.Batch<Count>> = .Some(move b)
+    for i in 0..t.counts.len() {
+        let .Some(x) = move rest else { return }
+        rest = t.counts[i].arrived(move x).err()
+    }
+}
+
+/// One reader, three counters that share its lines, and an inlet for each of them.
+fn Total.hire(mut t: Total, c: kvasir.actor.Context<Actor, Msg, Failure>) fails { Failure } {
+    let text: Vec<str> = []
+    std.mem.swap(mut text, mut t.text)
+    let from: kvasir.actor.Ref<kvasir.stream.Pull<Line>> = start(c, .Reader(Reader { text: move text, next: 0, lines: kvasir.stream.Outlet.new(OUT, 64, COUNTERS) }))?
+    for i in 0..COUNTERS {
+        let counter: kvasir.actor.Ref<kvasir.stream.Pull<Count>> = start(c, .Counter(Counter { lines: kvasir.stream.Inlet.new(IN, from, 2), counts: kvasir.stream.Outlet.new(OUT, 64) }))?
+        t.counts.push(kvasir.stream.Inlet.new(IN + i, counter, 2))
+    }
+}
+fn start<P: kvasir.actor.Protocol<Msg> + std.Portable + std.Storable>(c: kvasir.actor.Context<Actor, Msg, Failure>, move a: Actor) -> kvasir.actor.Ref<P> fails { Failure } {
+    let got: Result<kvasir.actor.Ref<P>, kvasir.actor.SpawnRefused<Actor>> = c.spawn(move a)
+    let .Ok(r) = got else { fail Failure.NoPlace }
+    r
+}
+
+fn handle(mut a: Actor, move e: kvasir.actor.Event<Msg, Failure>, c: kvasir.actor.Context<Actor, Msg, Failure>) -> Result<kvasir.actor.Next, Failure> needs { std.sys.Clock } {
+    let me: Actor = .Nobody
+    std.mem.swap(mut a, mut me)
+    match move me {
+        .Total(x) => { let t = move x; let next = t.handle(move e, c); a = .Total(move t); next }
+        .Reader(x) => { let r = move x; let next = r.handle(move e, c); a = .Reader(move r); next }
+        .Counter(x) => { let w = move x; let next = w.handle(move e, c); a = .Counter(move w); next }
+        .Nobody => .Ok(.Stop)
+    }
+}
+
+/// How many words these lines have.
+fn count(move text: Vec<str>) -> Option<u64> needs { std.tasks.Tasks, std.sys.Clock } {
+    let words = std.sync.Atomic.new(0u64)
+    let out = kvasir.actor.run<Actor, Msg, Failure>(.Total(Total { text: move text, counts: [], words: 0 }), .{ workers: 4 },
+        { (mut a: Actor, move e: kvasir.actor.Event<Msg, Failure>, c: kvasir.actor.Context<Actor, Msg, Failure>) -> Result<kvasir.actor.Next, Failure> => handle(mut a, move e, c) },
+        { (move a: Actor, _x: kvasir.actor.Exit<Failure>) -> Result<(), Failure> => { if a is .Total(t) { words.store(t.words, .Release) }; .Ok(()) } },
+        { move _m: Msg => () })
+    if out.exit == kvasir.actor.Exit.Stopped { .Some(words.load(.Acquire)) } else { .None }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Clock } {
+    let text: Vec<str> = []
+    for i: u64 in 0..100_000 { text.push(if i % 2 == 0 { "one blood" } else { "three vessels, one name" }) }
+    match provide { std.tasks.PoolTasks } { count(move text) } {
+        .Some(n) => std.sys.Stdio.eprintln("$n words")
+        .None => std.sys.Stdio.eprintln("the stream is broken")
+    }
+    0
+}
