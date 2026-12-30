@@ -9,10 +9,19 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 RUN = 1_000_000
 
 
+given, giving = set(), threading.Lock()
+
+
 def free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+    """A port that no other scene gets. Otherwise one receiver would hear the payments of two senders."""
+    while True:
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        with giving:
+            if port not in given:
+                given.add(port)
+                return port
 
 
 class Proxy:
@@ -22,6 +31,7 @@ class Proxy:
         self.to, self.pairs, self.closed, self.lock = to, [], False, threading.Lock()
         self.door = socket.create_server(("127.0.0.1", 0))
         self.port = self.door.getsockname()[1]
+        with giving: given.add(self.port)
         threading.Thread(target=self.accept, daemon=True).start()
 
     def accept(self):

@@ -106,8 +106,21 @@ test "parcels and receipts can be written down, and nothing is read that was cut
         let (x, y) = (a.view_of(), b.view_of())
         let cut = t.pick(x.len)
         let cut2 = t.pick(y.len)
-        Parcel.read(x, read_one) == .Some(p) && Receipt.read(y) == .Some(r) && Parcel.read(x[0..cut], read_one) is .None && Receipt.read(y[0..cut2]) is .None
+        Parcel.read(x, read_one) == .Some(p) && Receipt.read(y) == .Some(r) && Parcel.read(x[0..cut], read_one) is .None && Receipt.read(y[0..cut2]) is .None && Parcel.read(longer(x).view_of(), read_one) is .None && Receipt.read(longer(y).view_of()) is .None
     })
+}
+fn longer(b: [u8]) -> Vec<u8> { let v = b.to_vec(); v.push(0); v }
+fn there(p: Parcel<u32>) -> Vec<u8> { let w = std.bytes.Bytes.new(); p.write(mut w, write_one); w.into_vec() }
+test "a parcel that cannot be one is not read" {
+    let items: Vec<u32> = [7]
+    let good = Parcel { from: "anna", term: 1, base: 2, settled: 1, first: 3, items }
+    assert Parcel.read(there(good).view_of(), read_one) == .Some(good.clone())
+    for bad in [Parcel { items: [], ..good.clone() }, Parcel { term: 0, ..good.clone() }, Parcel { first: 2, ..good.clone() }, Parcel { settled: 3, ..good.clone() }, Parcel { first: std.u64.MAX, ..good.clone() }] {
+        assert Parcel.read(there(bad).view_of(), read_one) is .None
+    }
+    let next = there(good)
+    next[0] += 1
+    assert Parcel.read(next.view_of(), read_one) is .None
 }
 /// For `--fuzz`, which only takes tests with fibers. The fork makes it one.
 test "arbitrary bytes, for fuzzing" (seed: u64, mut tape: std.Tape) {
@@ -232,5 +245,18 @@ test "a receipt of an older term counts for nothing, and a refusal is reported o
             }
         }
         assert firsts[0] == 1 && firsts[1] == 1 && firsts[2] == 3
+    }
+}
+
+test "a pause has an end" {
+    provide { kvasir.actor.RehearsalClock(1_000) } {
+        let o: Outbox<u32> = Outbox.new()
+        let p: Post<u32> = Post.new(1, "anna")
+        while move p.step(o) is .Some(s) { o.note(move s) }
+        o.put(1)
+        p.safe(o.mark())
+        let last: Option<u64> = .None
+        for k: u64 in 1..70 { if p.send(k * LONGEST, o, { (move _x: Parcel<u32>, _w: std.time.Duration) -> Result<kvasir.actor.AskId, Unsent> => .Err(.Later) }) is .Ok(w) { last = w } }
+        assert last == .Some(LONGEST)
     }
 }

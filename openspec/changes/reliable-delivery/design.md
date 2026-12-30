@@ -213,7 +213,7 @@ Measured with the prototype, 4 virtual cores at 2.1 GHz, median of three runs, r
   payment counted twice. Now there is only one parcel until the first receipt.
 - Failures of messages that were finished in the meantime were never forgotten.
 
-It explores 143,421 states in six cases: both store, both store with a refusal, only the shop, only the bank, nobody, and an old copy or a
+It explores 252,973 states in seven cases: both store, both store with a refusal, only the shop, only the bank, nobody, an old copy, and a
 second sender. `liveness` proves that everything is finished in the end. Twelve planted mistakes are all found, and the real code follows
 the model step by step.
 
@@ -261,7 +261,13 @@ runs with 200 kills showed it once. A test that keeps the disk busy shows it eac
 - The rehearsal jumps to the next time limit if nothing else is due, and a link has one that never comes. Tests with a link should use
   `advance`, and not `tick` in a loop.
 
-**Planted mistakes.** MUTANTS
+**Planted mistakes.** 44 mistakes were built into the finished code, one after the other, such as a parcel that says too early what is stored. The
+tests noticed 37 of them at once. Seven tests were missing: failures of one message that count for another one, a receipt of an older
+term, a refusal that is reported twice, a pause without an end, and three kinds of parcels that must not be read. With them, all 44 are
+noticed.
+
+**A mistake in an older check.** Two scenes of `checks/cut.py` could get the same port, about once in a thousand runs, and then one receiver
+heard two senders. It happened here, and looked like lost messages. Each scene has a port of its own now.
 
 **Scenarios and tests**
 
@@ -270,8 +276,8 @@ runs with 200 kills showed it once. A test that keeps the disk busy shows it eac
 | The receiver fails while it works | `the bank fails while it works, and nothing is lost or doubled` |
 | The receiver ends with a full mailbox | `the bank ends with a full mailbox, and another one takes its place` |
 | The answer gets lost | `delivery: both store` (model), `both programs are killed again and again` |
-| One is missing | `delivery: …` (model, parcels come in any order), `an inbox is a map` |
-| Repeated on the way | `delivery: …` (model), `random: …` |
+| One is missing | `delivery: both store` (model, parcels come in any order), `an inbox is a map` |
+| Repeated on the way | `delivery: both store` (model), `random: both store` |
 | Both programs are killed again and again | `checks/deliver.py`, `both programs are killed again and again`, `no cent is lost or doubled, whenever the two programs are killed` |
 | A receiver that does not store | `without a store, the bank gets again what the shop has not heard of, and nothing else` |
 | Killed before it was sent, and before it was stored | `every order: both store`, `every order: confirming and sending too early are found` |
@@ -286,7 +292,7 @@ runs with 200 kills showed it once. A test that keeps the disk busy shows it eac
 | Moved | `the account moves to another address` |
 | Restart without a store | `nothing is lost when the cook drops something, and nothing is cooked twice`, `the sender hears of a restart at once` |
 | Shutdown with messages on their way | `a shutdown does not wait, and the sender can say what is left` |
-| Every order | `every order: …` |
+| Every order | `every order: both store` and five more, `every order: confirming and sending too early are found` |
 
 ## Risks / Trade-offs
 
