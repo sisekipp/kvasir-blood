@@ -103,5 +103,5 @@ A failure of an actor SHALL be decided on by the application, as in one program.
 An application SHALL be able to run as a single node without a network and without a database, with the same code for its actors.
 
 #### Scenario: On one's own machine
-- **WHEN** the program is started alone with a board in memory
+- **WHEN** the program is started as its own only founder
 - **THEN** all actors run there, and nothing has to be installed

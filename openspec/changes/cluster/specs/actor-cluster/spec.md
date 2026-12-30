@@ -7,22 +7,60 @@ Lets several programs form one cluster that agrees at any time on who belongs to
 ## ADDED Requirements
 
 ### Requirement: One truth about the members
-All nodes SHALL agree on the members and on the owner of each part of the work by means of one board that they all can reach. Every change SHALL be made there in one step, and only if nobody else has changed it since it was read. A node SHALL NOT act on a change before the board has it.
+All nodes SHALL agree on the members and on the owner of each part of the work. A change SHALL hold as soon as more than half of the voting nodes have written it down, and SHALL NOT be lost after that as long as more than half of them keep what they have written. A node SHALL NOT act on a change before it holds. No service outside of the cluster SHALL be necessary for this.
 
 #### Scenario: Two want the same
 - **WHEN** two nodes want to become the owner of the same slot at the same time
 - **THEN** exactly one of them does, and the other one learns it
 
 #### Scenario: The network falls into two halves
-- **GIVEN** nodes that cannot reach each other any more, and half of which cannot reach the board
-- **WHEN** their leases have ended
-- **THEN** only the half that reaches the board owns anything
+- **GIVEN** five nodes, three of which vote, and a network that separates two voters from the others
+- **WHEN** the leases of the others have ended
+- **THEN** only the two voters own anything, and nothing works twice
+
+#### Scenario: The leader fails
+- **WHEN** the node that leads is killed
+- **THEN** the other voters choose a new one by themselves, and no other node stops its actors because of that
+
+### Requirement: Founding
+The first voting nodes SHALL be named in the settings: one, three or five. A cluster SHALL be founded only when all of them are there, have the same settings, and none knows of a cluster yet. After that, more than half of them SHALL be enough to go on. While a node waits for others, the application SHALL be able to learn for whom.
+
+#### Scenario: One founder is missing
+- **GIVEN** three founders that start for the first time
+- **WHEN** only two of them are there
+- **THEN** no cluster comes into being, and both can tell who is missing
+
+#### Scenario: Two have forgotten everything
+- **GIVEN** a cluster with three voters, one of which is cut off
+- **WHEN** the other two lose what they have written down and start again
+- **THEN** they do not found a second cluster
+
+### Requirement: What a voter must not forget
+A voting node SHALL write down what it promises before anybody learns of it, and SHALL go on from there after a restart. If it has lost this, it SHALL NOT vote as the one that it was, and SHALL only vote again after the majority has accepted it as a new one. If what it finds is damaged, or if it cannot write, it SHALL NOT vote, and SHALL tell the application.
+
+#### Scenario: A power cut
+- **WHEN** the power fails at any moment while a voter writes
+- **THEN** it finds either the old state or the new one, and never votes twice in the same election
+
+#### Scenario: A new disk
+- **GIVEN** three voters
+- **WHEN** one of them starts again with an empty folder
+- **THEN** it becomes a voter again without anybody having to do something, and nothing that was agreed on is lost
+
+### Requirement: Replacing a voter
+If a voting node has lost its membership and another member is able to vote, that one SHALL take its place. The number of voters SHALL NOT grow because of that. If there is nobody else, the place SHALL stay free until the node returns.
+
+#### Scenario: A fourth node steps in
+- **GIVEN** three voters and a fourth member with a folder
+- **WHEN** one voter is killed, and later another one
+- **THEN** the cluster goes on after both failures, if there was time to replace the first one
 
 ### Requirement: Joining
-A program SHALL become a member by entering itself on the board, with its name, its address and a mark that is new for each start. It SHALL NOT need to know another member. It SHALL be refused if a living member has the same name, or if it has another number of slots than the cluster. A new start of a program SHALL NOT be taken for the one before, and SHALL NOT own anything because of it.
+A program SHALL become a member by asking the founders or any member that it knows, with its name, its address and a mark that is new for each start. It SHALL be refused if a living member has the same name, or if it has another number of slots than the cluster. A new start of a program SHALL NOT be taken for the one before, and SHALL NOT own anything because of it.
 
-#### Scenario: First and second
-- **WHEN** the first node starts alone, and later a second one with the same board
+#### Scenario: Alone at first
+- **GIVEN** a node that is the only founder
+- **WHEN** it starts alone, and a second one joins later
 - **THEN** the first one has worked from the beginning, and both work after that
 
 #### Scenario: Started again at once
@@ -31,12 +69,17 @@ A program SHALL become a member by entering itself on the board, with its name, 
 - **THEN** its old slots are given out anew, and each of them has a new term
 
 ### Requirement: Failure
-Each member SHALL hold a lease that it renews. If it does not do that in time, it SHALL lose its membership, and the others SHALL take over its slots without anybody having to do something. The time until then SHALL be limited by the length of the lease, which the application can choose. Whether a lease has ended SHALL be decided by the clock of the board alone.
+Each member SHALL hold a lease that it renews. If it does not do that in time, it SHALL lose its membership, and the others SHALL take over its slots without anybody having to do something. The time until then SHALL be limited by the length of the lease, which the application can choose. A lease SHALL only be extended by a leader that a majority has confirmed after it was asked, and a new leader SHALL wait for a whole lease before it takes anything away.
 
 #### Scenario: A node is killed
-- **GIVEN** three nodes with a lease of 15 seconds
+- **GIVEN** three voters with a lease of 15 seconds
 - **WHEN** one of them is killed
-- **THEN** its actors can be reached on the other two after 17 seconds at the latest
+- **THEN** its actors can be reached on the other two after 17 seconds, or after 20 if it was the leader
+
+#### Scenario: A leader that does not know that it was replaced
+- **GIVEN** a leader that was cut off together with one other node, while the majority has chosen a new one
+- **WHEN** the other node asks it for a longer lease
+- **THEN** it does not get one, and its actors have ended before somebody else starts them
 
 #### Scenario: The clocks differ
 - **GIVEN** nodes whose clocks show times that are hours apart
@@ -44,19 +87,19 @@ Each member SHALL hold a lease that it renews. If it does not do that in time, i
 - **THEN** nobody loses its membership because of that
 
 ### Requirement: A node that has lost its lease stops
-A node that cannot renew its lease SHALL stop its actors before the lease ends on the board, by its own measurement of the time that has passed. It SHALL tell the application. When it reaches the board again, it SHALL join as a new member without a restart of the program.
+A node that cannot renew its lease SHALL stop its actors before anybody else can get its slots, by its own measurement of the time that has passed since it has asked. It SHALL tell the application. When it reaches the majority again, it SHALL join as a new member without a restart of the program.
 
-#### Scenario: Cut off from the board
-- **GIVEN** a node with running actors that cannot reach the board any more, although its program is well
+#### Scenario: Cut off
+- **GIVEN** a node with running actors that cannot reach the others any more, although its program is well
 - **WHEN** its lease comes to an end
 - **THEN** its actors have ended before another node starts them
 
-#### Scenario: The board is away for everybody
-- **WHEN** no node can reach the board for longer than the lease
-- **THEN** all actors of the cluster stop, and they are available again without anybody having to do something when the board is back
+#### Scenario: No majority
+- **WHEN** more than half of the voters are away for longer than the lease
+- **THEN** all actors of the cluster stop, and they are available again without anybody having to do something when enough voters are back
 
 #### Scenario: A short outage
-- **WHEN** the board is away for less than a third of the lease
+- **WHEN** the network between all nodes is away for less than a third of the lease
 - **THEN** nothing stops, and only changes have to wait
 
 ### Requirement: Leaving
@@ -80,10 +123,10 @@ The slots SHALL be spread over the members so that their numbers differ by one a
 - **THEN** it can reach every actor, and no slot moves
 
 ### Requirement: Links between the members
-Each member SHALL have a link to each other one, which is opened and closed without the application having to do something. If two members cannot reach each other although both reach the board, the application SHALL be told.
+Each member SHALL have a link to each other one, which is opened and closed without the application having to do something. If two members cannot reach each other although both hold their leases, the application SHALL be told.
 
 #### Scenario: Two cannot see each other
-- **GIVEN** two members whose connection is blocked, while both reach the board
+- **GIVEN** two members whose connection is blocked, while both reach the other voters
 - **WHEN** this lasts longer than the patience of the link
 - **THEN** both stay members, the application hears which connection is missing, and messages between the two come back
 
@@ -92,25 +135,17 @@ The application SHALL be able to learn who joins, leaves or fails, which slots a
 
 #### Scenario: A look at the cluster
 - **WHEN** a node has failed
-- **THEN** every other one can tell its name and the reason, and who owns its slots now
-
-### Requirement: The application chooses the board
-A board for PostgreSQL SHALL be supplied, and one in memory. An application SHALL be able to bring its own, and to check it with the same tests that the supplied ones pass.
-
-#### Scenario: A board that promises too much
-- **GIVEN** a board that lets two changes through that were made from the same version
-- **WHEN** it is checked with the supplied tests
-- **THEN** they fail and show the course
+- **THEN** every other one can tell its name and the reason, who owns its slots now, who votes and who leads
 
 ### Requirement: Failures of the parts
 If an actor that belongs to the cluster itself fails, its supervision SHALL start it again without the node losing its membership or its slots, as long as the lease holds.
 
-#### Scenario: The one that talks to the board fails
+#### Scenario: The one that votes fails
 - **WHEN** it fails once and is started again
 - **THEN** no actor of the application notices it
 
 ### Requirement: Testing a cluster
-A cluster of several nodes SHALL work in one rehearsal and in every order, without threads, network or database. A test SHALL be able to kill nodes, cut them off from each other and from the board, and choose the time.
+A cluster of several nodes SHALL work in one rehearsal and in every order, without threads, network, disk or database. A test SHALL be able to kill nodes, cut them off from each other, let them forget what they have written, and choose the time.
 
 #### Scenario: Every order
 - **GIVEN** two nodes and one stored actor, and a node that is killed at any point

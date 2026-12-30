@@ -17,7 +17,7 @@ If two living actors store under the same name, their events SHALL NOT get mixed
 ## ADDED Requirements
 
 ### Requirement: Several programs in one store
-In a store that is open for several programs, each name SHALL belong to a group with a **term**. The store SHALL refuse every change of somebody whose term is older than the latest one that was claimed for this group, whatever clocks say. A change that is refused SHALL NOT hold up those of other groups.
+In a store that is open for several programs, each name SHALL belong to a group with a **term**. The store SHALL refuse every change of somebody whose term is older than the latest one that was claimed for this group, whatever clocks say, and SHALL tell which one that is. A change that is refused SHALL NOT hold up those of other groups.
 
 #### Scenario: Several programs
 - **GIVEN** two programs that have opened the same store for several programs
@@ -32,3 +32,8 @@ In a store that is open for several programs, each name SHALL belong to a group 
 #### Scenario: One mixture of events
 - **WHEN** events of a group that was lost and of one that is still owned are stored in the same step
 - **THEN** those of the second one are stored
+
+#### Scenario: A cluster that has forgotten its terms
+- **GIVEN** a store that knows the term 57 for a group
+- **WHEN** a cluster that was founded anew claims this group with the term 1
+- **THEN** it is refused, learns the 57, and succeeds with a greater one, and nothing that was stored is lost
