@@ -8,7 +8,7 @@ namespace kvasir.persist.postgres
 /// is one as well, and starting the journal again connects again.
 ///
 /// Anything that takes longer than 30 seconds has failed.
-pub layer Postgres(url: str): kvasir.persist.Store needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+pub layer Postgres(url: str): kvasir.persist.Store needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, crypto.Crypto, tls.Tls } {
     let line: std.sync.Mutex<Line> = line_new(url)
     defer line_drop(move line)
     fn append(changes: [kvasir.persist.Change]) fails { kvasir.persist.StoreError } {
@@ -25,7 +25,7 @@ pub layer Postgres(url: str): kvasir.persist.Store needs { std.sys.Net, std.sys.
     }
 }
 /// The same with less patience, for tests.
-layer Hasty(url: str): kvasir.persist.Store needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+layer Hasty(url: str): kvasir.persist.Store needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, crypto.Crypto, tls.Tls } {
     let line: std.sync.Mutex<Line> = line_new(url)
     defer line_drop(move line)
     fn append(changes: [kvasir.persist.Change]) fails { kvasir.persist.StoreError } {
@@ -54,15 +54,15 @@ const PATIENCE: std.time.Duration = std.time.seconds(30)
 priv linear struct Line { url: str, now: Option<pg.Conn> }
 
 priv fn line_new(url: str) -> std.sync.Mutex<Line> { std.sync.Mutex.new(Line { url: url.clone(), now: .None }) }
-priv fn line_drop(move l: std.sync.Mutex<Line>) needs { std.sys.Net, std.sys.Poll } {
+priv fn line_drop(move l: std.sync.Mutex<Line>) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     let Line { now, .. } = l.into_inner()
     hang_up(move now)
 }
-priv fn hang_up(move c: Option<pg.Conn>) needs { std.sys.Net, std.sys.Poll } { if move c is .Some(x) { pg.Conn.close(move x) } }
+priv fn hang_up(move c: Option<pg.Conn>) needs { std.sys.Net, std.sys.Poll, tls.Tls } { if move c is .Some(x) { pg.Conn.close(move x) } }
 /// Takes out the connection, and puts something else in.
 priv fn Line.change(mut l: Line, move next: Option<pg.Conn>) -> Option<pg.Conn> { let x = move next; std.mem.swap(mut l.now, mut x); move x }
 
-priv fn Line.reopen(mut l: Line) -> Option<kvasir.persist.StoreError> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+priv fn Line.reopen(mut l: Line) -> Option<kvasir.persist.StoreError> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls } {
     hang_up(l.change(.None))
     match try pg.Config.from_url(l.url) {
         .Err(_) => .Some(.Failed)
@@ -87,7 +87,7 @@ priv fn cell(all: Vec<pg.QueryResult>, row: u64, column: u64) -> Option<str> {
     if rows[row][column] is .Some(b) { (try std.text.from_utf8(b.clone())).ok() } else { .None }
 }
 
-priv fn Line.append(mut l: Line, changes: [kvasir.persist.Change]) -> bool needs { std.sys.Net, std.sys.Poll } {
+priv fn Line.append(mut l: Line, changes: [kvasir.persist.Change]) -> bool needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     let .Some(x) = move l.change(.None) else { return false }
     let db = move x
     if (try write(mut db, changes)).is_err() { hang_up(.Some(move db)); return false }
@@ -96,7 +96,7 @@ priv fn Line.append(mut l: Line, changes: [kvasir.persist.Change]) -> bool needs
 }
 /// Records in a row go in with one `COPY`, which is the fastest way. It is a transaction of its own
 /// if there is nothing else.
-priv fn write(mut db: pg.Conn, changes: [kvasir.persist.Change]) needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+priv fn write(mut db: pg.Conn, changes: [kvasir.persist.Change]) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
     let mixed = false
     for x in changes { if x is .Drop { .. } { mixed = true } }
     let orders = if mixed { "BEGIN;" } else { "" }
@@ -116,7 +116,7 @@ priv fn write(mut db: pg.Conn, changes: [kvasir.persist.Change]) needs { std.sys
     copy(mut db, mut rows)?
     if mixed { orders.push("COMMIT"); let _ = db.simple_query(orders)? }
 }
-priv fn copy(mut db: pg.Conn, mut rows: Vec<u8>) needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+priv fn copy(mut db: pg.Conn, mut rows: Vec<u8>) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
     if rows.len() == 0 { return }
     let all: Vec<u8> = []
     std.mem.swap(mut all, mut rows)
@@ -139,7 +139,7 @@ priv fn escape(mut out: Vec<u8>, s: str) {
     out.push_bytes(b[from..])
 }
 
-priv fn Line.read(mut l: Line, name: str, from: u64, most: u64) -> Option<Vec<kvasir.persist.Record>> from {} needs { std.sys.Net, std.sys.Poll } {
+priv fn Line.read(mut l: Line, name: str, from: u64, most: u64) -> Option<Vec<kvasir.persist.Record>> from {} needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     let .Some(x) = move l.change(.None) else { return .None }
     let db = move x
     let got = try find(mut db, name, from, most)
@@ -150,7 +150,7 @@ priv fn Line.read(mut l: Line, name: str, from: u64, most: u64) -> Option<Vec<kv
 }
 /// A parameter as text.
 priv fn word(s: str) -> pg.Param { pg.Param { oid: 0, binary: false, bytes: .Some(std.bytes.of_str(s).view_of().to_vec()) } }
-priv fn find(mut db: pg.Conn, name: str, from: u64, most: u64) -> Vec<kvasir.persist.Record> from {} needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+priv fn find(mut db: pg.Conn, name: str, from: u64, most: u64) -> Vec<kvasir.persist.Record> from {} needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
     let least = std.num.min(from, std.i64.MAX.to_u64())
     let all: Vec<pg.QueryResult> = [db.query("SELECT number, whole, body FROM kvasir_record WHERE name = $$1::text AND number >= $$2::bigint ORDER BY number LIMIT $$3::bigint", [word(name), word("$least"), word("$most")], 1, .Auto)?]
     let out: Vec<kvasir.persist.Record> = []

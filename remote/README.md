@@ -286,7 +286,7 @@ reaches an actor.
 > **Nothing is encrypted.** Whoever can read the traffic sees every message, and whoever can change it can change them. Use a link
 > on one machine, in a private network that you trust, or through a tunnel such as [WireGuard](https://www.wireguard.com).
 
-Blood calls its own cryptography [unaudited](https://github.com/anomalyco/blood/blob/v0.0.26/pkg/README.md), and the proof uses it
+Blood calls its own cryptography [unaudited](https://github.com/anomalyco/blood/blob/v0.0.28/pkg/README.md), and the proof uses it
 as well. Take a long random key, and read it from a file or a variable.
 
 ## How fast

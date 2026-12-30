@@ -292,7 +292,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.En
         each: number(args, 5, 0), works: last == "work", bad: last == "bad", parcel: number(args, 6, 64), ahead: number(args, 7, 1000),
     }
     let place = std.sys.Env.var("KVASIR_STORE") ?? "/tmp/kvasir-bench"
-    provide { std.tasks.PoolTasks, kvasir.remote.Switch, kvasir.remote.Sockets } {
+    provide { std.tasks.PoolTasks, crypto.Unaudited, tls.Unaudited, kvasir.remote.Switch, kvasir.remote.Sockets } {
         if p.store == "files" { provide { kvasir.persist.files.Files(place) } { play(p) } }
         else if p.store == "sqlite" { provide { kvasir.persist.sqlite.Sqlite(place) } { play(p) } }
         else if p.store == "postgres" { provide { kvasir.persist.postgres.Postgres(place) } { play(p) } }

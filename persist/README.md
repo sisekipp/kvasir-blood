@@ -158,6 +158,7 @@ All of them keep the same promises and pass the same tests. Some things differ:
   records. The log beside the database grows to about 4 MB.
 - **PostgreSQL.** The table is `kvasir_record`, in the first schema of the search path. Each program needs a schema of its own. A
   server that does not answer for 30 seconds counts as a failure.
+  Your `main` provides the encryption as well: `provide { crypto.Unaudited, tls.Unaudited }`, with `crypto` and `tls` from Blood.
 
 > [!WARNING]
 > Blood calls its [encryption](https://github.com/anomalyco/blood/blob/HEAD/pkg/README.md) unaudited and not ready for production.

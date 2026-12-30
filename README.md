@@ -68,7 +68,7 @@ fn receive(mut a: Account, m: Msg) -> kvasir.actor.Next fails { Overdrawn } {
 ```
 
 `run` starts it and returns when it has ended. [The guide](actor/README.md) shows how, and [`examples`](examples) has whole
-programs. You need Blood 0.0.26:
+programs. You need Blood 0.0.28:
 
 ```sh
 blood run kvasir.examples.account.main

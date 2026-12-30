@@ -203,7 +203,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.En
     let some = (try std.num.parse_u64(args.get(2) ?? "")).ok()
     let crew: Vec<u64> = if some is .Some(w) { [w] } else { [1, 2, 4] }
     let place = std.sys.Env.var("KVASIR_STORE") ?? "/tmp/kvasir-bench"
-    provide { std.tasks.PoolTasks } {
+    provide { std.tasks.PoolTasks, crypto.Unaudited, tls.Unaudited } {
         if store == "files" { provide { kvasir.persist.files.Files(place) } { cases(only, crew) } }
         else if store == "sqlite" { provide { kvasir.persist.sqlite.Sqlite(place) } { cases(only, crew) } }
         else if store == "postgres" { provide { kvasir.persist.postgres.Postgres(place) } { cases(only, crew) } }

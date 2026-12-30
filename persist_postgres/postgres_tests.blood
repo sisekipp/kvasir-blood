@@ -4,7 +4,7 @@
 namespace kvasir.persist.postgres
 
 /// A schema of its own for each test, so that they can run at the same time. `None` without a server.
-fn place(name: str) -> Option<str> needs { std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.test.Asserts } {
+fn place(name: str) -> Option<str> needs { std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls, std.test.Asserts } {
     let .Some(url) = std.sys.Env.var("KVASIR_POSTGRES") else { std.test.skip("KVASIR_POSTGRES names no server"); return .None }
     let schema = "kvasir_test_$name"
     order(url, "DROP SCHEMA IF EXISTS $schema CASCADE; CREATE SCHEMA $schema")
@@ -12,7 +12,7 @@ fn place(name: str) -> Option<str> needs { std.sys.Env, std.sys.Net, std.sys.Dns
     .Some("$url${next}options=-c%20search_path%3D$schema")
 }
 /// Something that somebody else does in the database. Answers the first value.
-fn order(url: str, what: str) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.test.Asserts } {
+fn order(url: str, what: str) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls, std.test.Asserts } {
     let .Ok(c) = try pg.Config.from_url(url) else { std.test.fail_msg("KVASIR_POSTGRES is no address"); return "" }
     match move try pg.connect(c) {
         .Err(e) => { std.test.fail_msg("no connection: $e"); "" }
@@ -26,7 +26,7 @@ fn order(url: str, what: str) -> str needs { std.sys.Net, std.sys.Dns, std.sys.P
 }
 
 test "postgres: keeps every promise" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, crypto.Unaudited, tls.Unaudited } {
     let .Some(url) = place("promises") else { return }
     let wrong = provide { Postgres(url) } { kvasir.persist.check_store(1) }
     if wrong is .Some(x) { std.test.fail_msg(x) }
@@ -34,7 +34,7 @@ test "postgres: keeps every promise" {
 }
 
 test "postgres: several lives, and a connection that is cut off" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, crypto.Unaudited, tls.Unaudited } {
     let .Some(url) = place("lives") else { return }
     let tape = std.tape.fresh(3)
     let t = kvasir.persist.Trial.new()
@@ -54,7 +54,7 @@ test "postgres: several lives, and a connection that is cut off" {
 }
 
 test "postgres: a second program is refused, and the first one goes on" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, crypto.Unaudited, tls.Unaudited } {
     let .Some(url) = place("second") else { return }
     provide { Postgres(url) } {
         kvasir.persist.Store.reopen()?
@@ -67,7 +67,7 @@ test "postgres: a second program is refused, and the first one goes on" {
 }
 
 test "postgres: a batch that fails in the middle leaves nothing" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, crypto.Unaudited, tls.Unaudited } {
     let .Some(url) = place("middle") else { return }
     provide { Postgres(url) } {
         kvasir.persist.Store.reopen()?
@@ -82,7 +82,7 @@ test "postgres: a batch that fails in the middle leaves nothing" {
 }
 
 test "postgres: a server that does not answer is given up" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, crypto.Unaudited, tls.Unaudited } {
         let .Some(url) = place("silent") else { return }
         provide { Hasty(url) } {
             let one: kvasir.persist.Change = .Put { name: "a", record: kvasir.persist.Record { number: 1, whole: false, body: "1" } }
