@@ -19,7 +19,7 @@ The concept comes from Apache Pekko: [Reliable Delivery](https://pekko.apache.or
 **Out of scope**
 
 - The cluster, and spreading actors over machines. That is the next change. It can build on this one, because a message then waits until its receiver lives somewhere again.
-- Several receivers that share the work of one sender, which Pekko calls work pulling. For actors in one program, [streams](../../../stream/README.md#sharing-the-work) do that.
+- Several receivers that share the work of one sender, which Pekko calls work pulling. For actors in one program, [streams](../../../../stream/README.md#sharing-the-work) do that.
 - One sender for very many receivers at once. An actor can have an outbox for each, and sharding will show what else is needed.
 - Cutting large messages into pieces.
 - An order between messages of different senders.
