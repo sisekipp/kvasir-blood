@@ -1,0 +1,265 @@
+/// Ties the code to the model of `journal_model_tests.blood`: the journal and both actors are the
+/// real ones, in a rehearsal. After every step both must agree.
+namespace kvasir.persist
+
+/// The actors of `account_tests.blood`. `plan` names a number outside of the actors: how the next
+/// batch ends.
+@derive(Copy) struct Clerks { plan: u64 }
+const LOSES: u64 = 1
+const KEEPS: u64 = 2
+impl kvasir.actor.App<Bank, Bm, SaveError> for Clerks {
+    fn handle(t: Self, now: u64, mut s: Bank, move e: kvasir.actor.Event<Bm, SaveError>, c: kvasir.actor.Context<Bank, Bm, SaveError>) -> Result<kvasir.actor.Next, SaveError> {
+        if s is .Book(j) {
+            let plan = std.hot.with_box_mut<u64, u64>(t.plan) { mut x => let y = x; x = 0; y }
+            if plan != 0 { let k = j.clone(); k.fail_later(0, plan == KEEPS); s = .Book(move k) }
+        }
+        provide { kvasir.actor.RehearsalClock(now), NoStore } { bank(mut s, move e, c) }
+    }
+    fn decide(_t: Self, _s: Bank, _f: SaveError, _p: kvasir.actor.Past) -> kvasir.actor.Directive { .Restart { after: std.time.Duration { ns: 0 } } }
+    fn renew(_t: Self, move s: Bank) -> Bank { again(move s) }
+    fn finish(_t: Self, move _s: Bank, _x: kvasir.actor.Exit<SaveError>) -> Result<(), SaveError> { .Ok(()) }
+    fn discard(_t: Self, move _m: Bm) {}
+}
+
+struct Desk {
+    r: kvasir.actor.Rehearsal<Clerks, Bank, Bm, SaveError>,
+    plan: u64,
+    book: kvasir.actor.Ref<Bm>,
+    all: Vec<kvasir.actor.Ref<Bm>>,
+    /// What would be there after the machine has stopped.
+    safe: Shelf,
+    /// What the model says. It fills in what a test cannot see.
+    guess: Office,
+    m: Plan,
+}
+fn name_of(n: u8) -> str { if n == 0 { "anna" } else { "bert" } }
+/// Both actors have asked for their data, and the journal has not begun yet.
+fn desk(m: Plan, plan: u64, shelf: Shelf, guess: Office) -> Desk {
+    let r = kvasir.actor.Rehearsal.open<Clerks, Bank, Bm, SaveError>(Clerks { plan }, .{ max_actors: 4, mailbox: kvasir.actor.MailboxSize(m.room) })
+    let j: Journal<Bm> = Journal.memory(shelf)
+    let book: kvasir.actor.Ref<Bm> = r.start(Bank.Book(move j))
+    let all: Vec<kvasir.actor.Ref<Bm>> = []
+    for i: u8 in 0..2 {
+        let saved: Saved<Purse, Ev, Due, Bm> = Saved.new(KEY, name_of(guess.party(i).name), book.narrow(), Purse { cents: 0 }, .{ whole_after: m.whole_after.to_u64() })
+        all.push(r.start(Bank.Acct(Acct { saved: move saved })))
+        let _ = r.turn(all[i.to_u64()].id())
+    }
+    Desk { r: move r, plan, book, all: move all, safe: shelf.clone(), guess: guess.clone(), m }
+}
+fn desk_close(move d: Desk) { let Desk { r, .. } = move d; r.close() }
+
+fn next_of(d: Desk, who: kvasir.actor.Id) -> str {
+    let p = d.r.picture()
+    match p.of(who) { .Some(s) => if s.ready { s.upcoming() } else { "nothing" }, .None => "gone" }
+}
+/// After a failure: the actor begins again, and has handled `Started`.
+fn rise(d: Desk, i: u8) { let id = d.all[i.to_u64()].id(); while next_of(d, id) == "its restart" || next_of(d, id) == "Started" { let _ = d.r.turn(id) } }
+
+fn desk_act(mut d: Desk, a: Deed) -> bool {
+    let next: Option<Office> = verify.Model.step(d.m, d.guess, a)
+    let .Some(after) = next else { return false }
+    let far = std.time.seconds(1_000_000)
+    match a {
+        .Save(i) => {
+            let cents = worth(d.guess.events).to_u64()
+            if (d.r.ask(d.all[i.to_u64()], far, { move x: kvasir.actor.Reply<Bm> => Bm.Pay { cents, reply: move x } })).is_err() { return false }
+            if !d.r.turn(d.all[i.to_u64()].id()) { return false }
+        }
+        .Forget(i) => {
+            if (d.r.ask(d.all[i.to_u64()], far, { move x: kvasir.actor.Reply<Bm> => Bm.Close(move x) })).is_err() { return false }
+            if !d.r.turn(d.all[i.to_u64()].id()) { return false }
+        }
+        .Hear(i) => { if !d.r.turn(d.all[i.to_u64()].id()) { return false }; rise(d, i) }
+        .Miss(i) => {
+            let id = d.all[i.to_u64()].id()
+            while next_of(d, id) != "Unanswered" { if !d.r.tick() { return false } }
+            let _ = d.r.turn(id)
+            rise(d, i)
+        }
+        .Fail(i) => { if d.r.me().tell(d.all[i.to_u64()], Bm.Fail).is_err() || !d.r.turn(d.all[i.to_u64()].id()) { return false }; rise(d, i) }
+        .Run(end) => {
+            let next = match end { .Good => 0u64, .Lost => LOSES, .Unsure => KEEPS }
+            std.hot.with_box_mut<u64, ()>(d.plan) { mut x => x = next }
+            if !d.r.turn(d.book.id()) { return false }
+            if end != End.Good && next_of(d, d.book.id()) != "its restart" { return false }
+        }
+        .Trip => { if d.r.me().tell(d.book, Bm.Fail).is_err() || !d.r.turn(d.book.id()) { return false } }
+        .Crash | .Outage { .. } => {
+            let left = if a == (Deed.Outage { keeps: false }) { d.safe.clone() } else { shelf_in(d) }
+            let safe = if a is .Crash { d.safe.clone() } else { left.clone() }
+            let e = desk(d.m, d.plan, left, after)
+            std.mem.swap(mut d, mut e)
+            desk_close(move e)
+            d.safe = move safe
+        }
+        .Again(i) => {
+            let id = d.all[i.to_u64()].id()
+            while next_of(d, id) != "Timer(9)" { if !d.r.tick() { return false } }
+            let _ = d.r.turn(id)
+        }
+    }
+    // What the customers hear is not compared here.
+    while move d.r.next() is .Some(_) {}
+    d.guess = desk_look(d, after)
+    if d.guess.safe == d.guess.seen { d.safe = shelf_in(d) }
+    true
+}
+fn shelf_in(d: Desk) -> Shelf { for s in d.r.picture().states() { if s is .Book(j) { return j.shelf() } }; Shelf.new() }
+
+fn event_of(body: str) -> u8 {
+    let e = try std.json.decode<Ev>(body)
+    if e is .Ok(.Paid { cents }) { for k: u8 in 0..7 { if worth(k).to_u64() == cents { return k } } }
+    99
+}
+fn sum_in(body: str) -> u16 { let p = try std.json.decode<Purse>(body); if p is .Ok(x) { x.cents.to_u16() } else { 9999 } }
+/// Records in the words of the model.
+fn log_of(all: Vec<Record>) -> Log {
+    let l = Log {}
+    for r in all {
+        if l.start == 0 { l.start = r.number.to_u8() }
+        if r.whole { l.whole = .Some(sum_in(r.body)) } else { l.events.push(event_of(r.body)) }
+    }
+    l
+}
+fn pack_of(p: Piece) -> Pack {
+    let l = log_of(p.records)
+    Pack { before: p.before.to_u8(), drop: p.drop.to_u8(), whole: l.whole, events: l.events.clone(), last: if p.records.len() > 0 { l.last() } else { 0 } }
+}
+/// Whose question this is.
+fn asker_of(d: Desk, r: Option<kvasir.actor.Reply<Told<Bm>>>) -> u8 {
+    for i: u8 in 0..2 { if "$r".contains("to: ${d.all[i.to_u64()].id()},") { return i } }
+    9
+}
+
+/// The state of the model, with everything that the real actors say.
+fn desk_look(d: Desk, guess: Office) -> Office {
+    let x = guess.clone()
+    let p = d.r.picture()
+    for i: u8 in 0..2 {
+        let y = x.party(i)
+        if p.of(d.all[i.to_u64()].id()) is .Some(seat) {
+            y.answer = .None
+            for m in seat.mail {
+                if m is .Told(t) { y.answer = .Some(match t.what { .Page { records, .. } => .Page(log_of(records)), .Kept => .Kept, .Taken => .Taken, .Refused(_) => .Refused }) }
+            }
+            if seat.state is .Some(.Acct(a)) {
+                let s = a.saved
+                y.ready = s.is_ready()
+                y.sum = s.state.cents.to_u16()
+                y.first = s.first.to_u8()
+                y.last = s.last.to_u8()
+                y.since = s.since.to_u8()
+                y.line = []
+                for b in s.line { y.line.push(event_of(b)) }
+                y.forgets = s.forgets
+                y.asked = s.asked is .Some(_)
+                y.pack = if s.piece is .Some(k) { .Some(pack_of(k)) } else { .None }
+            }
+        }
+        x.put(i, move y)
+    }
+    if p.of(d.book.id()) is .Some(seat) {
+        let old = x.mail.clone()
+        x.mail = []
+        for m in seat.mail {
+            if m is .Asks(q) {
+                let who = asker_of(d, q.reply)
+                let k = x.mail.len()
+                let live = k < old.len() && (old[k] is .Read { live: true, .. } || old[k] is .Store { live: true, .. })
+                x.mail.push(match q.what { .Read { .. } => .Read { who, live }, .Store(s) => .Store { who, live, pack: pack_of(s) }, .Mark => .Mark })
+            }
+        }
+        if seat.state is .Some(.Book(j)) {
+            // It has failed, and forgets the rest when it begins again.
+            let down = next_of(d, d.book.id()) == "its restart"
+            x.open = j.open && !down
+            x.marked = j.marked && !down
+            for n: u8 in 0..2 {
+                let t = x.titles[n.to_u64()]
+                let o = j.owners.all.lookup_str(name_of(n))
+                if o is .Some(w) {
+                    t.last = w.last.to_u8()
+                    t.next = w.batch == j.batch
+                    for i: u8 in 0..2 { if p.of(d.all[i.to_u64()].id()) is .Some(z) { if z.state is .Some(.Acct(a)) { if a.saved.term == w.term { t.who = i } } } }
+                } else { t = Title {} }
+                x.titles[n.to_u64()] = t
+            }
+            for k in 0..x.waits.len() { let (_, live) = x.waits[k]; x.waits[k] = (if k < j.waits.len() { asker_of(d, .Some(j.waits[k])) } else { 9 }, live) }
+            if !down && (x.waits.len() != j.waits.len() || changes_of(x.batch) != j.changes) { x.batch = [] ; x.events = 99 }
+            for n: u8 in 0..2 { x.seen[n.to_u64()] = log_of(j.shelf().read(name_of(n), 0, 99)) }
+        }
+    }
+    x
+}
+/// A batch of the model in the words of the store.
+fn changes_of(all: Vec<(u8, Pack)>) -> Vec<Change> {
+    let out: Vec<Change> = []
+    for (n, k) in all {
+        if k.drop > 0 { out.push(.Drop { name: name_of(n), first: k.drop.to_u64(), last: k.before.to_u64() }) }
+        if k.whole is .Some(w) { out.push(.Put { name: name_of(n), record: Record { number: k.last.to_u64(), whole: true, body: std.json.encode(Purse { cents: w.to_u64() }) } }) }
+        for i in 0..k.events.len() { out.push(.Put { name: name_of(n), record: Record { number: k.last.to_u64() + i + 1 - k.events.len(), whole: false, body: paid(worth(k.events[i]).to_u64()) } }) }
+    }
+    out
+}
+
+struct Hall { all: std.sync.Mutex<Vec<Desk>>, plan: u64, m: Plan }
+@derive(Copy) struct Porter { b: view Hall }
+impl verify.Sut<Office, Deed> for Porter {
+    fn reset(mut w: Self) {
+        w.b.all.with { mut v =>
+            if move (try v.pop()).ok() is .Some(p) { desk_close(move p) }
+            v.push(desk(w.b.m, w.b.plan, Shelf.new(), office(w.b.m)))
+        }
+    }
+    fn apply(mut w: Self, a: Deed) fails { verify.Refused } { if !w.b.all.with({ mut v => desk_act(mut v[0], a) }) { fail verify.Refused {} } }
+    fn observe(w: Self) -> Office { w.b.all.with { mut v => v[0].guess.clone() } }
+}
+
+/// The code against a model that may have a mistake.
+fn compare(m: Plan, sin: Sin) -> (u64, verify.Proof<Deed>) needs { std.test.Asserts } {
+    let sp = journal(Plan { sin, strict: true, unchecked: sin != Sin.None, ..m })
+    let space = sp.try_explore(.{ name: "journal", max_states: .Some(400_000) }).space
+    let plan = std.hot.box_new<u64>(0)
+    let real = Plan { strict: true, ..m }
+    let b = Hall { all: std.sync.Mutex.new([desk(real, plan, Shelf.new(), office(real))]), plan, m: real }
+    let w = Porter { b }
+    let proof = sp.try_conform(space, mut w, .{ name: "journal" })
+    let Hall { all, .. } = move b
+    all.into_inner().drain_with() { move p => desk_close(move p) }
+    std.hot.box_drop<u64>(plan)
+    (space.states_len(), proof)
+}
+/// The way to the first difference, and what differs.
+fn differs(m: Plan, way: Vec<Deed>) -> str {
+    let plan = std.hot.box_new<u64>(0)
+    let d = desk(m, plan, Shelf.new(), office(m))
+    let text = ""
+    for a in way {
+        let want: Option<Office> = verify.Model.step(m, d.guess, a)
+        let ok = desk_act(mut d, a)
+        if !ok || want != .Some(d.guess.clone()) { text = "$way\n $a $ok\n want $want\n got ${d.guess}"; break }
+    }
+    desk_close(move d)
+    std.hot.box_drop<u64>(plan)
+    text
+}
+fn follows(m: Plan, at_least: u64) needs { std.test.Asserts } {
+    let (n, proof) = compare(m, .None)
+    if proof is .Violated { witness: .Edge { steps, .. }, .. } { std.test.fail_msg(differs(Plan { strict: true, ..m }, steps.clone())) }
+    proof.assert_proved()
+    if n <= at_least { std.test.fail_msg("only $n") }
+}
+
+test "conform: the code follows the model, with two names" { follows(Plan { room: 8, harm: 1 }, 1000) }
+test "conform: the code follows the model, with two actors under one name" { follows(Plan { room: 8, twins: true, harm: 1, events: 1 }, 500) }
+test "conform: the code follows the model, with whole states" { follows(Plan { room: 8, whole_after: 2, harm: 1, twins: true, forgets: 0 }, 800) }
+test "conform: the code follows the model, with a full mailbox" { follows(Plan { room: 2, twins: true, harm: 1, forgets: 0 }, 800) }
+
+test "conform: a model that differs from the code is noticed" {
+    let all: Vec<verify.BreakVerdict> = []
+    for (name, s) in [("confirms early", Sin.Hasty), ("repeats", .Repeats), ("removes apart", .Apart), ("ignores a refusal", .Ignores), ("anybody may store", .NoOwner), ("reads early", .ReadsEarly), ("no mark", .NoMark)] {
+        let (_, proof) = compare(Plan { room: 8, twins: true, harm: 1, whole_after: 2, forgets: 0 }, s)
+        all.push(verify.breaks(name, proof, .{}))
+    }
+    verify.assert_all_break(all)
+}

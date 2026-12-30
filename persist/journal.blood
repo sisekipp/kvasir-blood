@@ -254,8 +254,8 @@ priv fn Journal.commit<A: ?Discard + std.Portable + std.Storable, M: std.Portabl
     }
 }
 
-/// The store does not work any more. Whoever waits is told and does not own its name any longer,
-/// because nobody knows what of the batch is stored.
+/// The store does not work any more. Whoever waits is told. Nobody knows what of the batch is
+/// stored, so they have to recover before they can store again.
 @cold
 priv fn Journal.break_down<A: ?Discard + std.Portable + std.Storable, M: std.Portable + std.Storable + Messages, F: std.Portable + std.Storable>(
     mut j: Journal<M>, e: StoreError, c: kvasir.actor.Context<A, M, F>,
@@ -263,6 +263,5 @@ priv fn Journal.break_down<A: ?Discard + std.Portable + std.Storable, M: std.Por
     j.broken = .Some(e)
     for r in j.waiting() { let _ = c.answer(move r, Told<M> { what: .Refused(e) }) }
     j.changes.clear()
-    for (name, o) in j.owners.sorted() { if o.batch == j.batch { let _ = j.owners.all.remove(name) } }
     j.batch += 1
 }
