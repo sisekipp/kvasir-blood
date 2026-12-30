@@ -1,7 +1,7 @@
 # kvasir.remote
 
 Actors in different programs, also on different machines. This is the guide. The
-[design](../openspec/changes/remoting/design.md) explains why it is built this way. You should know [actors](../actor/README.md)
+[design](../openspec/changes/archive/2026-12-30-remoting/design.md) explains why it is built this way. You should know [actors](../actor/README.md)
 first.
 
 [What holds](#what-holds) · [Add it](#add-it) · [Messages](#messages) · [Opening a link](#opening-a-link) · [Telling and asking](#telling-and-asking) ·

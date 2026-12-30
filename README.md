@@ -87,7 +87,8 @@ blood run kvasir.examples.account.main
 | [`persistence`](openspec/changes/archive/2026-12-30-persistence/proposal.md) | [State that survives the end of the program](persist/README.md), in files, SQLite, PostgreSQL or a store of your own | Works |
 | [`projections`](openspec/changes/archive/2026-12-30-projections/proposal.md) | [Read the events of all actors in one order](persist/README.md#the-events-of-all-actors), and keep sums and lists of them | Works |
 | **Boðn** | | |
-| [`remoting`](openspec/changes/remoting/proposal.md) | [Tell, ask and watch actors in another program](remote/README.md) or on another machine | Works |
+| [`remoting`](openspec/changes/archive/2026-12-30-remoting/proposal.md) | [Tell, ask and watch actors in another program](remote/README.md) or on another machine | Works |
+| [`reliable-delivery`](openspec/changes/reliable-delivery/proposal.md) | Messages that are kept until they are processed or stored | Planned |
 | | Cluster, sharding | Later |
 
 ## How fast
@@ -128,7 +129,7 @@ The designs of [the core](openspec/changes/archive/2026-12-29-actor-core/design.
 [streams](openspec/changes/archive/2026-12-30-streams/design.md#10-performance), of
 [persistence](openspec/changes/archive/2026-12-30-persistence/design.md#10-performance), of
 [views](openspec/changes/archive/2026-12-30-projections/design.md#9-performance) and of
-[remoting](openspec/changes/remoting/design.md#13-what-came-out) have all numbers. [`bench`](bench/main.blood),
+[remoting](openspec/changes/archive/2026-12-30-remoting/design.md#13-what-came-out) have all numbers. [`bench`](bench/main.blood),
 [`persist_bench`](persist_bench/main.blood) and [`remote_bench`](remote_bench/main.blood) are the programs.
 
 ## How it is tested
