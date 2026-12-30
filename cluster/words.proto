@@ -1,0 +1,12 @@
+// What the nodes of a cluster say to each other and write down. `remote_gen` makes `words_proto.blood`
+// from it.
+syntax = "proto3";
+package kvasir.cluster.words;
+
+// What a voter must not forget, as the library for Raft writes it.
+message Kept {
+  uint64 seat = 1;
+  bytes snapshot = 2;
+  bytes promise = 3;
+  repeated bytes entries = 4;
+}

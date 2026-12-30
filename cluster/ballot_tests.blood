@@ -1,0 +1,257 @@
+/// The library for Raft, behind our functions: random courses with one, three and five voters that are
+/// killed, cut off, and lose their disks, while letters get lost, come twice, late and in any order.
+namespace kvasir.cluster
+
+struct Voter { ballot: Option<Ballot> = .None, disk: Option<Vec<u8>> = .None, seat: u64 = 0, side: u64 = 0 }
+struct Letter { from: u64, to: u64, body: Vec<u8> }
+struct Senate {
+    all: Vec<Voter>, letters: Vec<Letter> = [], life: u64 = 0,
+    /// What was applied at each place, and who has led in each term.
+    pages: std.Map<u64, Vec<u8>> = std.Map.new(), leaders: std.Map<u64, u64> = std.Map.new(),
+    /// Questions of a leader: who, which, and how far anybody was at that moment.
+    asked: Vec<(u64, u64, u64)> = [],
+    highest: u64 = 0, wrong: Option<str> = .None, count: Tally = Tally {},
+}
+@derive(Copy, Show) struct Tally { turned: u64 = 0, elected: u64 = 0, crashed: u64 = 0, torn: u64 = 0, replaced: u64 = 0, confirmed: u64 = 0, stale: u64 = 0, snaps: u64 = 0 }
+
+fn council(n: u64, seed: u64) -> Senate {
+    let t = Senate { all: [] }
+    let seats: Vec<u64> = []
+    for i in 1..n + 1 { seats.push(i) }
+    for s in seats {
+        let b = Ballot.found(s, seats.clone(), [0], seed + s)
+        t.all.push(Voter { disk: .Some(b.write()), ballot: .Some(move b), seat: s })
+    }
+    t
+}
+fn Senate.at(t: Senate, seat: u64) -> Option<u64> { for i in 0..t.all.len() { if t.all[i].seat == seat { return .Some(i) } }; .None }
+fn Senate.leader(t: Senate) -> Option<u64> {
+    let best: Option<(u64, u64)> = .None
+    for i in 0..t.all.len() { if t.all[i].ballot is .Some(b) { if b.leads() && (best is .None || best is .Some((_, term)) && b.term() > term) { best = .Some((i, b.term())) } } }
+    if best is .Some((i, _)) { .Some(i) } else { .None }
+}
+/// Everything that a real voter does after an event. `cut` stops it before or after the disk.
+fn Senate.settle(mut t: Senate, i: u64, move b: Ballot, cut: u64 = 9) {
+    let mine = t.all[i].seat
+    let was = b.applied()
+    let out = b.work()
+    if cut == 0 && out.dirty { t.count.torn += 1; t.all[i].ballot = .None; return }
+    if out.dirty { t.all[i].disk = .Some(b.write()) }
+    if cut == 1 && out.dirty { t.count.torn += 1; t.all[i].ballot = .None; return }
+    for (to, body) in out.letters { if t.letters.len() < 300 { t.letters.push(Letter { from: mine, to, body: body.clone() }) } }
+    if b.applied() > was {
+        t.highest = std.num.max(t.highest, b.applied())
+        let page = b.page()
+        match t.pages.lookup(b.applied()) {
+            .Some(p) => if p != page { t.wrong = .Some("place ${b.applied()}: $mine has ${page.len()} bytes, somebody else has ${p.len()}") },
+            .None => { let _ = t.pages.replace(b.applied(), page.clone()); t.count.turned += 1 }
+        }
+        if out.turned && b.applied() > was + 3 { t.count.snaps += 1 }
+    }
+    if b.leads() {
+        match t.leaders.lookup(b.term()) {
+            .Some(who) => if who != mine { t.wrong = .Some("$who and $mine both lead in ${b.term()}") },
+            .None => { let _ = t.leaders.replace(b.term(), mine); t.count.elected += 1 }
+        }
+    }
+    if out.leads is .Some(q) {
+        for (who, n, far) in t.asked { if who == mine && n <= q {
+            t.count.confirmed += 1
+            if b.applied() < far { t.wrong = .Some("$mine was confirmed, but it only knows ${b.applied()} of $far") }
+        } }
+        let rest: Vec<(u64, u64, u64)> = []
+        for a in t.asked { if a.0 != mine || a.1 > q { rest.push(a) } }
+        t.asked = move rest
+    }
+    t.all[i].ballot = .Some(move b)
+}
+fn Senate.deliver(mut t: Senate, k: u64, cut: u64 = 9) {
+    let x = t.letters[k].clone()
+    let from = t.at(x.from)
+    let to = t.at(x.to)
+    if from is .Some(f) && to is .Some(i) && t.all[f].side == t.all[i].side && t.all[i].ballot is .Some(b) {
+        let c = b.clone()
+        match c.hear(x.from, x.body.view_of()) { .Fine => {}, .Nonsense => t.wrong = .Some("nonsense from ${x.from} to ${x.to}"), .Forgotten => t.wrong = .Some("${x.to} has forgotten something") }
+        t.settle(i, move c, cut)
+    }
+}
+fn Senate.drop_letter(mut t: Senate, k: u64) { let _ = try t.letters.swap_remove(k) }
+
+fn course3(n: u64, seed: u64, mut tape: std.Tape, mut total: Tally) -> Option<str> {
+    let t = council(n, seed)
+    let next: u64 = 1
+    let steps = 1200u64
+    // Somebody who has lost its disk, until another one has taken its place.
+    let lost: Option<u64> = .None
+    let seats = n
+    for _ in 0..steps {
+        let i = tape.pick(t.all.len())
+        match tape.pick(70) {
+            0 | 1 | 2 | 3 | 4 | 5 | 6 => if t.all[i].ballot is .Some(b) { let c = b.clone(); c.tick(); t.settle(i, move c, if tape.pick(30) == 0 { tape.pick(2) } else { 9 }) }
+            7 => { t.all[i].ballot = .None; t.count.crashed += 1 }
+            8 | 9 | 10 => if t.all[i].ballot is .None && t.all[i].disk is .Some(d) {
+                t.life += 1
+                match Ballot.read(d.view_of(), seed + 1000 * t.life) { .Some(b) => t.all[i].ballot = .Some(b), .None => return .Some("cannot read its own disk") }
+            }
+            11 => { let s = tape.pick(2); t.all[i].side = s }
+            12 => for k in 0..t.all.len() { t.all[k].side = 0 }
+            13 | 14 | 15 => if t.leader() is .Some(l) && t.all[l].ballot is .Some(b) {
+                let c = b.clone()
+                let page: Vec<u8> = []
+                for _ in 0..1 + next % 7 { page.push((next % 251).to_u8()) }
+                next += 1
+                let _ = c.propose(move page)
+                t.settle(l, move c, if tape.pick(20) == 0 { tape.pick(2) } else { 9 })
+            }
+            16 | 17 => if t.all[i].ballot is .Some(b) { let c = b.clone(); if c.ask() is .Some(q) { t.asked.push((t.all[i].seat, q, t.highest)); t.settle(i, move c) } }
+            18 => if t.letters.len() > 0 { let k = tape.pick(t.letters.len()); t.drop_letter(k) }
+            // A disk is gone, and only one at a time.
+            19 => if n > 1 && lost is .None && tape.pick(2) == 0 {
+                let all_know = true
+                // The one that came last has to have learnt everything, or this would be the second loss.
+                for v in t.all { if v.ballot is .Some(b) { if b.is_between() || !b.voters().contains(seats) || b.applied() == 0 { all_know = false } } else { all_know = false } }
+                if all_know { t.all[i].ballot = .None; t.all[i].disk = .None; lost = .Some(t.all[i].seat); t.count.crashed += 1 }
+            }
+            20 | 21 => if lost is .Some(old) && t.leader() is .Some(l) && t.all[l].ballot is .Some(b) {
+                let c = b.clone()
+                if c.replace(old, seats + 1, [77]) is .Some(_) { t.settle(l, move c) }
+                // The new one begins when the page has its number, and that is when somebody has applied it.
+                for v in t.all { if v.ballot is .Some(x) { if x.voters().contains(seats + 1) && !x.is_between() && t.at(seats + 1) is .None {
+                    seats += 1
+                    t.count.replaced += 1
+                    let at = t.at(old) ?? 0
+                    let fresh = Ballot.added(seats, seed + 77 * seats)
+                    t.all[at] = Voter { disk: .Some(fresh.write()), ballot: .Some(move fresh), seat: seats }
+                    lost = .None
+                    break
+                } } }
+            }
+            22 => if t.letters.len() > 0 { let k = tape.pick(t.letters.len()); t.deliver(k) }
+            _ => if t.letters.len() > 0 {
+                // Mostly the oldest one, sometimes any.
+                let k = if tape.pick(4) == 0 { tape.pick(t.letters.len()) } else { 0 }
+                let cut = if tape.pick(60) == 0 { tape.pick(2) } else { 9 }
+                t.deliver(k, cut)
+                if k == 0 { let rest: Vec<Letter> = []; for z in 1..t.letters.len() { rest.push(t.letters[z].clone()) }; t.letters = move rest } else { t.drop_letter(k) }
+            }
+        }
+        if t.wrong is .Some(x) { return .Some(x.clone()) }
+    }
+    // Everybody is there again, and in the end all agree on something new.
+    for i in 0..t.all.len() {
+        t.all[i].side = 0
+        if t.all[i].ballot is .None && t.all[i].disk is .Some(d) { t.life += 1; t.all[i].ballot = Ballot.read(d.view_of(), seed + 1000 * t.life) }
+    }
+    let highest = t.highest
+    for round in 0..200u64 {
+        for i in 0..t.all.len() { if t.all[i].ballot is .Some(b) { let c = b.clone(); c.tick(); t.settle(i, move c) } }
+        while t.letters.len() > 0 { let batch = std.mem.take(mut t.letters); for x in batch { t.letters.push(x.clone()); let k = t.letters.len() - 1; t.deliver(k); t.drop_letter(k) } ; if t.wrong is .Some(x) { return .Some(x.clone()) } }
+        if round == 100 { if t.leader() is .Some(l) && t.all[l].ballot is .Some(b) { let c = b.clone(); let _ = c.propose([1, 2, 3]); t.settle(l, move c) } }
+        if t.wrong is .Some(x) { return .Some(x.clone()) }
+    }
+    for v in t.all { if v.ballot is .Some(b) {
+        if b.page() != [1, 2, 3] || b.applied() <= highest { return .Some("in the end ${v.seat} has ${b.page()} at ${b.applied()} of $highest: ${t.show()}") }
+        // What is written down is enough to go on.
+        if v.disk is .Some(d) { if Ballot.read(d.view_of(), 1) is .Some(again) { if again.term() != b.term() || again.seat() != b.seat() { return .Some("the disk has something else") } } else { return .Some("the disk cannot be read") } }
+    } }
+    total.turned += t.count.turned; total.elected += t.count.elected; total.crashed += t.count.crashed; total.torn += t.count.torn
+    total.replaced += t.count.replaced; total.confirmed += t.count.confirmed; total.snaps += t.count.snaps
+    .None
+}
+fn Senate.show(t: Senate) -> str { let s = ""; for v in t.all { s.push("\n${v.seat} "); if v.ballot is .Some(b) { s.push("$b") } }; s }
+test "ballot: one course" (seed: u64, mut tape: std.Tape) {
+    let n = Tally {}
+    if course3([1u64, 3, 5][seed % 3], seed, mut tape, mut n) is .Some(x) { std.test.fail_msg("seed $seed: $x") }
+}
+@timeout(ms: 100000) test "ballot: random courses with one, three and five voters" {
+    let total = Tally {}
+    for seed in 0..3000u64 {
+        let tape = std.tape.fresh(seed)
+        if course3([1u64, 3, 5][seed % 3], seed, mut tape, mut total) is .Some(x) { std.test.fail_msg("seed $seed: $x") }
+    }
+    if total.elected < 7000 || total.replaced < 400 || total.confirmed < 2000 || total.torn < 400 || total.snaps < 200 { std.test.fail_msg("$total") }
+}
+test "ballot: a voter that votes again under its old number after losing its disk is noticed" {
+    let t = council(3, 1)
+    for _ in 0..40u64 { t.round() }
+    let l = t.leader() ?? 9
+    for k in 1..4u8 { if t.all[l].ballot is .Some(b) { let c = b.clone(); let _ = c.propose([k]); t.settle(l, move c) }; t.round(); t.round() }
+    let i = (l + 1) % 3
+    assert t.all[i].ballot is .Some(b) && b.page() == [3]
+    // The founders' first state, although it has promised more since.
+    let c = Ballot.found(t.all[i].seat, [1, 2, 3], [0], 9)
+    let seen = false
+    for _ in 0..8u64 {
+        if t.all[l].ballot is .Some(b) {
+            let x = b.clone()
+            x.tick()
+            for (to, body) in x.work().letters { if to == c.seat() && c.hear(t.all[l].seat, body.view_of()) is .Forgotten { seen = true } }
+            t.all[l].ballot = .Some(move x)
+        }
+    }
+    assert seen
+}
+fn Senate.round(mut t: Senate) {
+    for i in 0..t.all.len() { if t.all[i].ballot is .Some(b) { let c = b.clone(); c.tick(); t.settle(i, move c) } }
+    while t.letters.len() > 0 { t.deliver(0); let _ = try t.letters.remove(0) }
+}
+test "ballot: a copy goes on in the same way, and can be compared" {
+    let t = council(3, 4)
+    for _ in 0..20u64 { t.round() }
+    for v in t.all {
+        let .Some(b) = v.ballot else { return }
+        let c = b.clone()
+        assert c == b && c.hash() == b.hash()
+        c.tick()
+        assert c != b
+        let d = b.clone()
+        d.tick()
+        assert c == d && c.work().letters.len() == d.work().letters.len() && c == d
+    }
+}
+fn babble(seed: u64, mut tape: std.Tape) {
+    let bytes: Vec<u8> = []
+    for _ in 0..tape.pick(40) { bytes.push(tape.pick(256).to_u8()) }
+    let from = tape.pick(4) + seed % 2
+    let t = council(3, 7)
+    for _ in 0..tape.pick(20) { t.round() }
+    let .Some(b) = t.all[0].ballot else { return }
+    let c = b.clone()
+    let _ = c.hear(from, bytes.view_of())
+    let _ = c.work()
+    // Letters that are nearly right.
+    for _ in 0..6u64 {
+        let m = pact.pb.Message { kind: .Some([pact.pb.MessageType.MsgApp, .MsgAppResp, .MsgSnap, .MsgHeartbeat, .MsgHeartbeatResp, .MsgVote, .MsgVoteResp, .MsgPreVoteResp, .MsgTimeoutNow, .MsgProp, .MsgHup][tape.pick(11)]), to: .Some(1), from: .Some(2), term: .Some(tape.pick(6)), log_term: .Some(tape.pick(6)), index: .Some(tape.pick(12)), commit: .Some(tape.pick(12)), reject: .Some(tape.pick(2) == 0), reject_hint: .Some(tape.pick(12)) }
+        for _ in 0..tape.pick(3) { m.entries.push(pact.pb.Entry { index: .Some(tape.pick(12)), term: .Some(tape.pick(5)), kind: .Some([pact.pb.EntryType.EntryNormal, .EntryConfChange, .EntryConfChangeV2][tape.pick(3)]), data: .Some(bytes.clone()) }) }
+        if tape.pick(2) == 0 { for i in 0..m.entries.len() { m.entries[i].index = .Some(m.index() + 1 + i); m.entries[i].term = m.log_term } }
+        if tape.pick(2) == 0 { m.snapshot = .Some(pact.pb.Snapshot { data: .Some(bytes.clone()), metadata: .Some(pact.pb.SnapshotMetadata { index: .Some(tape.pick(20)), term: .Some(tape.pick(6)), conf_state: .Some(pact.pb.ConfState { voters: [1, tape.pick(3), 3], voters_outgoing: if tape.pick(3) == 0 { [tape.pick(3), 2] } else { [] }, learners: if tape.pick(5) == 0 { [4] } else { [] }, auto_leave: .Some(tape.pick(2) == 0) }) }) }) }
+        if c.hear(2, m.encode().view_of()) is .Forgotten { return }
+        let _ = c.work()
+        if tape.pick(3) == 0 { c.tick(); let _ = c.work() }
+    }
+    let _ = Ballot.read(bytes.view_of(), 1)
+}
+test "ballot: arbitrary bytes do no harm" (seed: u64, mut tape: std.Tape) { babble(seed, mut tape) }
+test "ballot: arbitrary bytes, many times" { for seed in 0..6000u64 { let tape = std.tape.fresh(seed); babble(seed, mut tape) } }
+test "ballot: what is on the disk is read only if it is right" {
+    let t = council(3, 7)
+    for _ in 0..20u64 { t.round() }
+    let l = t.leader() ?? 9
+    let .Some(b) = t.all[l].ballot else { return }
+    let good = b.write()
+    assert Ballot.read(good.view_of(), 1) is .Some(_)
+    assert Ballot.read([1, 2, 3], 1) is .None && Ballot.read([], 1) is .None
+    for i in 0..good.len() { let bad = good.clone(); bad[i] = bad[i] ^ 0x55; if Ballot.read(bad.view_of(), 1) is .Some(x) { x.tick(); let _ = x.work() } }
+}
+test "ballot: nobody has more than its leader" {
+    let t = council(3, 7)
+    for _ in 0..20u64 { t.round() }
+    let l = t.leader() ?? 9
+    let .Some(b) = t.all[l].ballot else { return }
+    let c = b.clone()
+    let from = c.seat() % 3 + 1
+    let m = pact.pb.Message { kind: .Some(.MsgAppResp), to: .Some(c.seat()), from: .Some(from), term: .Some(c.term()), index: .Some(c.applied() + 1) }
+    assert c.hear(from, m.encode().view_of()) is .Nonsense
+    m.index = .Some(c.applied())
+    assert c.hear(from, m.encode().view_of()) is .Fine && c.hear(from % 3 + 1, m.encode().view_of()) is .Nonsense
+}

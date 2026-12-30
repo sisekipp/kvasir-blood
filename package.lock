@@ -30,6 +30,26 @@ Lock {
       caps: [.Fs]
     }
     LockedDep {
+      name: "pact"
+      url: "https://github.com/thevilledev/blood-pact.git"
+      version: "0.2.0"
+      ref: "refs/tags/v0.2.0"
+      commit: "4628c33b57a51674ff033440b6ee8fad8d92c8a2"
+      hash: "blake3:6a5d0084df096ec1aac24da306a10c8a5060159b0b42b5c84459ca161a87b982"
+      path: "pkg/pact"
+      deps: ["pact.pb"]
+    }
+    LockedDep {
+      name: "pact.pb"
+      url: "https://github.com/thevilledev/blood-pact.git"
+      version: "0.2.0"
+      ref: "refs/tags/v0.2.0"
+      commit: "4628c33b57a51674ff033440b6ee8fad8d92c8a2"
+      hash: "blake3:a08358e4c8e7092ec670a5779259b048f69b3f88fd41f947dcd2a1c9a7b8db19"
+      path: "pkg/pact/pb"
+      deps: ["proto"]
+    }
+    LockedDep {
       name: "pg"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"

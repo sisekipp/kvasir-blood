@@ -81,7 +81,20 @@ Blood itself has no Raft. Six libraries were found. Four of them can be consider
 
 The notebook is a service with two functions, `read` and `write`. Everything that a voter must not forget is a few kilobytes: its number, its vote, the page, and the changes after it. It is written as a whole to a new file, brought to the disk, and put in the place of the old one, before the voter sends anything. Tried here with 4 KB: 0.4 ms as the median, 1.5 ms at worst in 99 of 100 cases. A check sum notices damage, and then the voter does not start.
 
-**What is not known yet.** The libraries were only read, and not run. All of them are a few days old, and Blood Pact calls itself experimental. So the first task is a trial, before anything is built on it: its own tests, our random courses with three voters, and whether its state can be compared and copied as `kvasir.testkit` needs it. It is used in one file only. If it fails, AnonJon's core takes its place. That one is smaller and can be compared already, and only the question to the majority has to be added.
+**The trial.** All of these libraries are a few days old, and Blood Pact calls itself experimental. So it was tried before anything was built on it:
+
+| Question | Result |
+| --- | --- |
+| Its own tests | All 575 pass with Blood 0.0.28 |
+| Does it get access to anything? | No. `pact` and `pact.pb` are pinned to `v0.2.0` with their commit and the hash of their contents in `package.lock`, and have `caps: []` |
+| Do two ever decide differently? | No. 3,000 random courses with one, three and five voters that are killed, cut off, and lose their disks, with power cuts before and after writing, and with letters that get lost, come twice, or in any order. More than 7,000 elections and 400 replaced voters. In every one, all voters had the same page at the same place, no election had two leaders, and in the end all agreed on something new |
+| Does a leader notice that it was replaced? | Yes. Whenever a majority confirmed a leader, it knew everything that anybody had known when it asked |
+| Can its state be copied and compared? | Yes, with functions of our own. Only its next random number cannot be seen, so two equal voters can differ in when they want to lead for the next time |
+| Arbitrary bytes | It stops the whole program when something contradicts itself. So letters are checked before it sees them |
+
+Two things came up. A page that got lost on its way made the leader wait forever, so our wrapper tells the library that it has arrived, and the next sign of life shows whether that is true. And a voter that has forgotten something would have ended its program. Now it notices that, falls silent, and says so.
+
+It is used in one file, `cluster/ballot.blood`. If it has to go one day, AnonJon's core could take its place.
 
 ### 3. The store refuses the old owner
 
@@ -281,9 +294,9 @@ A restart by supervision does not touch the membership. What a node owns lies in
 
 ## Risks / Trade-offs
 
-- [The library is young, and nobody has run it for long] → The trial comes first. Only its core is used, in one file, and there is a second candidate. Even if it decided wrongly, the store would refuse the old owner, so what is stored is safe.
+- [The library is young, and nobody has run it for long] → The trial came first. Only its core is used, in one file, and there is a second candidate. Even if it decided wrongly, the store would refuse the old owner, so what is stored is safe.
 - [The library changes, or is given up] → It is pinned to a version and its contents are locked. The license allows us to go on with a copy. Its `NOTICE` has to be passed on with programs, and the guide says so.
-- [Blood 0.0.28 is needed] → Tried with a copy of this repository: the PostgreSQL package needs changes in seven places, because `pg` wants encryption to be provided now. Besides that, two package files need a line each. The 457 tests of all other packages pass. The benchmarks were not compared yet.
+- [Blood 0.0.28 is needed] → Done: the PostgreSQL package needed changes in seven places, because `pg` wants encryption to be provided now. All tests pass, and the benchmarks are not slower.
 - [More than half of the voters have lost their disks] → The cluster stands still, and nobody but a person can decide what holds. The guide says how to found it anew. Stored actors lose nothing by that.
 - [Somebody runs all voters on one machine] → Then they fail together. The guide says so.
 - [PostgreSQL has a [standby](https://www.postgresql.org/docs/16/high-availability.html) that takes over] → It has to replicate synchronously, because one that has missed the last term would let an old owner in again. The guide says so.
@@ -295,4 +308,4 @@ A restart by supervision does not touch the membership. What a node owns lies in
 
 ## Open Questions
 
-None that hold up the start. The trial decides whether the library stays, and if not, this design is updated first. The length of the lease and the number of slots can be changed after the first measurements.
+None that hold up the start. The length of the lease and the number of slots can be changed after the first measurements.

@@ -3,8 +3,8 @@
 ## 1. The trial
 
 - [x] 1.1 Move Kvasir to Blood 0.0.28, with the changes to the PostgreSQL package. Verify with all existing tests and checks, and that the benchmarks do not get slower
-- [ ] 1.2 Read the source of `pact` and `pact.pb`, run their own tests, and pin version 0.2.0 with its contents and without any access. Write the results into the design
-- [ ] 1.3 Put the core into one file behind a few functions of our own. Verify with random courses of three and five voters that no two leaders decide differently, that nothing agreed on is lost, and that its state can be copied and compared in a rehearsal. **If that fails, stop, update the design for the second candidate, and tell the user**
+- [x] 1.2 Read the source of `pact` and `pact.pb`, run their own tests, and pin version 0.2.0 with its contents and without any access. Write the results into the design
+- [x] 1.3 Put the core into one file behind a few functions of our own. Verify with random courses of three and five voters that no two leaders decide differently, that nothing agreed on is lost, and that its state can be copied and compared in a rehearsal. **If that fails, stop, update the design for the second candidate, and tell the user**
 
 ## 2. The protocol
 

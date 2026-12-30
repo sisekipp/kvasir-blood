@@ -1,0 +1,270 @@
+/// The only file that uses the library for Raft. It keeps one page that the voters agree on, as bytes,
+/// and knows nothing about what is written on it.
+namespace kvasir.cluster
+
+/// One voter. It has neither a clock nor files nor a network: somebody counts for it, writes down what it
+/// must not forget, and carries its letters.
+pub struct Ballot {
+    priv node: pact.RawNode<pact.MemoryStorage>
+    /// The voters after everything that was applied. The page of that moment is in the snapshot.
+    priv voters: pact.pb.ConfState
+    /// Counts the questions whether this one still leads.
+    priv asked: u64 = 0
+}
+
+/// What has to be done after something has happened, in this order.
+pub struct Outcome {
+    /// `Ballot.write` has to be on the disk before anything else is done. If that fails, nobody may learn
+    /// of the rest.
+    pub dirty: bool = false
+    /// For the voters with these numbers.
+    pub letters: Vec<(u64, Vec<u8>)> = []
+    /// The page has changed.
+    pub turned: bool = false
+    /// The majority has confirmed that this one led after the question with this number was asked.
+    pub leads: Option<u64> = .None
+}
+
+/// Signs of life are sent with every tick, and after so many without any, somebody else wants to lead. The
+/// library adds a random part, up to twice as many.
+const PATIENCE: u64 = 6
+/// Longer than any page.
+const LONGEST: u64 = 4194304
+/// Beyond that, a number can only be a mistake.
+const HIGHEST: u64 = 0x4000_0000_0000_0000
+
+/// The first voter of a cluster, or one of the first. Each begins with the same page and the same voters.
+pub fn Ballot.found(seat: u64, voters: Vec<u64>, page: Vec<u8>, seed: u64) -> Ballot {
+    let first = pact.pb.ConfState { voters: voters.clone(), auto_leave: .Some(false) }
+    let store = pact.MemoryStorage.new()
+    let about = pact.pb.SnapshotMetadata { conf_state: .Some(first.clone()), index: .Some(1), term: .Some(1) }
+    let done = try store.apply_snapshot(pact.pb.Snapshot { data: .Some(page.clone()), metadata: .Some(about) })
+    assert done.is_ok()
+    store.set_hard_state(pact.pb.HardState { term: .Some(1), vote: .Some(0), commit: .Some(1) })
+    start(seat, move store, first, seed)
+}
+
+/// A voter that was added later. It knows nothing, and gets everything from the one that leads.
+pub fn Ballot.added(seat: u64, seed: u64) -> Ballot { start(seat, pact.MemoryStorage.new(), pact.pb.ConfState { auto_leave: .Some(false) }, seed) }
+
+fn start(seat: u64, move store: pact.MemoryStorage, voters: pact.pb.ConfState, seed: u64) -> Ballot {
+    let applied = pact.Storage.first_index(store) - 1
+    let config = pact.Config { id: seat, election_tick: PATIENCE, heartbeat_tick: 1, applied, max_size_per_msg: LONGEST, max_inflight_msgs: 16, check_quorum: true, pre_vote: true, step_down_on_removal: true, disable_proposal_forwarding: true, seed }
+    // It only refuses settings that make no sense.
+    loop { match try pact.RawNode.new(config, store.clone()) { .Ok(node) => return Ballot { node: move node, voters: voters.clone() }, .Err(_) => assert false } }
+}
+
+/// Everything that this voter must not forget.
+pub fn Ballot.write(b: Ballot) -> Vec<u8> {
+    let store = b.node.raft.raft_log.storage
+    let snap = (try pact.Storage.snapshot(store)).ok() ?? pact.pb.Snapshot {}
+    let kept = kvasir.cluster.words.Kept { seat: b.node.raft.id, snapshot: snap.encode(), promise: store.hard_state().encode() }
+    for e in b.entries() { kept.entries.push(e.encode()) }
+    kept.encode()
+}
+fn Ballot.entries(b: Ballot) -> Vec<pact.pb.Entry> {
+    let store = b.node.raft.raft_log.storage
+    let (from, to) = (pact.Storage.first_index(store), pact.Storage.last_index(store) + 1)
+    if from == to { return [] }
+    (try pact.Storage.entries(store, from, to, pact.NO_LIMIT)).ok() ?? []
+}
+
+/// `None` if this was not written by `write`.
+pub fn Ballot.read(bytes: [u8], seed: u64) -> Option<Ballot> {
+    let standard = proto.Options.standard()
+    let kept = (try kvasir.cluster.words.Kept.decode(bytes, standard)).ok()?
+    let snap = (try pact.pb.Snapshot.decode(kept.snapshot.view_of(), standard)).ok()?
+    let promise = (try pact.pb.HardState.decode(kept.promise.view_of(), standard)).ok()?
+    if kept.seat == 0 || kept.seat >= HIGHEST || (!snap.is_empty() && !is_fine(snap)) { return .None }
+    let last = snap.index()
+    let term = snap.term()
+    let entries: Vec<pact.pb.Entry> = []
+    for x in kept.entries {
+        let e = (try pact.pb.Entry.decode(x.view_of(), standard)).ok()?
+        if e.index() != last + 1 || e.term() < term || e.term() == 0 { return .None }
+        last = e.index(); term = e.term()
+        entries.push(move e)
+    }
+    if promise.commit() < snap.index() || promise.commit() > last || promise.term() < term || promise.term() >= HIGHEST { return .None }
+    let store = pact.MemoryStorage.new()
+    if !snap.is_empty() { (try store.apply_snapshot(snap)).ok()? }
+    store.append(entries.view_of())
+    store.set_hard_state(move promise)
+    .Some(start(kept.seat, move store, snap.conf_state(), seed))
+}
+
+/// The number of this voter. It never changes, and nobody else ever gets it.
+pub fn Ballot.seat(b: Ballot) -> u64 { b.node.raft.id }
+/// The page that holds. Empty if this voter was added and knows nothing yet.
+pub fn Ballot.page(b: Ballot) -> Vec<u8> {
+    let snap = (try pact.Storage.snapshot(b.node.raft.raft_log.storage)).ok() ?? pact.pb.Snapshot {}
+    snap.data().to_vec()
+}
+/// Those who vote now. While somebody is being replaced these are both groups.
+pub fn Ballot.voters(b: Ballot) -> Vec<u64> {
+    let all = b.voters.voters.clone()
+    for v in b.voters.voters_outgoing { if !all.contains(v) { all.push(v) } }
+    all
+}
+/// Whether a voter is being replaced at the moment.
+pub fn Ballot.is_between(b: Ballot) -> bool { b.voters.voters_outgoing.len() > 0 }
+/// Whether this one leads, as far as it knows. Only `ask` tells for sure.
+pub fn Ballot.leads(b: Ballot) -> bool { b.node.raft.state is .Leader }
+/// The one that leads, as far as this one knows.
+pub fn Ballot.leader(b: Ballot) -> Option<u64> { if b.node.raft.lead == 0 { .None } else { .Some(b.node.raft.lead) } }
+/// The present election. There is never more than one leader in it.
+pub fn Ballot.term(b: Ballot) -> u64 { b.node.raft.term }
+/// Everything up to this place was applied. See `propose`.
+pub fn Ballot.applied(b: Ballot) -> u64 { b.node.raft.raft_log.applied }
+
+/// Call it at regular intervals.
+pub fn Ballot.tick(mut b: Ballot) { b.node.tick() }
+
+/// Proposes a page. It holds as soon as `work` says that the page has turned. The answer is the place in
+/// the log: when `applied` has reached it and the page is another one, then somebody else was faster.
+/// `None` if this one does not lead.
+pub fn Ballot.propose(mut b: Ballot, move page: Vec<u8>) -> Option<u64> {
+    if !b.leads() { return .None }
+    if (try b.node.propose(.Some(move page))).is_err() { return .None }
+    .Some(b.node.raft.raft_log.last_index())
+}
+/// Proposes a page and that one voter takes the place of another one. Both hold at the same time.
+pub fn Ballot.replace(mut b: Ballot, old: u64, new: u64, move page: Vec<u8>) -> Option<u64> {
+    if !b.leads() || b.is_between() { return .None }
+    let change = pact.pb.ConfChangeV2 {
+        changes: [pact.pb.ConfChangeSingle { kind: .Some(.ConfChangeRemoveNode), node_id: .Some(old) }, pact.pb.ConfChangeSingle { kind: .Some(.ConfChangeAddNode), node_id: .Some(new) }]
+        context: .Some(move page)
+    }
+    if !b.can_replace(change) || (try b.node.propose_conf_change(.V2(change))).is_err() { return .None }
+    .Some(b.node.raft.raft_log.last_index())
+}
+fn Ballot.can_replace(b: Ballot, c: pact.pb.ConfChangeV2) -> bool {
+    if c.changes.len() != 2 || b.is_between() { return false }
+    let (old, new) = (c.changes[0].node_id(), c.changes[1].node_id())
+    c.changes[0].kind() is .ConfChangeRemoveNode && c.changes[1].kind() is .ConfChangeAddNode && new != 0 && new < HIGHEST && b.voters.voters.contains(old) && !b.voters.voters.contains(new)
+}
+
+/// Asks the other voters whether this one still leads. `work` says when a majority has confirmed it.
+pub fn Ballot.ask(mut b: Ballot) -> Option<u64> {
+    if !b.leads() { return .None }
+    b.asked += 1
+    let mark: Vec<u8> = []
+    mark.push_u64_le(b.asked)
+    b.node.read_index(.Some(move mark))
+    .Some(b.asked)
+}
+
+/// Makes another voter the leader, for one that leaves.
+pub fn Ballot.hand_over(mut b: Ballot, to: u64) { if b.leads() && b.voters.voters.contains(to) { b.node.transfer_leader(to) } }
+
+pub enum Heard {
+    Fine
+    /// Nothing that a voter of this cluster would say.
+    Nonsense
+    /// The leader says that this voter had agreed to something that it does not know. So it was started with
+    /// something old, and must not vote any more.
+    Forgotten
+}
+
+/// A letter from the voter with this number. Arbitrary bytes do no harm.
+pub fn Ballot.hear(mut b: Ballot, from: u64, bytes: [u8]) -> Heard {
+    let m: Option<pact.pb.Message> = (try pact.pb.Message.decode(bytes, proto.Options.standard())).ok()
+    let .Some(x) = move m else { return .Nonsense }
+    let last = b.node.raft.raft_log.last_index()
+    if x.from() != from || from == 0 || x.to() != b.seat() || from == b.seat() || x.term() == 0 || x.term() >= HIGHEST || x.responses.len() > 0 { return .Nonsense }
+    let is_led = x.term() == b.term() && b.leads()
+    let ok = match x.kind() {
+        .MsgVote => true, .MsgPreVote => true, .MsgVoteResp => true, .MsgPreVoteResp => true, .MsgHeartbeatResp => true, .MsgTimeoutNow => true,
+        // Nobody can have more than its leader.
+        .MsgAppResp => !is_led || (x.index() <= last && x.reject_hint() <= last),
+        .MsgHeartbeat => {
+            if is_led { return .Nonsense }
+            if x.term() >= b.term() && x.commit() > last { return .Forgotten }
+            true
+        }
+        .MsgApp => {
+            if x.index() >= HIGHEST || x.log_term() > x.term() { return .Nonsense }
+            let next = x.index() + 1
+            for e in x.entries {
+                if e.index() != next || e.term() == 0 || e.term() > x.term() || !is_known(e) { return .Nonsense }
+                next += 1
+            }
+            !is_led
+        }
+        .MsgSnap => if x.snapshot is .Some(s) { !is_led && s.term() <= x.term() && is_fine(s) } else { false },
+        _ => false,
+    }
+    if !ok { return .Nonsense }
+    // The library refuses answers of somebody who does not vote any more. That is no mistake of anybody.
+    let _ = (try b.node.step(move x)).is_ok()
+    .Fine
+}
+fn is_known(e: pact.pb.Entry) -> bool { match e.kind() { .EntryNormal => true, .EntryConfChangeV2 => true, _ => false } }
+fn is_set(ids: [u64]) -> bool {
+    for i in 0..ids.len() {
+        if ids[i] == 0 || ids[i] >= HIGHEST { return false }
+        for k in 0..i { if ids[k] == ids[i] { return false } }
+    }
+    ids.len() <= 9
+}
+/// Whether the library can go on from this.
+fn is_fine(s: pact.pb.Snapshot) -> bool {
+    let v = s.conf_state()
+    s.index() > 0 && s.index() < HIGHEST && s.term() > 0 && s.term() < HIGHEST && v.voters.len() > 0 && is_set(v.voters.view_of()) && is_set(v.voters_outgoing.view_of()) && v.learners.len() == 0 && v.learners_next.len() == 0
+        && (v.voters_outgoing.len() > 0 || !v.auto_leave()) && v.unknown == proto.UnknownFields.empty()
+}
+
+/// Everything that is to be done now. Call it after each of the functions above.
+pub fn Ballot.work(mut b: Ballot) -> Outcome {
+    let out = Outcome {}
+    while b.node.has_ready() {
+        let r = b.node.ready()
+        if r.snapshot is .Some(s) {
+            if !s.is_empty() && (try b.node.raft.raft_log.storage.apply_snapshot(s)).is_ok() { b.voters = s.conf_state(); out.dirty = true; out.turned = true }
+        }
+        if r.entries.len() > 0 { b.node.raft.raft_log.storage.append(r.entries.view_of()); out.dirty = true }
+        if r.hard_state is .Some(h) { b.node.raft.raft_log.storage.set_hard_state(h.clone()); out.dirty = true }
+        for m in r.messages { out.letters.push((m.to(), m.encode())) }
+        for e in r.committed_entries { if b.apply(e) { out.turned = true } }
+        for q in r.read_states { if q.request_ctx.len() == 8 { out.leads = .Some(std.bytes.load_u64_le(q.request_ctx.view_of(), 0)) } }
+        b.node.advance()
+        // The leader would wait forever for an answer to a page that got lost. This way it asks with its
+        // next sign of life what the other one has, and sends the page again if necessary.
+        for m in r.messages { if m.kind() is .MsgSnap { b.node.report_snapshot(m.to(), .Finish) } }
+    }
+    out
+}
+/// Something was agreed on. The log ends here for this voter, because the page is all that counts.
+fn Ballot.apply(mut b: Ballot, e: pact.pb.Entry) -> bool {
+    let page = match e.kind() {
+        .EntryNormal => if e.data().len == 0 { Option<Vec<u8>>.None } else { Option<Vec<u8>>.Some(e.data().to_vec()) },
+        _ => {
+            let c = (try pact.pb.ConfChangeV2.decode(e.data(), proto.Options.standard())).ok() ?? pact.pb.ConfChangeV2 {}
+            let leaves = c.changes.len() == 0 && b.is_between()
+            // Everybody decides the same here, because everybody has the same voters at this place.
+            if leaves || b.can_replace(c) { b.voters = b.node.apply_conf_change(.V2(c.clone())) }
+            if leaves || c.context().len == 0 { Option<Vec<u8>>.None } else { Option<Vec<u8>>.Some(c.context().to_vec()) }
+        }
+    }
+    let turned = page is .Some(_)
+    let now = page ?? b.page()
+    let _ = try b.node.raft.raft_log.storage.create_snapshot(e.index(), .Some(b.voters.clone()), .Some(now))
+    let _ = try b.node.raft.raft_log.storage.compact(e.index())
+    turned
+}
+
+/// For a rehearsal, which compares states. The library has no way to look at its next random number, so two
+/// voters that are equal here can differ in when they want to lead for the next time.
+fn Ballot.picture(b: Ballot) -> str {
+    let r = b.node.raft
+    let line = "${r.id} ${r.term} ${r.vote} ${r.lead} ${b.leads()} ${r.election_elapsed} ${r.heartbeat_elapsed} ${r.randomized_election_timeout} ${r.lead_transferee} ${r.pending_conf_index} ${r.uncommitted_size} ${r.raft_log.to_str()} ${b.asked} ${r.trk.config.to_str()}"
+    for i in 0..r.trk.progress.ids.len() { let p = r.trk.progress.vals[i]; line.push(" ${r.trk.progress.ids[i]}:${p.to_str()}${p.recent_active}${p.sent_commit}") }
+    for i in 0..r.trk.votes.ids.len() { line.push(" ${r.trk.votes.ids[i]}=${r.trk.votes.vals[i]}") }
+    for q in r.read_only.unconfirmed_reads { line.push(" ?${q.index}") }
+    for i in 0..r.read_only.acks.ids.len() { line.push(" ${r.read_only.acks.ids[i]}+${r.read_only.acks.vals[i]}") }
+    line.push(" ${r.read_only.confirmed_reads} ${r.pending_read_index_messages.len()}")
+    line
+}
+impl std.Eq for Ballot { fn eq(a: Self, b: Self) -> bool { a.picture() == b.picture() && a.write() == b.write() } }
+impl std.Hash for Ballot { fn hash(a: Self) -> u64 { a.write().hash() ^ a.picture().hash() } }
+impl std.Show for Ballot { fn show(a: Self, mut out: str) { out.push("Ballot(${a.picture()})") } }
