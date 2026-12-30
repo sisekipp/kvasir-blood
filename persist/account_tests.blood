@@ -39,6 +39,8 @@ impl Remembers<Ev> for Purse { fn apply(mut p: Self, move e: Ev) { match e { .Pa
     Book(Journal<Bm>), Acct(Acct), Nobody,
     /// Pays in once, or lets it fail if `cents` is 0, and remembers what it hears: the balance, or `None` if there was no answer.
     Payer { to: kvasir.actor.Ref<Bm>, cents: u64, heard: Option<Option<u64>> },
+    /// Those of `view_tests.blood`.
+    Sum(Sum), Post(Post),
 }
 const KEY: u64 = 9
 
@@ -93,10 +95,12 @@ fn bank(mut a: Bank, move e: kvasir.actor.Event<Bm, SaveError>, c: kvasir.actor.
             a = .Payer { to, cents, heard: now }
             .Ok(.Continue)
         }
+        .Sum(x) => { let s = move x; let next = sum(mut s, move e, c); a = .Sum(move s); next }
+        .Post(x) => { let p = move x; let next = post(mut p, move e, c); a = .Post(move p); next }
         .Nobody => .Ok(.Stop)
     }
 }
-fn again(move a: Bank) -> Bank { match move a { .Book(j) => .Book(j.renewed()), .Acct(s) => .Acct(Acct { saved: s.saved.renewed(), hasty: s.hasty }), .Payer { to, cents, heard } => .Payer { to, cents, heard }, .Nobody => .Nobody } }
+fn again(move a: Bank) -> Bank { match move a { .Book(j) => .Book(j.renewed()), .Acct(s) => .Acct(Acct { saved: s.saved.renewed(), hasty: s.hasty }), .Payer { to, cents, heard } => .Payer { to, cents, heard }, .Sum(s) => .Sum(Sum { view: s.view.renewed(), ..s }), .Post(p) => .Post(Post { reader: p.reader.renewed(), ..p }), .Nobody => .Nobody } }
 
 @derive(Copy) struct Banks {}
 impl kvasir.actor.App<Bank, Bm, SaveError> for Banks {

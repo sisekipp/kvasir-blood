@@ -18,8 +18,8 @@ layer Shaky(every: u64): Store {
 
 /// Pays into its own account until there is enough. Whatever is safe goes into `safe`.
 struct Hand { saved: Saved<Purse, Ev, u64, Bm>, number: u64 }
-enum Mill { Root { open: u64 }, Book(Journal<Bm>), Hand(Hand), Nobody }
-@derive(Copy) struct Order { hands: u64, goal: u64, ends_early: bool }
+enum Mill { Root { open: u64 }, Book(Journal<Bm>), Hand(Hand), Sum { view: View<Ledger, Bm>, goal: u64 }, Nobody }
+@derive(Copy) struct Order { hands: u64, goal: u64, ends_early: bool, views: u64 = 0 }
 /// What the hands have seen: the highest balance that was safe, the restarts, and whether a balance was ever lower than that.
 struct Board { safe: std.sync.Mutex<Vec<u64>>, wrong: std.sync.Atomic<u64>, restarts: std.sync.Atomic<u64> }
 
@@ -30,10 +30,14 @@ fn grind(mut m: Mill, move e: kvasir.actor.Event<Bm, SaveError>, c: kvasir.actor
         .Root { open } => {
             let left = open
             if e is .Started {
-                let r: Result<kvasir.actor.Ref<Call<Bm>>, kvasir.actor.SpawnRefused<Mill>> = c.spawn(Mill.Book(Journal.new()))
+                let r: Result<kvasir.actor.Ref<Call<Bm>>, kvasir.actor.SpawnRefused<Mill>> = c.spawn(Mill.Book(if o.views > 0 { Journal.new<Bm>().logged(Logging { until: ["sum/0", "sum/1"] }) } else { Journal.new() }))
                 if move r is .Ok(j) { for n in 0..o.hands {
                     let h: Result<kvasir.actor.Ref<Bm>, kvasir.actor.SpawnRefused<Mill>> = c.spawn(Mill.Hand(Hand { saved: Saved.new(KEY, "hand/$n", j, Purse { cents: 0 }, Saving { whole_after: 7 }), number: n }))
                     if h.is_ok() { left += 1 }
+                }
+                for n in 0..o.views {
+                    let v: Result<kvasir.actor.Ref<Bm>, kvasir.actor.SpawnRefused<Mill>> = c.spawn(Mill.Sum { view: View.new(KEY, "sum/$n", j, Ledger {}, Viewing { store_after: 1 + 50 * n }), goal: o.hands * o.goal })
+                    if v.is_ok() { left += 1 }
                 } }
             }
             if e is .ChildEnded { .. } { left = left.saturating_sub(1) }
@@ -51,6 +55,16 @@ fn grind(mut m: Mill, move e: kvasir.actor.Event<Bm, SaveError>, c: kvasir.actor
             let h = move x
             let next = pay_in(mut h, move e, c, o, b)
             m = .Hand(move h)
+            next
+        }
+        .Sum { view: x, goal } => {
+            let view = move x
+            match move e { .Answered { ask, msg: .Told(t) } => { let _ = view.heard(ask, move t) }, .Unanswered { ask } => { let _ = view.missed(ask) }, _ => {} }
+            let next = view.flow(c)
+            if view.state().wrong > 0 || view.state().payments > goal { let _ = b.wrong.fetch_add(1, .AcqRel) }
+            // Whoever has counted all payments leaves, and nobody else can.
+            if view.state().cents() == goal { next = .Ok(.Stop) }
+            m = .Sum { view: move view, goal }
             next
         }
         .Nobody => .Ok(.Stop)
@@ -86,14 +100,14 @@ fn pay_in(mut h: Hand, move e: kvasir.actor.Event<Bm, SaveError>, c: kvasir.acto
 }
 fn mend(move m: Mill, b: Board) -> Mill {
     let _ = b.restarts.fetch_add(1, .AcqRel)
-    match move m { .Book(j) => .Book(j.renewed()), .Hand(h) => .Hand(Hand { saved: h.saved.renewed(), number: h.number }), .Root { open } => .Root { open }, .Nobody => .Nobody }
+    match move m { .Book(j) => .Book(j.renewed()), .Hand(h) => .Hand(Hand { saved: h.saved.renewed(), number: h.number }), .Root { open } => .Root { open }, .Sum { view, goal } => .Sum { view: view.renewed(), goal }, .Nobody => .Nobody }
 }
 /// What each hand has in the end, and how many restarts there were.
 fn turn_mill(o: Order, workers: u64) -> (Vec<u64>, u64) needs { Store, std.tasks.Tasks, std.sys.Clock, std.test.Asserts } {
     let none: Vec<u64> = []
     for _ in 0..o.hands { none.push(0) }
     let b = Board { safe: std.sync.Mutex.new(move none), wrong: std.sync.Atomic.new(0u64), restarts: std.sync.Atomic.new(0u64) }
-    let out = kvasir.actor.run_supervised<Mill, Bm, SaveError>(Mill.Root { open: 0 }, .{ workers: kvasir.actor.Workers(workers), max_actors: kvasir.actor.MaxActors(o.hands + 2), mailbox: 64 },
+    let out = kvasir.actor.run_supervised<Mill, Bm, SaveError>(Mill.Root { open: 0 }, .{ workers: kvasir.actor.Workers(workers), max_actors: kvasir.actor.MaxActors(o.hands + o.views + 2), mailbox: 64 },
         { (mut m: Mill, move e: kvasir.actor.Event<Bm, SaveError>, c: kvasir.actor.Context<Mill, Bm, SaveError>) -> Result<kvasir.actor.Next, SaveError> => grind(mut m, move e, c, o, b) },
         { (_m: Mill, _f: SaveError, _p: kvasir.actor.Past) -> kvasir.actor.Directive => .Restart { after: std.time.Duration { ns: 50_000 } } },
         { (move m: Mill) -> Mill => mend(move m, b) },
@@ -114,6 +128,19 @@ test "threads: nothing safe is lost when the store fails all the time" {
             for n in safe { assert n >= 60 }
             assert restarts > 10
         }
+    }
+}
+
+@timeout(ms: 60000)
+test "threads: two views count every payment once, with a store that fails" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        for workers in [1u64, 2, 4] {
+            let (safe, restarts) = provide { Shaky(9) } { turn_mill(Order { hands: 40, goal: 60, ends_early: false, views: 2 }, workers) }
+            for n in safe { assert n >= 60 }
+            assert restarts > 10
+        }
+        // And in the middle of everything, the program ends.
+        for round in 0..30u64 { let _ = provide { Memory } { turn_mill(Order { hands: 40, goal: 1 + round % 5, ends_early: true, views: 2 }, 1 + round % 4) } }
     }
 }
 

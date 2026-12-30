@@ -24,9 +24,9 @@ pub struct Trial {
 pub fn Trial.new() -> Trial { Trial { may: [Shelf.new()], lost: 0, kept: 0, batches: 0 } }
 
 /// Some of them are parts of others, and some have what may need care in a file or a query.
-priv const NAMES: u64 = 9
+priv const NAMES: u64 = 10
 priv fn name_at(i: u64) -> str {
-    match i { 1 => "a", 2 => "a\u{1}", 3 => "ab", 4 => "a/b", 5 => "b's \"x\"\\", 6 => "tab\tline\nend\r\\.", 7 => "ü€😀", 8 => "x".repeat(MAX_NAME), _ => "" }
+    match i { 1 => "a", 2 => "a\u{1}", 3 => "ab", 4 => "a/b", 5 => "b's \"x\"\\", 6 => "tab\tline\nend\r\\.", 7 => "ü€😀", 8 => "x".repeat(MAX_NAME), 9 => LOG, _ => "" }
 }
 priv fn body_at(mut t: std.Tape) -> str {
     let some = ["{\"a\":1}", "", "\\N", "\\.", "a\tb\nc\r\n\\n\\", "'; DROP TABLE x; --", "ü€😀", "null", " ", "\"\""]
@@ -123,14 +123,16 @@ priv fn grow(mut now: Shelf, mut batch: Vec<Change>, mut tape: std.Tape) {
 /// The largest record, and many changes at once.
 priv fn Trial.limits(mut t: Trial) -> Option<str> needs { Store } {
     let now = match t.arrive() { .Ok(.Some(s)) => s, .Ok(.None) => { return .Some("it cannot be opened again") }, .Err(x) => { return .Some(x) } }
-    let large: Vec<Change> = [.Put { name: "large", record: Record { number: 1, whole: true, body: "ü".repeat(MAX_RECORD / 2) } }]
+    // An event can be stored twice at once, for its actor and in the log.
+    let large: Vec<Change> = []
+    for name in ["large", "larger"] { large.push(.Put { name: name.clone(), record: Record { number: 1, whole: true, body: "ü".repeat(MAX_RECORD / 2) } }) }
     for i in 0..5000u64 { large.push(.Put { name: "many", record: Record { number: i + 1, whole: false, body: "$i" } }) }
     let after = now.clone()
     let _ = after.apply(large[0..])
-    if !t.store(large, after) { return .Some("a batch with a record of $MAX_RECORD bytes and 5000 others is refused") }
+    if !t.store(large, after) { return .Some("a batch with two records of $MAX_RECORD bytes and 5000 others is refused") }
     if (try Store.read("large", 0, 2)).ok() != .Some(after.read("large", 0, 2)) { return .Some("a record of $MAX_RECORD bytes comes back differently") }
     if (try Store.read("many", 2000, 1000)).ok() != .Some(after.read("many", 2000, 1000)) { return .Some("a thousand records come back differently") }
-    let gone: Vec<Change> = [.Drop { name: "large", first: 1, last: 1 }, .Drop { name: "many", first: 1, last: 5000 }]
+    let gone: Vec<Change> = [.Drop { name: "large", first: 1, last: 1 }, .Drop { name: "larger", first: 1, last: 1 }, .Drop { name: "many", first: 1, last: 5000 }]
     if !t.store(gone, now) { return .Some("removing is refused") }
     if (try Store.read("many", 0, 1)).ok() != .Some([]) { return .Some("a removed record is still there") }
     .None

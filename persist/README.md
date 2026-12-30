@@ -5,7 +5,7 @@ Actors whose state survives the end of the program. This is the guide. The
 [actors](../actor/README.md) first.
 
 [State and events](#state-and-events) · [Messages](#messages) · [The handler](#the-handler) · [The journal](#the-journal) ·
-[Choosing a store](#choosing-a-store) · [Failures](#failures) · [Whole states](#whole-states) · [Changing your types](#changing-your-types) ·
+[Choosing a store](#choosing-a-store) · [Failures](#failures) · [Whole states](#whole-states) · [The events of all actors](#the-events-of-all-actors) · [Changing your types](#changing-your-types) ·
 [How fast](#how-fast) · [Limits](#limits) · [Testing](#testing) · [A store of your own](#a-store-of-your-own)
 
 An actor does not store what it is, but what has happened to it. At the next start the events happen again, and the actor is
@@ -13,6 +13,7 @@ where it was.
 
 - **What was confirmed is there.** An answer goes out when everything before it is safe on the disk, and never earlier.
 - **You decide where it is stored:** in files, in SQLite, in PostgreSQL or in memory. That is one line in `main`.
+- **What concerns all of them has a place, too.** A view adds up the events of all actors, and counts each one exactly once.
 - **Many actors share one trip to the disk.** So a thousand waiting actors store about 470,000 events per second, although a
   single one that waits every time manages 8,000.
 - **An actor never sees half of its past.** Its messages wait until it knows everything, and a gap is an error.
@@ -193,6 +194,8 @@ Use a delay, as in the example. If the disk is full, trying again at once does n
 | `NoAnswer`, `NoJournal` | The journal is stuck or gone | If the journal comes back |
 | `Taken` | A second actor has recovered under this name | It would take the name back |
 | `Unreadable`, `Gap` | A record does not fit your types, or one is missing | No |
+| `Store(Incomplete)`, `NoLog`, `Missing` | See [the log](#what-a-log-costs-and-how-long-it-lasts) | No |
+| `Unfit` | `follow` could not use the entry in front of this position | No |
 | `TooLarge`, `BadName` | A record has more than 16 MiB, or the name is not allowed | No |
 
 ## Whole states
@@ -203,6 +206,113 @@ states, a large one suits large states.
 
 `forget` removes everything that is stored under the name, for example when a customer leaves. The actor starts from the
 beginning, and may go on under the same name.
+
+## The events of all actors
+
+How much money is in all piggy banks together? No single actor knows. If the journal keeps a **log**, it stores all events of all
+actors once more, in the order in which they became safe. From that, an actor can have a **view**: a state that follows from the
+events of all others. [`examples/family.blood`](../examples/family.blood) is a family with three piggy banks, whose parents always
+know the sum:
+
+```rust
+/// What the parents know: how much each child has.
+@derive(Eq, Hash, Show, std.Json) struct Child { name: str, cents: u64 }
+@derive(Eq, Hash, Show, std.Json) struct Savings { children: Vec<Child> = [] }
+
+/// The only place where it changes. Every event of every child comes by here once.
+impl kvasir.persist.Follows for Savings {
+    fn follow(mut s: Self, e: kvasir.persist.Entry) fails { kvasir.persist.Unfit } {
+        let i = s.place_of(e.name)
+        if e.body is .None {
+            // The child has forgotten everything.
+            s.children[i].cents = 0
+            return
+        }
+        match e.read<Event>()? {
+            .PaidIn { cents } => s.children[i].cents += cents
+            .Emptied => s.children[i].cents = 0
+        }
+    }
+}
+```
+
+`follow` only calculates, like `apply`. It gets every event as an `Entry` with the name of the actor and the number of the event, and
+`read` turns it into your type. Look at the name first if your actors have different kinds of events. Skip what you do not need.
+
+The view is a part of the state of its actor:
+
+```rust
+/// Tells the family how much there is, whenever that has changed.
+@derive(Eq, Hash, Show)
+struct Parents { view: kvasir.persist.View<Savings, Msg>, family: kvasir.actor.Ref<Msg>, told: u64 }
+
+fn Parents.handle(mut p: Parents, move e: kvasir.actor.Event<Msg, kvasir.persist.SaveError>, c: kvasir.actor.Context<Actor, Msg, kvasir.persist.SaveError>) -> Result<kvasir.actor.Next, kvasir.persist.SaveError> needs { std.sys.Clock } {
+    match move e {
+        .Answered { ask, msg: .Saved(t) } => { let _ = p.view.heard(ask, move t) }
+        .Unanswered { ask } => { let _ = p.view.missed(ask) }
+        _ => {}
+    }
+    let now = p.view.state().total()
+    if p.view.is_current() && now != p.told { p.told = now; let _ = c.tell(p.family, Msg.Together(now)) }
+    p.view.flow(c)
+}
+```
+
+Ask the journal for a log, and give the view a name that no other actor has:
+
+```rust
+    let journal: Result<kvasir.actor.Ref<kvasir.persist.Call<Msg>>, kvasir.actor.SpawnRefused<Actor>> = c.spawn(Actor.Journal(kvasir.persist.Journal.new<Msg>().logged()))
+    let .Ok(j) = journal else { return .None }
+    let view = kvasir.persist.View.new(1, "savings", j, Savings {})
+```
+
+- **Every event counts exactly once**, whatever fails. The state is stored together with its position after every 10,000 entries,
+  and after a restart the view reads on from there.
+- **It is up to date right after the confirmation**, not after a pause. The journal tells it at once, and nobody asks again and
+  again. `is_current` says whether the view has everything that was stored when it last heard from the journal.
+- **A new view begins with the first event** of the log, so you can add one years later.
+  `Viewing { from: kvasir.persist.Position.now() }` begins with what comes next.
+- **A slow view holds up nobody.** It gets the next events when it has finished with the last ones.
+
+### Doing something for each event
+
+If each event should have an effect outside, such as an e-mail, use a `Reader` instead of a `View`. `next` gives you one entry after
+the other, and `flow` asks for more:
+
+```rust
+    while goes && move p.reader.next() is .Some(x) {
+        p.sent.push((x.position.number, x.name.clone(), x.number))
+        if p.marks { p.reader.done(x.position) }
+```
+
+`Reader.named(key, name, journal)` goes on after the last `done` when it starts again.
+
+> [!IMPORTANT]
+> After a crash, the last effects can happen a second time, because nobody knows whether the e-mail was sent. None is left out.
+> `position.number` is the same each time, so the receiver can recognise it. If the receiver is a database, store the position
+> there in the same transaction, and begin with `Reader.new(key, journal, position)`. Then it happens exactly once.
+
+### What a log costs, and how long it lasts
+
+Every event is stored twice, so the store grows about twice as fast, and storing is 5 to 10% slower. Without a log, nothing changes.
+
+The log is kept for ever, unless you name everybody who needs it. Then the journal removes what all of them have read:
+
+```rust
+    let rules = Logging { until: ["fast", "slow"] }
+```
+
+A name in this list that never reads keeps everything. `journal.behind()` says how far each one is. A reader that comes too late
+gets `Missing`, and never goes on with a gap.
+
+> [!CAUTION]
+> When an actor calls `forget`, the log says so, and views get an `Entry` without a `body`. **Its old events stay in the log** until
+> they are removed. If you have to delete personal data, name your readers in `until`, or do not keep a log. The last record
+> always stays until the next event comes.
+
+If you turn on the log for a store that is in use already, the older events are not in it. The journal then fails with `Incomplete`,
+and does the same if the log was turned off for a while. `Logging { may_begin_now: true }` says that this is fine. Views that
+existed before get `Missing`, because they have missed something. Give them a new name.
 
 ## Changing your types
 
@@ -232,17 +342,31 @@ One actor that waits for each event manages 8,000 to 9,000 per second with files
 flush of its own. With a slower disk that number falls a lot, and those in the table much less. SQLite gets
 slower when the store grows and many actors take turns, because every event then changes another page.
 
+With a log, on a day on which the same machine was slower:
+
+| | Files | PostgreSQL | SQLite |
+|---|---|---|---|
+| 1,000 actors that wait, without a log | 0.33 | 0.12 | 0.099 |
+| With a log | 0.32 | 0.12 | 0.090 |
+| With a log and a view | 0.31 | 0.11 | 0.086 |
+| A view reads history | 5.1 to 5.3 | 3.4 to 3.6 | 3.9 to 4.0 |
+
+A view knows an event 3 to 7 microseconds after the actor that has stored it. While a view reads a long history, the others store at
+60 to 90% of their usual speed, because one actor does both.
+
 The journal needs 56 bytes for each name that was in use since the start, and nothing for each event.
 [`persist_bench`](../persist_bench/main.blood) is the program.
 
 ## Limits
 
-- A name has 1 to 1,000 bytes and no zero byte. A record has 16 MiB at most.
+- A name has 1 to 1,000 bytes, no zero byte, and does not begin with the byte 1. A record has 16 MiB at most.
 - Two actors with the same name take it away from each other. Only the last one can store, so nothing gets mixed up.
 - A state and an event cannot own anything, such as a connection.
 - Two actors do not store together. If money goes from one account to another, there are two events, and your messages connect
   them.
-- There is no way yet to read the events of all actors in one stream, or to move from one store to another.
+- An event may be 8 KiB smaller if there is a log. There is one log for each store, and it has only one order.
+- A view can be a moment behind. If you ask it right after a confirmation, it may not have heard of it yet.
+- There is no way yet to move from one store to another.
 
 ## Testing
 

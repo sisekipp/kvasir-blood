@@ -140,7 +140,7 @@ fn desk_look(d: Desk, guess: Office) -> Office {
         if p.of(d.all[i.to_u64()].id()) is .Some(seat) {
             y.answer = .None
             for m in seat.mail {
-                if m is .Told(t) { y.answer = .Some(match t.what { .Page { records, .. } => .Page(log_of(records)), .Kept => .Kept, .Taken => .Taken, .Refused(_) => .Refused }) }
+                if m is .Told(t) { y.answer = .Some(match t.what { .Page { records, .. } => .Page(log_of(records)), .Kept => .Kept, .Taken => .Taken, .Refused(_) => .Refused, _ => .Taken }) }
             }
             if seat.state is .Some(.Acct(a)) {
                 let s = a.saved
@@ -166,7 +166,7 @@ fn desk_look(d: Desk, guess: Office) -> Office {
                 let who = asker_of(d, q.reply)
                 let k = x.mail.len()
                 let live = k < old.len() && (old[k] is .Read { live: true, .. } || old[k] is .Store { live: true, .. })
-                x.mail.push(match q.what { .Read { .. } => .Read { who, live }, .Store(s) => .Store { who, live, pack: pack_of(s) }, .Mark => .Mark })
+                x.mail.push(match q.what { .Read { .. } => .Read { who, live }, .Store(s) => .Store { who, live, pack: pack_of(s) }, .Mark | .Follow { .. } => .Mark })
             }
         }
         if seat.state is .Some(.Book(j)) {

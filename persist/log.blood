@@ -1,0 +1,145 @@
+/// The log of a journal: the events of all actors of a store, in the order in which they were stored.
+namespace kvasir.persist
+
+/// Settings of a log.
+@derive(Eq, Hash, Show)
+pub struct Logging {
+    /// Names of the readers and views that need the log. What all of them have read is removed.
+    /// Without any name, everything is kept.
+    pub until: Vec<str> = [],
+    /// Allows the log to begin now if there may be events that are not in it, because the store was
+    /// used without a log before. Otherwise the journal fails with `Incomplete`.
+    pub may_begin_now: bool = false,
+}
+
+/// A place between two events of a log. Later ones are larger, and a place stays the same for ever.
+/// Its `number` can be stored in other systems.
+@derive(Copy, Eq, Hash, Show, std.Ord, std.Json)
+pub struct Position { pub number: u64 }
+/// The place before the first event.
+pub fn Position.first() -> Position { Position { number: 0 } }
+/// The place behind the last event that is stored when the reader asks for the first time.
+pub fn Position.now() -> Position { Position { number: std.u64.MAX } }
+
+/// One event of a log.
+@derive(Eq, Hash, Show)
+pub struct Entry {
+    /// The place behind this event, where a reader goes on.
+    pub position: Position,
+    /// The name of the actor, and the number of the event there. Both together never come again,
+    /// unless the actor forgets everything.
+    pub name: str,
+    pub number: u64,
+    /// The event as JSON, or `None` if the actor has forgotten everything up to this number.
+    pub body: Option<str>,
+}
+/// Why an entry could not be used.
+@derive(Copy, Eq, Hash, Show) pub struct Unfit {}
+
+/// The event, if it fits this type.
+pub fn Entry.read<E: std.Json + std.Storable>(e: Entry) -> E from {} fails { Unfit } {
+    let .Some(b) = e.body else { fail Unfit {} }
+    match move read_json<E>(b) { .Some(x) => move x, .None => fail Unfit {} }
+}
+
+/// The name under which the log is stored. No actor can have it, see `is_name`.
+const LOG: str = "\u{1}log"
+/// A position is the number of a record, and the number of an entry in it.
+const PLACES: u64 = 1_048_576
+fn place_of(record: u64, entry: u64) -> u64 { record * PLACES + entry }
+/// A record of the log ends when it is so long.
+const LONG: u64 = 1_048_576
+/// What an entry needs besides its event. A name can become six times as long.
+const FRAME: u64 = 8_192
+/// How many records stay in memory for readers that are almost there.
+const RECENT: u64 = 64
+
+/// The side of the journal.
+@derive(Eq, Hash, Show)
+struct Diary<M> {
+    logging: Logging,
+    /// The first record of all, the first one that is still there, and the next one.
+    origin: u64,
+    first: u64,
+    next: u64,
+    /// What will be in the next batch: records that are full, and the one that is not.
+    full: Vec<str>,
+    page: str,
+    /// Readers that have everything and wait for the record `next`.
+    held: Vec<Held<M>>,
+    /// The last records, if somebody reads.
+    recent: Vec<Record>,
+    size: u64,
+    /// Where the readers in `logging.until` are, in the same order.
+    places: Vec<u64>,
+}
+@derive(Eq, Hash, Show) struct Held<M> { who: Asker, reply: kvasir.actor.Reply<Told<M>> }
+/// One reader of one actor.
+@derive(Copy, Eq, Hash, Show) struct Asker { id: kvasir.actor.Id, key: u64 }
+
+fn diary_new<M>(logging: Logging) -> Diary<M> { Diary { logging: logging.clone(), origin: 1, first: 1, next: 1, full: [], page: "", held: [], recent: [], size: 0, places: [] } }
+
+/// Somebody who asks again does not wait for the first answer any more.
+fn Diary.hold<M>(mut d: Diary<M>, who: Asker, move reply: kvasir.actor.Reply<Told<M>>) {
+    let h = Held<M> { who, reply }
+    for i in 0..d.held.len() { if d.held[i].who == who { d.held[i] = h; return } }
+    d.held.push(h)
+}
+/// An entry is `[length,"name",number,event]`, and the length of the event lets a reader skip it.
+/// `[0,"name",number]` says that everything up to this number is forgotten.
+fn Diary.write<M>(mut d: Diary<M>, name: str, number: u64, body: Option<view str>) {
+    let size = if body is .Some(b) { b.len() } else { 0 }
+    if d.page.len() > 0 && d.page.len() + size + name.len() > LONG { d.turn() }
+    d.page.push(if d.page.len() == 0 { "[[" } else { ",[" })
+    std.text.push_u64(mut d.page, size)
+    d.page.push(",")
+    d.page.push(std.json.encode(name))
+    d.page.push(",")
+    std.text.push_u64(mut d.page, number)
+    if body is .Some(b) { d.page.push(","); d.page.push(b) }
+    d.page.push("]")
+}
+/// Begins the next record.
+priv fn Diary.turn<M>(mut d: Diary<M>) {
+    if d.page.len() == 0 { return }
+    d.page.push("]")
+    d.full.push(std.mem.take(mut d.page))
+}
+/// The records of the next batch.
+fn Diary.pages<M>(mut d: Diary<M>) -> Vec<Record> {
+    d.turn()
+    let out: Vec<Record> = []
+    let n = d.next
+    for b in std.mem.take(mut d.full) { out.push(Record { number: n, whole: false, body: b.clone() }); n += 1 }
+    out
+}
+/// The records that nobody needs any more. The last one stays, because it knows the next number.
+fn Diary.old<M>(d: Diary<M>) -> Option<(u64, u64)> {
+    if d.places.len() == 0 || d.next == d.first { return .None }
+    let to = d.next - 1
+    for p in d.places { to = std.num.min(to, p / PLACES) }
+    if to > d.first { .Some((d.first, to - 1)) } else { .None }
+}
+/// These records are safe now.
+fn Diary.keep<M>(mut d: Diary<M>, some: Vec<Record>) {
+    for r in some {
+        d.next = r.number + 1
+        d.size += r.body.len()
+        d.recent.push(r.clone())
+    }
+    let gone: u64 = 0
+    while d.recent.len() - gone > 0 && (d.size > LONG || d.recent.len() - gone > RECENT) { d.size -= d.recent[gone].body.len(); gone += 1 }
+    if gone > 0 {
+        let rest: Vec<Record> = []
+        for i in gone..d.recent.len() { rest.push(d.recent[i].clone()) }
+        d.recent = move rest
+    }
+}
+/// The records from here on, if they are in memory.
+fn Diary.remembers<M>(d: Diary<M>, from: u64, most: u64) -> Vec<Record> from {} {
+    let out: Vec<Record> = []
+    if d.recent.len() == 0 || from < d.recent[0].number { return out }
+    let i = from - d.recent[0].number
+    while i < d.recent.len() && out.len() < most { out.push(d.recent[i].clone()); i += 1 }
+    out
+}

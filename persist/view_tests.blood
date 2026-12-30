@@ -1,0 +1,567 @@
+/// Readers and views in rehearsals: every scenario of `actor-projections` that needs no disk.
+namespace kvasir.persist
+
+/// What a view knows about one account.
+@derive(Eq, Hash, Show, std.Json) struct Share { name: str, cents: u64, number: u64 }
+/// All accounts, how many payments were counted, and how many entries did not come in turn.
+@derive(Eq, Hash, Show, std.Json) struct Ledger { shares: Vec<Share> = [], payments: u64 = 0, wrong: u64 = 0 }
+impl Follows for Ledger {
+    fn follow(mut l: Self, e: Entry) fails { Unfit } {
+        let i = 0u64
+        while i < l.shares.len() && l.shares[i].name != e.name { i += 1 }
+        if e.body is .None { if i < l.shares.len() { let _ = try l.shares.remove(i) }; return }
+        let cents = match e.read<Ev>()? { .Paid { cents } => cents }
+        if i == l.shares.len() { l.shares.push(Share { name: e.name.clone(), cents: 0, number: 0 }) }
+        if l.shares[i].number + 1 != e.number { l.wrong += 1 }
+        l.shares[i].number = e.number
+        l.shares[i].cents += cents
+        l.payments += 1
+    }
+}
+fn Ledger.cents(l: Ledger) -> u64 { let n: u64 = 0; for s in l.shares { n += s.cents }; n }
+
+/// `patience` is the number of questions without news after which it leaves, for tests that end.
+@derive(Eq, Hash, Show) struct Sum { view: View<Ledger, Bm>, patience: u64 = 1_000_000 }
+fn sum(mut s: Sum, move e: kvasir.actor.Event<Bm, SaveError>, c: kvasir.actor.Context<Bank, Bm, SaveError>) -> Result<kvasir.actor.Next, SaveError> needs { std.sys.Clock } {
+    match move e {
+        .Message(.Peek(to)) => { let _ = c.answer(to, Bm.Is(s.view.state().cents())) }
+        .Message(.Fail) => return .Err(.TooManyTimers)
+        .Answered { ask, msg: .Told(t) } => { assert s.view.heard(ask, move t) }
+        .Unanswered { ask } => { assert s.view.missed(ask); if s.patience == 0 { return .Ok(.Stop) }; s.patience -= 1 }
+        _ => {}
+    }
+    s.view.flow(c)
+}
+/// Sends something for every entry. `sent` is the world outside, so it survives a restart: the
+/// position, the name and the number of each entry.
+@derive(Eq, Hash, Show) struct Post { reader: Reader<Bm>, sent: Vec<(u64, str, u64)> = [], one_by_one: bool = false, marks: bool = true }
+fn post(mut p: Post, move e: kvasir.actor.Event<Bm, SaveError>, c: kvasir.actor.Context<Bank, Bm, SaveError>) -> Result<kvasir.actor.Next, SaveError> needs { std.sys.Clock } {
+    let goes = !p.one_by_one
+    match move e {
+        .Message(.Fail) => return .Err(.TooManyTimers)
+        .Message(.Ring(_)) => goes = true
+        .Answered { ask, msg: .Told(t) } => { assert p.reader.heard(ask, move t) }
+        .Unanswered { ask } => { assert p.reader.missed(ask) }
+        _ => {}
+    }
+    while goes && move p.reader.next() is .Some(x) {
+        p.sent.push((x.position.number, x.name.clone(), x.number))
+        if p.marks { p.reader.done(x.position) }
+        if p.one_by_one { goes = false }
+    }
+    p.reader.flow(c)
+}
+
+/// A town whose journal has a log.
+fn log_town(shelf: Shelf = Shelf.new(), logging: Logging = Logging {}) -> Town { town_with(Journal.memory<Bm>(shelf).logged(logging)) }
+fn Town.view(t: Town, name: str, viewing: Viewing = Viewing {}) -> kvasir.actor.Ref<Bm> { t.r.start(Bank.Sum(Sum { view: View.new(KEY, name, t.book, Ledger {}, viewing) })) }
+fn Town.post(t: Town, name: str, from: Position = Position.first()) -> kvasir.actor.Ref<Bm> { t.r.start(Bank.Post(Post { reader: Reader.named(KEY, name, t.book, from) })) }
+fn Town.reads(t: Town, from: Position = Position.first()) -> kvasir.actor.Ref<Bm> { t.r.start(Bank.Post(Post { reader: Reader.new(KEY, t.book, from) })) }
+fn Town.ledger(t: Town, who: kvasir.actor.Ref<Bm>) -> Ledger {
+    let p = t.r.picture()
+    if p.of(who.id()) is .Some(s) {
+        if s.state is .Some(.Sum(x)) {
+            // Both can go out at any moment, so they always have to fit together.
+            assert !x.view.is_current() || x.view.saved.state.place == x.view.reader.at.number
+            return x.view.state().to_owned()
+        }
+    }
+    Ledger { wrong: 99 }
+}
+fn Town.current(t: Town, who: kvasir.actor.Ref<Bm>) -> bool { let p = t.r.picture(); if p.of(who.id()) is .Some(s) { if s.state is .Some(.Sum(x)) { return x.view.is_current() } }; false }
+fn Town.sent(t: Town, who: kvasir.actor.Ref<Bm>) -> Vec<(u64, str, u64)> { let p = t.r.picture(); if p.of(who.id()) is .Some(s) { if s.state is .Some(.Post(x)) { return x.sent.clone() } }; [] }
+/// Lets everybody work until this actor fails, and says why.
+fn Town.why(t: Town, who: kvasir.actor.Ref<Bm>) -> str {
+    for _ in 0..1000 {
+        let p = t.r.picture()
+        if p.of(who.id()) is .Some(s) { let text = "$s"; if text.contains("SaveError.") { return text } }
+        for id in t.r.ready() { let _ = t.r.turn(id) }
+    }
+    "nothing"
+}
+/// One turn for each of them. False if nobody had anything to do.
+fn Town.step(t: Town, all: Vec<kvasir.actor.Ref<Bm>>) -> bool { let some = false; for a in all { if t.r.turn(a.id()) { some = true } }; some }
+/// Each account pays in turn, one cent each time. All of it is confirmed.
+fn Town.pay_all(t: Town, all: Vec<kvasir.actor.Ref<Bm>>, times: u64) { for _ in 0..times { for a in all { t.pay(a, 1) }; t.r.settle(); for n in t.heard() { assert n != LOST } } }
+
+test "log: every reader gets the same order, now and after the next start" {
+    let t = log_town()
+    let early = t.reads()
+    // Whole states take the place of the events, but not in the log.
+    let all: Vec<kvasir.actor.Ref<Bm>> = [t.open("anna", Saving { whole_after: 3 }), t.open("bert", Saving { whole_after: 2 }), t.open("carl")]
+    t.pay_all(all, 5)
+    for _ in 0..7 { t.pay(all[0], 1) }
+    t.r.settle()
+    let first = t.sent(early)
+    assert first.len() == 22
+    for i in 1..22u64 { assert first[i].0 > first[i - 1].0 }
+    for (name, want) in [("anna", 12u64), ("bert", 5), ("carl", 5)] { let n = 0u64; for (_, x, k) in first { if x == name { n += 1; assert k == n } }; assert n == want }
+    let u = log_town(t.crash())
+    let late = u.reads()
+    u.r.settle()
+    assert u.sent(late) == first
+    u.r.close()
+}
+
+test "log: without one, nothing more is stored, and a reader hears it" {
+    let t = town()
+    let a = t.open("anna", Saving { whole_after: 2 })
+    let v = t.reads()
+    t.pay(a, 1)
+    assert t.why(v).contains("SaveError.NoLog")
+    t.r.settle()
+    assert t.shelf().names() == ["", "anna"]
+    t.r.close()
+}
+
+test "log: a reader sees nothing that is not safe" {
+    for stored in [false, true] {
+        let j: Journal<Bm> = Journal.memory<Bm>().logged()
+        // The first batch is the one of the journal.
+        j.fail_later(2, stored)
+        let t = town_with(move j)
+        let a = t.open("anna")
+        let v = t.view("total")
+        t.pay(a, 1)
+        t.r.settle()
+        assert t.ledger(v).cents() == 1
+        t.pay(a, 10)
+        // The journal fails, and nobody but itself can know more.
+        while numbers(t.shelf(), "anna").len() < if stored { 2u64 } else { 1 } && t.step([a, t.whole]) {}
+        t.r.settle()
+        assert t.ledger(v).cents() == 1
+        t.r.advance(std.time.seconds(5))
+        assert t.ledger(v).cents() == if stored { 11u64 } else { 1 }
+        t.pay(a, 100)
+        t.r.settle()
+        let l = t.ledger(v)
+        assert l.cents() == if stored { 111u64 } else { 101 } && l.wrong == 0
+        // It did not have to begin again for this.
+        assert t.r.restarts() == 2
+        t.r.close()
+    }
+}
+
+test "reader: from the history to the news without a gap" {
+    let t = log_town()
+    let a = t.open("anna")
+    t.pay_all([a], 200)
+    let v = t.reads()
+    for i in 0..100 { t.pay(a, 1); let _ = t.heard(); for _ in 0..i % 7 { let _ = t.step([v, a, t.whole]) } }
+    t.r.settle()
+    let all = t.sent(v)
+    assert all.len() == 300
+    for i in 0..300u64 { assert all[i].2 == i + 1 }
+    // News come at once, and not when a question ends.
+    let now = t.r.now()
+    t.pay(a, 1)
+    t.r.settle()
+    assert t.sent(v).len() == 301 && t.r.now() == now
+    t.r.close()
+}
+
+test "reader: from a position, also one in the middle of a batch" {
+    let t = log_town()
+    let a = t.open("anna")
+    t.r.settle()
+    for _ in 0..3 { for _ in 0..4 { t.pay(a, 1) }; t.r.settle() }
+    let v = t.reads()
+    t.r.settle()
+    let all = t.sent(v)
+    assert all.len() == 12
+    for i in 0..12u64 {
+        let w = t.reads(Position { number: all[i].0 })
+        t.r.settle()
+        assert t.sent(w) == all[i + 1..].to_vec()
+        assert t.r.me().tell(w, Bm.Fail).is_ok()
+        t.r.advance(std.time.seconds(1))
+        // Without a name it begins again where it began.
+        assert t.sent(w).len() == 2 * (11 - i)
+        t.r.me().stop(w.id()).unwrap_or(())
+        t.r.settle()
+    }
+    let new = t.reads(Position.now())
+    t.r.settle()
+    t.pay(a, 1)
+    t.r.settle()
+    assert t.sent(new).len() == 1 && t.sent(new)[0].2 == 13
+    t.r.close()
+}
+
+test "reader: a slow one holds up nobody, and little waits for it" {
+    let t = log_town()
+    let a = t.open("anna", Saving { whole_after: 50 })
+    let v: kvasir.actor.Ref<Bm> = t.r.start(Bank.Post(Post { reader: Reader.new(KEY, t.book), one_by_one: true }))
+    // One that has ended with a question in the journal.
+    let gone = t.reads()
+    t.r.settle()
+    t.r.me().stop(gone.id()).unwrap_or(())
+    let now = t.r.now()
+    t.pay_all([a], 1000)
+    assert t.r.now() == now
+    for s in t.r.picture().states() { if s is .Post(p) { assert p.reader.records.len() <= 1 && p.sent.len() == 0 } }
+    for s in t.r.picture().states() { if s is .Book(j) { assert j.diary[0].held.len() == 0 && j.diary[0].recent.len() == RECENT } }
+    for i in 0..1000u64 { let _ = t.r.me().tell(v, Bm.Ring(0)); t.r.settle(); assert t.sent(v).len() == i + 1 }
+    for i in 0..1000u64 { assert t.sent(v)[i].2 == i + 1 }
+    t.r.close()
+}
+
+test "reader: a question that comes again takes the place of the old one" {
+    let t = log_town()
+    let a = t.reads()
+    let b = t.reads()
+    for _ in 0..50 { t.r.advance(std.time.millis(700)); t.r.settle() }
+    for s in t.r.picture().states() { if s is .Book(j) { assert j.diary[0].held.len() == 2 } }
+    assert t.sent(a).len() + t.sent(b).len() == 0
+    t.r.close()
+}
+
+test "view: goes on after a crash, and counts every payment once" {
+    let shelf = Shelf.new()
+    for day in 0..5u64 {
+        let t = log_town(shelf)
+        let all: Vec<kvasir.actor.Ref<Bm>> = [t.open("anna", Saving { whole_after: 3 }), t.open("bert")]
+        let v = t.view("total", Viewing { store_after: 7 })
+        t.pay_all(all, 5)
+        let l = t.ledger(v)
+        assert l.cents() == 10 * (day + 1) && l.payments == l.cents() && l.wrong == 0 && t.current(v)
+        // The view itself has failed, too.
+        assert t.r.me().tell(v, Bm.Fail).is_ok()
+        t.r.advance(std.time.seconds(1))
+        assert t.ledger(v) == l
+        shelf = t.crash()
+        assert shelf.read("total", 0, 9).len() == 1
+    }
+}
+
+test "view: a new one begins with the first event, or with now" {
+    let t = log_town()
+    let a = t.open("anna")
+    t.pay_all([a], 30)
+    let u = log_town(t.crash())
+    let _ = u.open("anna")
+    let whole = u.view("whole")
+    let fresh = u.view("fresh", Viewing { from: Position.now() })
+    u.r.settle()
+    assert u.ledger(whole).cents() == 30 && u.ledger(fresh).cents() == 0 && u.current(fresh)
+    // Where "now" was is stored at once, so what happens without the view is not lost.
+    let w = log_town(u.crash())
+    let c = w.open("anna")
+    w.pay(c, 5)
+    w.r.settle()
+    let again = w.view("fresh", Viewing { from: Position.now() })
+    w.r.settle()
+    assert w.ledger(again).cents() == 5
+    w.r.close()
+}
+
+test "view: waits for its own state, but not for the log" {
+    let t = log_town()
+    let a = t.open("anna")
+    t.pay_all([a], 3)
+    let v = t.view("total")
+    assert t.r.turn(v.id())
+    t.want(v) { move r: kvasir.actor.Reply<Bm> => Bm.Peek(move r) }
+    assert !t.r.turn(v.id()) && !t.current(v)
+    assert t.r.turn(t.whole.id()) && t.r.turn(v.id()) && t.r.turn(v.id())
+    let _ = t.heard()
+    assert !t.current(v)
+    t.r.settle()
+    assert t.current(v) && t.ledger(v).cents() == 3
+    t.r.close()
+}
+
+test "view: an actor that forgets everything leaves it" {
+    let t = log_town()
+    let (a, b) = (t.open("anna"), t.open("bert"))
+    let v = t.view("total")
+    t.pay_all([a, b], 3)
+    t.want(a) { move r: kvasir.actor.Reply<Bm> => Bm.Close(move r) }
+    t.r.settle()
+    let l = t.ledger(v)
+    assert l.cents() == 3 && l.shares.len() == 1 && l.wrong == 0
+    // Forgotten and used again in one piece, and once with nothing to forget.
+    t.pay(a, 7)
+    t.want(a) { move r: kvasir.actor.Reply<Bm> => Bm.Close(move r) }
+    t.pay(a, 5)
+    t.r.settle()
+    let e = t.open("emma")
+    t.want(e) { move r: kvasir.actor.Reply<Bm> => Bm.Close(move r) }
+    t.r.settle()
+    let m = t.ledger(v)
+    assert m.cents() == 8 && m.shares.len() == 2 && m.wrong == 0
+    let u = t.reads()
+    t.r.settle()
+    for (_, name, _) in t.sent(u) { assert name != "emma" }
+    t.r.close()
+}
+
+test "view: an entry that it cannot use" {
+    let shelf = shelf_of("anna", 1, false, ["{\"Lost\":{}}"])
+    assert shelf.apply([.Put { name: "", record: Record { number: 1, whole: true, body: "{\"kvasir\":1,\"from\":1,\"logs\":true}" } }, .Put { name: LOG, record: Record { number: 1, whole: false, body: "[[11,\"anna\",1,{\"Lost\":{}}]]" } }])
+    let t = log_town(shelf)
+    let v = t.view("total")
+    assert t.why(v).contains("SaveError.Unfit { position: Position { number: ${place_of(2, 0)} } }")
+    // The others go on.
+    let b = t.open("bert")
+    t.pay(b, 1)
+    t.r.settle()
+    assert t.heard() == [1]
+    t.r.close()
+}
+
+test "reader: an effect can come twice after a crash, but is never left out" {
+    let t = log_town()
+    let a = t.open("anna")
+    let p = t.post("mailer")
+    t.pay_all([a], 5)
+    let first = t.sent(p)
+    assert first.len() == 5
+    // It has sent the next one, and fails before that is stored.
+    t.pay(a, 1)
+    while t.sent(p).len() == 5 { let _ = t.step([a, t.whole, p]) }
+    let u = log_town(t.crash())
+    let q = u.post("mailer")
+    u.r.settle()
+    let again = u.sent(q)
+    assert again.len() == 1 && again[0].2 == 6
+    // Now it is stored, and does not come again.
+    let w = log_town(u.crash())
+    let z = w.post("mailer")
+    w.r.settle()
+    assert w.sent(z).len() == 0
+    let b = w.open("anna")
+    w.pay(b, 1)
+    w.r.settle()
+    assert w.sent(z).len() == 1 && w.sent(z)[0].2 == 7
+    w.r.close()
+}
+
+/// The numbers of the records in the log.
+fn logged(s: Shelf) -> Vec<u64> { let out: Vec<u64> = []; for r in s.read(LOG, 0, 1_000_000) { out.push(r.number) }; out }
+
+test "until: what all named readers have read is removed" {
+    let rules = Logging { until: ["fast", "slow"] }
+    let t = log_town(Shelf.new(), rules)
+    let a = t.open("anna", Saving { whole_after: 5 })
+    let _ = t.view("fast", Viewing { store_after: 1 })
+    t.pay_all([a], 20)
+    assert logged(t.shelf()).len() == 20
+    let _ = t.view("slow", Viewing { store_after: 1 })
+    t.r.settle()
+    for s in t.r.picture().states() { if s is .Book(j) { let b = j.behind(); assert b[1].0 == "slow" && b[0].1 <= 1 && b[1].1 <= 1 } }
+    t.pay_all([a], 1)
+    // The last record stays, because it knows the next number.
+    assert logged(t.shelf()).len() <= 2
+    // The numbers go on after a start, and so do the readers.
+    let u = log_town(t.crash(), rules)
+    let b = u.open("anna", Saving { whole_after: 5 })
+    let (f, s) = (u.view("fast", Viewing { store_after: 1 }), u.view("slow", Viewing { store_after: 1 }))
+    u.pay_all([b], 300)
+    for v in [f, s] { let l = u.ledger(v); assert l.cents() == 321 && l.wrong == 0 }
+    assert logged(u.shelf()).len() <= 2 && logged(u.shelf())[0] > 300
+    // Who comes too late is told.
+    let late = u.view("late")
+    assert u.why(late).contains("SaveError.Missing")
+    // The end is still there.
+    let new = u.view("new", Viewing { from: Position.now() })
+    u.pay_all([b], 1)
+    assert u.ledger(new).cents() == 1
+    u.r.close()
+}
+
+test "until: a name that never reads keeps everything" {
+    let t = log_town(Shelf.new(), Logging { until: ["fast", "never"] })
+    let a = t.open("anna")
+    let _ = t.view("fast", Viewing { store_after: 1 })
+    t.pay_all([a], 50)
+    assert logged(t.shelf()).len() == 50
+    for s in t.r.picture().states() { if s is .Book(j) { assert j.behind()[1] == ("never", 50) } }
+    t.r.close()
+}
+
+test "log: turned on later, off in between, and begun again" {
+    let plain = town()
+    plain.pay(plain.open("anna"), 5)
+    plain.r.settle()
+    let kept = plain.crash()
+    // Not without a word.
+    let t = log_town(kept)
+    t.pay(t.open("anna"), 5)
+    assert t.why(t.whole).contains("StoreError.Incomplete") && t.shelf() == kept
+    t.r.close()
+    let begin = Logging { may_begin_now: true }
+    let u = log_town(kept, begin)
+    let a = u.open("anna")
+    let v = u.view("total")
+    let p = u.reads()
+    u.pay_all([a], 3)
+    // The first event in the log has the number 2.
+    assert u.ledger(v).cents() == 3 && u.sent(p)[0].2 == 2
+    let (last, all) = (u.sent(p)[2].0, u.sent(p).len())
+    assert all == 3
+    // Once begun, the log is complete.
+    let w = log_town(u.crash())
+    let again = w.view("total")
+    w.r.settle()
+    assert w.ledger(again).cents() == 3
+    // Turned off for a day.
+    let off = town(w.crash())
+    off.pay(off.open("anna"), 1)
+    off.r.settle()
+    let x = log_town(off.crash())
+    assert x.why(x.whole).contains("StoreError.Incomplete")
+    let y = log_town(x.crash(), begin)
+    let old = y.reads(Position { number: last })
+    let fresh = y.reads()
+    // Who was there before has missed something, and is told.
+    assert y.why(old).contains("SaveError.Missing")
+    y.pay(y.open("anna"), 1)
+    y.r.settle()
+    assert y.sent(fresh).len() == 1 && y.sent(fresh)[0].0 > last
+    y.r.close()
+}
+
+test "log: a store that was only opened, and one that is new" {
+    let t = log_town()
+    t.r.settle()
+    let u = log_town(t.crash())
+    let v = u.view("total")
+    u.r.settle()
+    assert u.current(v)
+    // An empty log that was turned off can begin again.
+    let off = town(u.crash())
+    off.r.settle()
+    let w = log_town(off.crash(), Logging { may_begin_now: true })
+    let x = w.view("total")
+    w.pay(w.open("anna"), 4)
+    w.r.settle()
+    assert w.ledger(x).cents() == 4
+    w.r.close()
+}
+
+test "log: names and contents of every kind, and records that are full" {
+    let d = diary_new<Bm>(Logging {})
+    let want: Vec<(str, u64, Option<str>)> = []
+    let tape = std.tape.fresh(5)
+    for i in 0..3_000u64 {
+        let name = ["a", "b's \"x\"\\", "tab\tline\nend\r\\.", "ü€😀", "x,1]"][tape.pick(5)].clone()
+        let body: Option<str> = if tape.pick(9) == 0 { .None } else { .Some(["{\"a\":[1,2]}", "\"]],[\"", "1", "x".repeat(tape.pick(2_000) + 1), "ü"][tape.pick(5)].clone()) }
+        if i == 77 { body = .Some("y".repeat(3_000_000)) }
+        match body { .Some(b) => d.write(name, i, .Some(b)), .None => d.write(name, i, .None) }
+        want.push((move name, i, move body))
+    }
+    let pages = d.pages()
+    assert pages.len() >= 3
+    let got: Vec<(str, u64, Option<str>)> = []
+    let r: Reader<Bm> = Reader.new(KEY, nobody(), Position.first())
+    let last = Position.first()
+    let n = pages.len()
+    for i in 0..n { if i != 1 && i + 1 != n { assert pages[i].body.len() <= LONG + 10_000 } }
+    r.take(move pages, n + 1, true)
+    assert !r.is_current()
+    while move r.next() is .Some(e) { assert e.position > last; last = e.position; got.push((e.name.clone(), e.number, e.body.clone())) }
+    assert got == want && r.trouble is .None && last == Position { number: place_of(n + 1, 0) } && r.is_current()
+}
+
+test "reader: a damaged record is noticed" {
+    let d = diary_new<Bm>(Logging {})
+    for i in 0..5u64 { let body = paid(i); d.write("anna", i + 1, .Some(body)) }
+    let page = d.pages()[0].body.clone()
+    // Cut anywhere, it never gives out something else.
+    for k in 2..page.len() {
+        let r: Reader<Bm> = Reader.new(KEY, nobody())
+        r.take([Record { number: 1, whole: false, body: if std.text.get_view(page, 0, k) is .Some(v) { v.to_owned() } else { "" } }], 2, true)
+        let n: u64 = 0
+        while move r.next() is .Some(e) { n += 1; assert e.number == n && e.read<Ev>()? == Ev.Paid { cents: n - 1 } }
+        assert n < 5 && r.trouble == .Some(.Unreadable { number: 1 })
+    }
+    let r: Reader<Bm> = Reader.new(KEY, nobody(), Position { number: place_of(3, 0) })
+    r.take([Record { number: 4, whole: false, body: page }], 5, true)
+    assert r.trouble == .Some(.Gap { number: 4 })
+}
+
+/// The last thing that somebody has written.
+@derive(Eq, Hash, Show, std.Json) struct Note { text: str = "" }
+impl Remembers<str> for Note { fn apply(mut n: Self, move e: str) { n.text = move e } }
+
+test "log: an event that is almost too large" {
+    // With its quotes, one byte more than there is room for in the log.
+    for (logs, more) in [(true, 0u64), (true, 1), (false, 1), (false, FRAME + 1)] {
+        let n: Saved<Note, str, u64, Bm> = Saved.new(KEY, "anna", nobody(), Note {})
+        n.phase = .Ready
+        n.logs = logs
+        n.save("x".repeat(MAX_RECORD - FRAME - 2 + more))
+        assert (n.trouble == .Some(.TooLarge)) == (more > if logs { 0 } else { FRAME })
+    }
+    assert is_name("a") && !is_name(LOG) && !is_name("\u{1}")
+    let d = diary_new<Bm>(Logging {})
+    // The longest name, with bytes that need six each.
+    d.write("\u{2}".repeat(MAX_NAME), std.u64.MAX, .Some("x".repeat(MAX_RECORD - FRAME)))
+    assert d.pages()[0].body.len() <= MAX_RECORD
+}
+
+/// Sends a request to the journal as if from an actor.
+fn Town.request(t: Town, what: Request) {
+    assert (t.r.ask(t.book, std.time.seconds(100), { move r: kvasir.actor.Reply<Told<Bm>> => Call<Bm> { what: what.clone(), reply: .Some(move r) } })).is_ok()
+}
+
+test "reader: a batch that needs several records is not all at once" {
+    let t = log_town()
+    let p = t.reads()
+    t.r.settle()
+    t.request(.Read { name: "anna", term: 0, from: 0 })
+    let term: u64 = 0
+    while term == 0 {
+        for id in t.r.ready() { let _ = t.r.turn(id) }
+        while move t.r.next() is .Some(e) { if move e is .Answered { msg: .Told(told), .. } { if told.what is .Page { term: mine, .. } { term = mine } } }
+    }
+    let large: Vec<Record> = []
+    for i in 0..3u64 { large.push(Record { number: i + 1, whole: false, body: "x".repeat(600_000) }) }
+    t.request(.Store(Piece { name: "anna", term, before: 0, drop: 0, records: large, replaced: [], forgets: false, read: .None }))
+    let partly = false
+    while t.sent(p).len() < 3 {
+        for id in t.r.ready() {
+            let _ = t.r.turn(id)
+            let n = t.sent(p).len()
+            // It knows that there is more.
+            if n > 0 && n < 3 {
+                partly = true
+                let all = t.r.picture()
+                if all.of(p.id()) is .Some(s) { if s.state is .Some(.Post(x)) { assert !x.reader.is_current() } }
+            }
+        }
+    }
+    assert partly
+    t.r.settle()
+    for i in 0..3u64 { assert t.sent(p)[i].2 == i + 1 }
+    t.r.close()
+}
+
+test "log: what a failed journal had not stored yet is gone, and little stays in memory" {
+    let j = Journal.memory<Bm>(Shelf.new()).logged()
+    j.diary[0].write("anna", 1, .Some(paid(1)))
+    let again = j.renewed()
+    assert again.diary[0] == diary_new<Bm>(Logging {}) && j.diary[0] != again.diary[0]
+    let d = diary_new<Bm>(Logging {})
+    for i in 0..10u64 { d.write("anna", i + 1, .Some("x".repeat(400_000))); d.keep(d.pages()) }
+    let n: u64 = 0
+    for r in d.recent { n += r.body.len() }
+    assert n <= LONG && n == d.size && d.remembers(d.next - 1, 9).len() == 1 && d.remembers(1, 9).len() == 0
+}
+
+test "reader: one that begins now knows tomorrow where that was" {
+    let t = log_town()
+    t.pay_all([t.open("anna")], 3)
+    let p = t.post("mail", Position.now())
+    t.r.settle()
+    assert t.sent(p) == []
+    // A day without it.
+    let u = log_town(t.crash())
+    u.pay_all([u.open("anna")], 2)
+    let w = log_town(u.crash())
+    let q = w.post("mail", Position.now())
+    w.r.settle()
+    assert w.sent(q).len() == 2 && w.sent(q)[0].2 == 4
+    w.r.close()
+}
