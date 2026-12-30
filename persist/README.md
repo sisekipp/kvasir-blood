@@ -362,8 +362,8 @@ The journal needs 56 bytes for each name that was in use since the start, and no
 - A name has 1 to 1,000 bytes, no zero byte, and does not begin with the byte 1. A record has 16 MiB at most.
 - Two actors with the same name take it away from each other. Only the last one can store, so nothing gets mixed up.
 - A state and an event cannot own anything, such as a connection.
-- Two actors do not store together. If money goes from one account to another, there are two events, and your messages connect
-  them.
+- Two actors do not store together. If money goes from one account to another, there are two events, and a message connects them.
+  With [reliable delivery](../delivery/README.md) it arrives exactly once, also if everything is killed in between.
 - An event may be 8 KiB smaller if there is a log. There is one log for each store, and it has only one order.
 - A view can be a moment behind. If you ask it right after a confirmation, it may not have heard of it yet.
 - There is no way yet to move from one store to another.

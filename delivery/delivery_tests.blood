@@ -1,0 +1,288 @@
+/// Every scenario of the specification that needs neither a disk nor a second program, in rehearsals.
+namespace kvasir.delivery
+
+@derive(Copy, Eq, Show) struct Sides { shop: bool, bank: bool }
+const ALL_SIDES: [Sides; 4] = [Sides { shop: false, bank: false }, Sides { shop: true, bank: false }, Sides { shop: false, bank: true }, Sides { shop: true, bank: true }]
+/// A shop that pays `n` times, and its bank.
+fn without(n: u64, bad: u64) -> Vec<u64> { let out: Vec<u64> = []; for i in 1..n + 1 { if i != bad { out.push(i) } }; out }
+struct Scenery { t: Street, shop: kvasir.actor.Ref<Tm>, bank: kvasir.actor.Ref<Tm> }
+fn scenery(w: Sides, n: u64, mailbox: u64 = 32, most: u64 = 1000, posting: Posting = Posting {}, shelf: kvasir.persist.Shelf = kvasir.persist.Shelf.new()) -> Scenery {
+    let t = street(.Some(shelf.clone()), mailbox)
+    let bank = t.bank(Clerk { counts: true, ..bank_new("city", if w.bank { t.book } else { .None }) })
+    let shop = t.shop(Seller { wants: n, ..shop_new("anna", .Some(bank), if w.shop { t.book } else { .None }, most, posting) })
+    Scenery { t: move t, shop, bank }
+}
+
+test "every payment arrives once and in order" {
+    for w in ALL_SIDES {
+        let s = scenery(w, 500)
+        s.t.run()
+        assert s.t.vault(s.bank) == upto(500)
+        assert s.t.clerk(s.bank).handed == 500
+        assert s.t.till(s.shop).out.kept() == 0
+        let _ = s.t.crash()
+    }
+}
+
+test "the bank fails while it works, and nothing is lost or doubled" {
+    for w in ALL_SIDES {
+        let s = scenery(w, 200)
+        let c = s.t.r.me()
+        assert c.tell(s.bank, Tm.Hate(70)).is_ok()
+        // Every time it is started again, it gets the same payment, until it has got over it.
+        for _ in 0..400 { let all = s.t.r.ready(); if all.len() > 0 { let _ = s.t.r.turn(all[0]) } else if !s.t.r.tick() { break } }
+        assert s.t.r.restarts() > 3
+        assert s.t.vault(s.bank).len() < 70
+        assert c.tell(s.bank, Tm.Hate(1_000_000)).is_ok()
+        s.t.run()
+        assert s.t.vault(s.bank) == upto(200)
+        let _ = s.t.crash()
+    }
+}
+
+test "the sender hears of a restart at once" {
+    let s = scenery(ALL_SIDES[0], 200)
+    s.t.say(s.bank, .Hate(70))
+    s.t.r.settle_within(300)
+    // No time has passed.
+    assert s.t.r.restarts() > 1 && s.t.r.now() == 0
+    let _ = s.t.crash()
+}
+
+test "the bank ends with a full mailbox, and another one takes its place" {
+    let s = scenery(ALL_SIDES[3], 300)
+    for _ in 0u64..9 { let all = s.t.r.ready(); if all.len() > 0 { let _ = s.t.r.turn(all[0]) } }
+    s.t.say(s.bank, .Quit)
+    s.t.r.settle()
+    let had = s.t.till(s.shop).out.kept()
+    assert had > 0
+    let next = s.t.bank(bank_new("city", s.t.book))
+    s.t.say(s.shop, .Move(next))
+    s.t.run()
+    assert s.t.vault(next) == upto(300)
+    let _ = s.t.crash()
+}
+
+test "both programs are killed again and again" {
+    let shelf = kvasir.persist.Shelf.new()
+    let paid: u64 = 0
+    for round: u64 in 0..60 {
+        let t = street(.Some(shelf.clone()))
+        let bank = t.bank(bank_new("city", t.book))
+        let shop = t.shop(Seller { wants: 7, ..shop_new("anna", .Some(bank), t.book) })
+        for _ in 0..round * 7 % 41 { let all = t.r.ready(); if all.len() > 0 { let _ = t.r.turn(all[round % all.len()]) } }
+        paid = std.num.max(paid, t.till(shop).paid)
+        shelf = t.crash()
+    }
+    let t = street(.Some(shelf.clone()))
+    let bank = t.bank(bank_new("city", t.book))
+    let shop = t.shop(shop_new("anna", .Some(bank), t.book))
+    t.run()
+    assert t.till(shop).paid > 100
+    assert t.vault(bank) == upto(t.till(shop).paid)
+    let _ = t.crash()
+}
+
+test "without a store, the bank gets again what the shop has not heard of, and nothing else" {
+    let s = scenery(ALL_SIDES[1], 200)
+    s.t.say(s.bank, .Quit)
+    s.t.r.settle()
+    // This one stops in the middle of a parcel, and is lost with everything that it has done.
+    let half = s.t.bank(Clerk { holds: 90, counts: true, ..bank_new("city", .None) })
+    s.t.say(s.shop, .Move(half))
+    for _ in 0u64..5 { s.t.r.settle(); let _ = s.t.r.tick() }
+    let had = s.t.vault(half)
+    assert had == upto(89)
+    s.t.say(half, .Quit)
+    s.t.r.settle()
+    let unheard = s.t.till(s.shop).out.first
+    let next = s.t.bank(bank_new("city", .None))
+    s.t.say(s.shop, .Move(next))
+    s.t.run()
+    let got = s.t.vault(next)
+    assert got.len() > 0 && got[got.len() - 1] == 200 && got[0] == unheard && got[0] > 1 && got[0] < 89
+    for i in 1..got.len() { assert got[i] == got[i - 1] + 1 }
+    let _ = s.t.crash()
+}
+
+test "a sender without a store that begins anew is a new one" {
+    let t = street()
+    let bank = t.bank(bank_new("city", .None))
+    let first = t.shop(Seller { wants: 5, ..shop_new("anna", .Some(bank), .None) })
+    t.run()
+    let _ = t.r.advance(std.time.seconds(1))
+    let second = t.shop(Seller { wants: 3, ..shop_new("anna", .Some(bank), .None) })
+    t.run()
+    assert t.vault(bank) == [1, 2, 3, 4, 5, 1, 2, 3]
+    // The old one is told that somebody has its name, and does not believe that its payment has arrived.
+    t.say(first, .Buy(1))
+    t.run()
+    assert t.ended(first) == .Some(Tf.Post(.Taken))
+    assert t.vault(bank).len() == 8
+    assert t.till(second).out.kept() == 0
+    let _ = t.crash()
+}
+
+test "a clock that was set back does not matter" {
+    let i = Inbox.new()
+    i.took(Ticket { from: "anna", term: 5_000_000_000, number: 9, settled: 0 })
+    let t = street()
+    let bank = t.bank(Clerk { mem: Vault { seen: i }, ..bank_new("city", .None) })
+    let shop = t.shop(Seller { wants: 100, ..shop_new("anna", .Some(bank), .None) })
+    t.run()
+    assert t.vault(bank) == upto(100)
+    assert t.till(shop).out.term == 5_000_000_001
+    let _ = t.crash()
+}
+
+test "an old copy of a store is noticed" {
+    let s = scenery(ALL_SIDES[3], 10)
+    s.t.run()
+    let bank_later = s.t.crash()
+    // The shop goes on, and then gets the store from before.
+    let t = street(.Some(bank_later.clone()))
+    let bank = t.bank(bank_new("city", t.book))
+    let _ = t.shop(Seller { wants: 90, ..shop_new("anna", .Some(bank), t.book) })
+    t.run()
+    assert t.vault(bank) == upto(100)
+    let old: Clerk = t.clerk(bank)
+    let _ = t.crash()
+    let u = street(.Some(bank_later))
+    let again = u.bank(Clerk { mem: Vault { got: upto(100), seen: old.state().seen.clone() }, ..bank_new("city", .None) })
+    let behind = u.shop(Seller { wants: 200, ..shop_new("anna", .Some(again), u.book) })
+    u.run()
+    assert u.ended(behind) == .Some(Tf.Post(.Behind))
+    assert u.vault(again) == upto(100)
+    let _ = u.crash()
+}
+
+test "a bank with an old copy of its store goes on with what is not finished" {
+    let s = scenery(ALL_SIDES[1], 50)
+    s.t.run()
+    let i = Inbox.new()
+    i.took(Ticket { from: "anna", term: s.t.till(s.shop).out.term, number: 20, settled: 0 })
+    let old = s.t.bank(Clerk { mem: Vault { seen: i }, ..bank_new("city", .None) })
+    s.t.say(s.shop, .Move(old))
+    s.t.say(s.shop, .Buy(3))
+    s.t.run()
+    assert s.t.vault(old) == [51, 52, 53]
+    assert s.t.till(s.shop).out.kept() == 0
+    let _ = s.t.crash()
+}
+
+test "a slow receiver sets the pace" {
+    let s = scenery(ALL_SIDES[0], 10_000, 4, 50)
+    s.t.say(s.bank, .Hate(1_000_000))
+    // The bank gets no turn.
+    for _ in 0u64..200 { for id in s.t.r.ready() { if id != s.bank.id() { let _ = s.t.r.turn(id) } } }
+    assert s.t.till(s.shop).paid == 50
+    assert s.t.till(s.shop).out.kept() == 50 && !s.t.till(s.shop).out.has_room()
+    s.t.run()
+    assert s.t.vault(s.bank) == upto(10_000)
+    let _ = s.t.crash()
+}
+
+test "others have filled the mailbox" {
+    let t = street(.None, 2)
+    let bank = t.bank(bank_new("city", .None))
+    t.say(bank, .Hate(1_000))
+    t.say(bank, .Hate(1_000))
+    let shop = t.shop(Seller { wants: 3, ..shop_new("anna", .Some(bank), .None) })
+    let _ = t.r.turn(shop.id())
+    for wait in [100u64, 200, 400, 800] {
+        let from = t.r.now()
+        assert t.r.tick()
+        assert t.r.now() - from == wait * 1_000_000
+        let _ = t.r.turn(shop.id())
+    }
+    t.run()
+    assert t.vault(bank) == upto(3)
+    let _ = t.crash()
+}
+
+test "one bad payment among good ones comes back, and the others go on" {
+    for w in ALL_SIDES {
+        let t = street(.Some(kvasir.persist.Shelf.new()))
+        let bank = t.bank(Clerk { hates: 30, gives_up: 3, ..bank_new("city", if w.bank { t.book } else { .None }) })
+        let shop = t.shop(Seller { wants: 100, ..shop_new("anna", .Some(bank), if w.shop { t.book } else { .None }) })
+        t.run()
+        assert t.r.restarts() == 3
+        assert t.vault(bank) == without(100, 30)
+        assert t.till(shop).back == [30u64]
+        assert t.till(shop).out.kept() == 0
+        let _ = t.crash()
+    }
+}
+
+test "a refusal is heard after a lost receipt and a new start" {
+    let shelf = kvasir.persist.Shelf.new()
+    let heard = false
+    // The programs end after every possible number of turns.
+    for turns: u64 in 0..70 {
+        let t = street(.Some(kvasir.persist.Shelf.new()))
+        let bank = t.bank(Clerk { hates: 3, gives_up: 0, ..bank_new("city", t.book) })
+        let shop = t.shop(Seller { wants: 5, ..shop_new("anna", .Some(bank), t.book) })
+        for _ in 0..turns { let all = t.r.ready(); if all.len() > 0 { let _ = t.r.turn(all[0]) } }
+        let refused = t.vault(bank).contains(4)
+        heard = heard || (refused && t.till(shop).back.len() == 0)
+        shelf = t.crash()
+        let u = street(.Some(shelf.clone()))
+        let next = u.bank(Clerk { hates: 3, gives_up: 0, ..bank_new("city", u.book) })
+        let anna = u.shop(shop_new("anna", .Some(next), u.book))
+        u.run()
+        let n = u.till(anna).paid
+        assert u.till(anna).out.kept() == 0
+        assert u.vault(next) == without(n, 3)
+        assert u.till(anna).back == if n >= 3 { [3u64] } else { [] }
+        let _ = u.crash()
+    }
+    assert heard
+}
+
+test "a payment that takes longer" {
+    let t = street()
+    let bank = t.bank(Clerk { holds: 5, counts: true, ..bank_new("city", .None) })
+    let shop = t.shop(Seller { wants: 20, ..shop_new("anna", .Some(bank), .None) })
+    t.r.settle()
+    assert t.vault(bank) == upto(4)
+    // The shop loses its patience and sends again, and the bank does not begin a second time.
+    t.r.advance(std.time.seconds(100))
+    assert t.vault(bank) == upto(4) && t.clerk(bank).handed == 5
+    t.say(bank, .GoOn)
+    t.run()
+    assert t.vault(bank) == upto(20) && t.clerk(bank).handed == 20
+    assert t.till(shop).out.kept() == 0
+    let _ = t.crash()
+}
+
+test "whoever forgets to take a letter is told" {
+    let t = street()
+    let bank = t.bank(Clerk { flaw: .ForgetsToTake, ..bank_new("city", .None) })
+    let _ = t.shop(Seller { wants: 2, ..shop_new("anna", .Some(bank), .None) })
+    t.r.settle()
+    assert t.ended(bank) == .Some(Tf.NotTaken(1))
+    let _ = t.crash()
+}
+
+test "many shops and one bank" {
+    let t = street(.Some(kvasir.persist.Shelf.new()), 8)
+    let bank = t.bank(bank_new("city", t.book))
+    let shops: Vec<kvasir.actor.Ref<Tm>> = []
+    for i: u64 in 0..20 { shops.push(t.shop(Seller { wants: 40, ..shop_new("shop$i", .Some(bank), .None) })) }
+    t.run()
+    assert t.vault(bank).len() == 800
+    for s in shops { assert t.till(s).out.kept() == 0 }
+    assert t.clerk(bank).state().seen.len() == 20
+    let _ = t.crash()
+}
+
+test "a shutdown does not wait, and the sender can say what is left" {
+    let s = scenery(ALL_SIDES[0], 5)
+    let _ = s.t.r.turn(s.shop.id())
+    assert s.t.till(s.shop).out.unfinished() == upto(5)
+    let from = s.t.r.now()
+    s.t.r.me().shutdown()
+    s.t.r.settle()
+    assert s.t.r.now() == from
+    let _ = s.t.crash()
+}

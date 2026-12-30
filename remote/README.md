@@ -225,7 +225,7 @@ between the two ways, so choose one for each actor.
 
 > [!CAUTION]
 > Whoever simply repeats an `Unknown` payment may pay twice. Give each message a number that the receiver remembers. Then it can be
-> repeated as often as you like.
+> repeated as often as you like. [`kvasir.delivery`](../delivery/README.md) does all of that.
 
 So the shop sends everything again, and the bank looks at the number:
 
@@ -330,4 +330,4 @@ This also works in every order, with [`kvasir.testkit`](../actor/README.md#every
 - One actor that gets everything has one lane, however many there are.
 - Between more than two programs, each pair needs a link of its own.
 - A link that is stopped directly, without `peer.close`, tells nobody here who watches over it. Close it.
-- Messages that have to survive the end of both programs need a [persistent actor](../persist/README.md).
+- What lies in a mailbox does not survive the end of its program. For messages that have to, there is [reliable delivery](../delivery/README.md).

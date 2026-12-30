@@ -1,0 +1,287 @@
+/// The whole protocol as a model: a shop, a bank, and everything between them, which can get lost or come
+/// late. Both sides can store or not, and die at any time. The shop makes three payments, and at most two
+/// travel together. The question is whether every payment has its effect once and the shop hears the truth.
+namespace kvasir.delivery
+
+const PAYMENTS: u8 = 3
+/// The payment that the bank fails with, if there is one.
+const BAD: u8 = 2
+/// Nobody waits for the receipt any more.
+const NOBODY: u8 = 9
+
+@derive(Copy, Eq, Hash, Show) struct Trip { on: bool = false, valid: bool = false, last: u8 = 0 }
+@derive(Copy, Eq, Hash, Show) struct Crate { on: bool = false, to: u8 = 0, term: u8 = 0, base: u8 = 0, settled: u8 = 0, first: u8 = 0, n: u8 = 0, gen: [u8; 3] = [0, 0, 0] }
+@derive(Copy, Eq, Hash, Show) struct Word { on: bool = false, lost: bool = false, term: u8 = 0, upto: u8 = 0, refused: bool = false }
+/// The state of the bank. `did` is 0, or which version of the payment it has got, plus 8 if it was refused.
+@derive(Copy, Eq, Hash, Show) struct Safe { term: u8 = 0, upto: u8 = 0, refused: bool = false, did: [u8; 3] = [0, 0, 0] }
+@derive(Copy, Eq, Hash, Show) struct Scenes {
+    term: u8 = 1, term_safe: u8 = 0, made: u8 = 0, safe: u8 = 0, base: u8 = 0, base_safe: u8 = 0, back: bool = false, back_safe: bool = false, gen: [u8; 3] = [0, 0, 0],
+    began: u8 = 0, sent: u8 = 0, top: u8 = 0, met: bool = false, fresh: bool = true, size: u8 = 2, tired: bool = false, trips: [Trip; 2] = [Trip {}, Trip {}],
+    /// 1: somebody else has the name, 2: the store is an old copy.
+    stuck: u8 = 0,
+    way: [Crate; 3] = [Crate {}, Crate {}, Crate {}], owed: [Word; 2] = [Word {}, Word {}], heard: [Word; 2] = [Word {}, Word {}],
+    now: Safe = Safe {}, kept: Safe = Safe {}, 
+    /// The term of the bad payment with which the bank has failed.
+    failed: u8 = 0,
+    shop_died: u8 = 0, bank_died: u8 = 0, late: u8 = 0, copied: bool = false, twin: bool = false, forgot: bool = false,
+    fault: u8 = 0,
+}
+@derive(Copy, Eq, Hash, Show) enum Deed { Buy, SaveShop, Flow, Listen, SaveBank, Hear(u8), GiveUp(u8), ShopDies, BankDies, Lose, OldCopy, Twin }
+@derive(Copy, Eq) enum Error { None, ConfirmsEarly, SendsEarly, NoNumbers, NoBase, TermsIgnored, ForgetsRefusal, SettlesEarly, TrustsAnybody, NeverBehind, AlwaysRaises, TwoAtOnce, NeverRepeats }
+@derive(Copy) struct Trade { shop: bool = true, bank: bool = true, bad: bool = false, shop_dies: u8 = 1, bank_dies: u8 = 1, lates: u8 = 1, copy: bool = false, twin: bool = false, error: Error = Error.None }
+
+fn wrong(w: Scenes, f: u8) -> Scenes { if w.fault == 0 { Scenes { fault: f, ..w } } else { w } }
+fn at_of(x: u8) -> u64 { (x - 1).to_u64() }
+/// `Post.again`.
+fn repeats(w: Scenes, t: Trip) -> Scenes { if !t.valid { return w }; let v = w; v.sent = w.base; v.trips[0].valid = false; v.trips[1].valid = false; v }
+fn unasked(w: Scenes, k: u8) -> Scenes { let v = w; for i: u64 in 0..3 { if v.way[i].on && v.way[i].to == k { v.way[i].to = NOBODY } }; v.owed[k.to_u64()] = Word {}; v.heard[k.to_u64()] = Word {}; v }
+fn shift(w: Scenes) -> Scenes { let v = w; v.way = [w.way[1], w.way[2], Crate {}]; v }
+/// A new `Post`, for what is stored now.
+fn new_post(w: Scenes) -> Scenes {
+    let v = unasked(unasked(w, 0), 1)
+    Scenes { began: v.made, sent: v.base, top: 0, met: false, fresh: false, size: 2, tired: false, trips: [Trip {}, Trip {}], stuck: 0, ..v }
+}
+
+/// `Post.send`.
+fn flows(m: Trade, w: Scenes) -> Option<Scenes> {
+    if w.stuck != 0 { return .None }
+    if w.tired { return .Some(Scenes { tired: false, ..w }) }
+    if w.term_safe != w.term && m.error != Error.SendsEarly { return .None }
+    let v = w
+    let end = if m.error == Error.SendsEarly { w.made } else { std.num.min(w.safe, w.made) }
+    if !w.met && !w.fresh { end = std.num.min(end, std.num.max(w.began, w.base + 1)) }
+    for k: u8 in 0..2 {
+        if v.trips[k.to_u64()].on || v.sent >= end { continue }
+        if !w.met && m.error != Error.TwoAtOnce && v.trips[(1 - k).to_u64()].on { continue }
+        let i: u64 = 0
+        while i < 3 && v.way[i].on { i += 1 }
+        if i == 3 { return .None }
+        let n = std.num.min(w.size, end - v.sent)
+        v.way[i] = Crate { on: true, to: k, term: w.term, base: if m.error == Error.NoBase { v.sent } else { w.base }, settled: if m.error == Error.SettlesEarly { w.base } else { w.base_safe }, first: v.sent + 1, n, gen: w.gen }
+        v.sent += n
+        v.top = std.num.max(v.top, v.sent)
+        v.trips[k.to_u64()] = Trip { on: true, valid: true, last: v.sent }
+    }
+    if v == w { .None } else { .Some(v) }
+}
+/// The desk works on the next parcel.
+fn listens(m: Trade, w: Scenes) -> Option<Scenes> {
+    let p = w.way[0]
+    if !p.on { return .None }
+    let v = shift(w)
+    let k = w.now
+    let same = p.term == k.term || (m.error == Error.TermsIgnored && k.term != 0)
+    let stale = p.term < k.term && m.error != Error.TermsIgnored
+    let at = if same { std.num.max(k.upto, p.base) } else { p.base }
+    if m.error == Error.NoNumbers { at = p.first - 1 }
+    let x = std.num.max(p.first, at + 1)
+    if !stale && x == at + 1 {
+        while x < p.first + p.n {
+            let gen = p.gen[at_of(x)]
+            if m.bad && x == BAD && w.failed != p.term {
+                // It fails, and everybody hears of it.
+                if m.bank { v.now = w.kept } else { v.now = k }
+                v.failed = p.term
+                for i: u8 in 0..2 { if w.owed[i.to_u64()].on || p.to == i { v.owed[i.to_u64()] = Word {}; v.heard[i.to_u64()] = Word { on: true, lost: true } } }
+                return .Some(v)
+            }
+            if k.did[at_of(x)] % 8 == gen && !w.forgot { v = wrong(v, 1) }
+            if x > 1 && k.did[at_of(x - 1)] % 8 != p.gen[at_of(x - 1)] && !w.forgot { v = wrong(v, 4) }
+            let refuses = m.bad && x == BAD
+            if k.term != p.term && m.error != Error.TermsIgnored { k.refused = false }
+            if p.settled >= BAD { k.refused = false }
+            if m.error == Error.ForgetsRefusal { k.refused = false }
+            if refuses { k.refused = true }
+            if v.failed < p.term || (v.failed == p.term && x >= BAD) { v.failed = 0 }
+            k.did[at_of(x)] = gen + if refuses { 8 } else { 0 }
+            if m.error != Error.TermsIgnored || k.term == 0 { k.term = p.term }
+            k.upto = x
+            x += 1
+        }
+    }
+    v.now = k
+    let word = if k.term == 0 { Word { on: true, lost: true } } else { Word { on: true, term: if m.error == Error.TermsIgnored { p.term } else { k.term }, upto: k.upto, refused: k.refused && p.settled < BAD } }
+    if !m.bank { v.kept = k }
+    if p.to != NOBODY { if m.bank && m.error != Error.ConfirmsEarly { v.owed[p.to.to_u64()] = word } else { v.heard[p.to.to_u64()] = word } }
+    .Some(v)
+}
+/// `Post.heard`, and then `Post.step`.
+fn hears(m: Trade, w: Scenes, k: u8) -> Option<Scenes> {
+    let i = k.to_u64()
+    let r = w.heard[i]
+    if !r.on { return .None }
+    let t = w.trips[i]
+    let v = w
+    v.heard[i] = Word {}
+    v.trips[i] = Trip {}
+    if w.stuck != 0 { return .Some(v) }
+    if r.lost { return .Some(if m.error == Error.NeverRepeats { v } else { repeats(v, t) }) }
+    if r.term > w.term && m.error != Error.TrustsAnybody {
+        if (w.fresh && !w.met) || (m.error == Error.AlwaysRaises && !w.met) {
+            v.trips[0].valid = false
+            v.trips[1].valid = false
+            v = Scenes { term: r.term + 1, fresh: false, sent: 0, top: 0, ..v }
+            if !m.shop { v.term_safe = v.term }
+        } else { v.stuck = 1 }
+        return .Some(v)
+    }
+    if r.term < w.term { return .Some(repeats(v, t)) }
+    if r.upto > std.num.max(w.top, w.began) {
+        if m.error != Error.NeverBehind { return .Some(Scenes { stuck: 2, ..v }) }
+        r.upto = std.num.max(w.top, w.began)
+    }
+    v.met = true
+    let further = r.upto > w.base
+    if further {
+        for x: u8 in w.base + 1..r.upto + 1 {
+            // What the bank would know after a crash.
+            let d = w.kept.did[at_of(x)]
+            if d % 8 != w.gen[at_of(x)] { v = wrong(v, if d == 0 { 2 } else { 3 }) }
+            // If both have died and the bank had not stored the refusal, nobody knows of it any more.
+            if (d >= 8) != (x == BAD && r.refused) && !(w.forgot && w.shop_died > 0) { v = wrong(v, 5) }
+            if x == BAD && r.refused { v.back = true }
+        }
+        v.base = r.upto
+        v.sent = std.num.max(v.sent, v.base)
+        v.size = 2
+        if !m.shop { v.base_safe = v.base; v.back_safe = v.back }
+    }
+    if r.upto < t.last { v = repeats(v, t); if !further { v.tired = true } }
+    .Some(v)
+}
+
+impl verify.Named<Deed> for Trade {
+    fn action_name(_m: Self, a: Deed) -> str { match a {
+        .Buy => "the shop pays", .SaveShop => "the shop has stored", .Flow => "the shop sends", .Listen => "the bank takes a parcel", .SaveBank => "the bank has stored", .Hear(k) => "receipt $k", .GiveUp(k) => "no receipt $k in time",
+        .ShopDies => "the shop dies", .BankDies => "the bank dies", .Lose => "a parcel is lost", .OldCopy => "the shop gets an old store", .Twin => "somebody else uses the name",
+    } }
+}
+impl verify.Model<Scenes, Deed> for Trade {
+    fn init(m: Self, mut out: Vec<Scenes>) { out.push(Scenes { term_safe: if m.shop { 0 } else { 1 } }) }
+    fn actions(m: Self, w: Scenes, mut out: Vec<Deed>) {
+        for a in [Deed.Buy, Deed.SaveShop, Deed.Flow, Deed.Listen, Deed.SaveBank, Deed.Hear(0), Deed.Hear(1), Deed.GiveUp(0), Deed.GiveUp(1), Deed.ShopDies, Deed.BankDies, Deed.Lose, Deed.OldCopy, Deed.Twin] { if verify.Model.step(m, w, a) is .Some(_) { out.push(a) } }
+    }
+    fn step(m: Self, w: Scenes, a: Deed) -> Option<Scenes> {
+        let v = w
+        match a {
+            .Buy => {
+                if w.made == PAYMENTS { return .None }
+                v.gen[w.made.to_u64()] = 1 + w.shop_died + if w.copied { 3 } else { 0 }
+                v.made += 1
+                if !m.shop { v.safe = v.made }
+            }
+            .SaveShop => { if !m.shop || (w.safe == w.made && w.base_safe == w.base && w.term_safe == w.term) { return .None }; v = Scenes { safe: w.made, base_safe: w.base, term_safe: w.term, back_safe: w.back, ..w } }
+            .Flow => return flows(m, w)
+            .Listen => return listens(m, w)
+            .SaveBank => {
+                if !m.bank || (!w.owed[0].on && !w.owed[1].on && w.now == w.kept) { return .None }
+                v.kept = w.now
+                for i: u64 in 0..2 { if w.owed[i].on { v.heard[i] = w.owed[i]; v.owed[i] = Word {} } }
+            }
+            .Hear(k) => return hears(m, w, k)
+            .GiveUp(k) => {
+                let i = k.to_u64()
+                if !w.trips[i].on { return .None }
+                let there = w.owed[i].on || w.heard[i].on
+                for p in w.way { if p.on && p.to == k { there = true } }
+                if there { if w.late == m.lates { return .None }; v.late += 1 }
+                v = unasked(v, k)
+                v.trips[i] = Trip {}
+                if w.stuck != 0 { return .Some(v) }
+                if w.trips[i].valid { v.size = 1; v.tired = true }
+                v.fresh = false
+                v = repeats(v, w.trips[i])
+            }
+            .ShopDies => {
+                if w.shop_died == m.shop_dies { return .None }
+                let wall = 1 + 4 * (w.shop_died + 1)
+                if m.shop {
+                    let term = if w.term_safe == 0 { wall } else { w.term_safe }
+                    v = Scenes { fresh: w.term_safe == 0, ..new_post(Scenes { term, made: w.safe, base: w.base_safe, back: w.back_safe, ..w }) }
+                } else { v = Scenes { fresh: true, ..new_post(Scenes { term: wall, term_safe: wall, made: 0, safe: 0, base: 0, base_safe: 0, back: false, back_safe: false, gen: [0, 0, 0], ..w }) } }
+                v.shop_died += 1
+            }
+            .BankDies => {
+                if w.bank_died == m.bank_dies { return .None }
+                v.bank_died += 1
+                v.failed = 0
+                v.owed = [Word {}, Word {}]
+                if m.bank { v.now = w.kept } else { v.now = Safe { did: w.now.did }; v.kept = v.now; v.forgot = true }
+            }
+            .Lose => { if !w.way[0].on || w.late == m.lates { return .None }; v = shift(w); v.late += 1 }
+            .OldCopy => {
+                if !m.copy || w.copied || w.safe < 2 || w.term_safe != 1 { return .None }
+                v = new_post(Scenes { term: 1, made: 1, safe: 1, base: 0, base_safe: 0, back: false, back_safe: false, copied: true, ..w })
+                v.gen = [w.gen[0], 0, 0]
+            }
+            .Twin => {
+                if !m.twin || w.twin || w.now.term > 1 { return .None }
+                v.twin = true
+                v.now.term = 2
+                v.now.upto = 1
+                v.now.refused = false
+                if !m.bank { v.kept = v.now }
+            }
+        }
+        .Some(v)
+    }
+    fn check(_m: Self, w: Scenes, mut broken: Vec<verify.FailureId>) { if w.fault != 0 { broken.push(verify.FailureId.invariant("delivery", .Custom(name_of_wrong(w.fault)))) } }
+}
+fn name_of_wrong(f: u8) -> str { match f { 1 => "twice", 2 => "confirmed_but_lost", 3 => "confirmed_but_another", 4 => "out_of_order", _ => "refusal_not_heard" } }
+
+@derive(Copy, Eq, Hash) enum Hope { Begun, AllDone }
+@derive(Copy, Eq) struct Turns { bit: u8 }
+impl verify.Temporal<Scenes, Deed, Hope, Turns> for Trade {
+    fn holds(_m: Self, h: Hope, w: Scenes) -> bool { match h { .Begun => w.made > 0, .AllDone => w.stuck != 0 || (w.made == PAYMENTS && w.base == PAYMENTS) } }
+    fn law(_m: Self, a: Deed) -> Option<Turns> {
+        match a { .Buy => .Some(Turns { bit: 0 }), .SaveShop => .Some(Turns { bit: 1 }), .Flow => .Some(Turns { bit: 2 }), .Listen => .Some(Turns { bit: 3 }), .SaveBank => .Some(Turns { bit: 4 }), .Hear(k) => .Some(Turns { bit: 5 + k }), .GiveUp(k) => .Some(Turns { bit: 7 + k }), _ => .None }
+    }
+    fn law_bit(_m: Self, l: Turns) -> u8 { l.bit }
+    fn properties(_m: Self, mut props: Vec<verify.Property<Hope>>, mut fair: Vec<verify.Fairness<Turns>>) {
+        props.push(.LeadsTo { trigger: .Begun, response: .AllDone })
+        for i: u8 in 0..9 { fair.push(.Weak(Turns { bit: i })) }
+    }
+}
+fn deal(m: Trade) -> verify.Spec<Trade, Scenes, Deed, verify.Exact<Trade, Scenes>> { verify.spec<Trade, Scenes, Deed>(m) }
+fn proves(name: str, m: Trade, least: u64) needs { std.test.Asserts } {
+    let sp = deal(m)
+    let space = sp.explore(.{ name: name.clone(), max_states: .Some(1_500_000) })
+    assert space.states_len() > least
+    sp.liveness(space, .{ name: name.clone() })
+}
+
+@timeout(ms: 90000)
+test "delivery: both store" { proves("both store", Trade {}, 10_000) }
+@timeout(ms: 90000)
+test "delivery: both store, and one payment is refused" { proves("refused", Trade { bad: true }, 10_000) }
+@timeout(ms: 90000)
+test "delivery: only the shop stores" { proves("only the shop", Trade { bank: false, bad: true }, 10_000) }
+@timeout(ms: 90000)
+test "delivery: only the bank stores" { proves("only the bank", Trade { shop: false, bad: true }, 10_000) }
+@timeout(ms: 90000)
+test "delivery: nobody stores" { proves("nobody", Trade { shop: false, bank: false, bad: true }, 10_000) }
+@timeout(ms: 90000)
+test "delivery: an old copy, and somebody with the same name" {
+    proves("old copy", Trade { copy: true, shop_dies: 0 }, 10_000)
+    proves("twin", Trade { twin: true }, 10_000)
+}
+
+fn slips(name: str, m: Trade) -> verify.BreakVerdict { verify.breaks(name, deal(m).try_explore(.{ name: "slip", max_states: .Some(1_500_000) }).verdict, .{}) }
+fn stalls(name: str, m: Trade) -> verify.BreakVerdict { let sp = deal(m); let seen = sp.try_explore(.{ name: "stall", max_states: .Some(1_500_000) }); verify.breaks(name, sp.try_liveness(seen.space, .{ name: "stall" }), .{}) }
+@timeout(ms: 90000)
+test "delivery: planted mistakes are caught" {
+    verify.assert_all_break([
+        slips("confirmed before it is stored", Trade { error: .ConfirmsEarly }),
+        slips("sent before it is stored", Trade { error: .SendsEarly }),
+        slips("no numbers at the bank", Trade { error: .NoNumbers }),
+        slips("a parcel that does not say what is finished", Trade { error: .NoBase }),
+        slips("a new shop that is taken for the old one", Trade { shop: false, error: .TermsIgnored }),
+        stalls("a shop that does not send again after a failure", Trade { bad: true, error: .NeverRepeats }),
+        slips("a refusal that is forgotten", Trade { bad: true, error: .ForgetsRefusal }),
+        slips("a refusal that is forgotten before the shop has stored it", Trade { bad: true, error: .SettlesEarly }),
+        slips("a receipt for somebody else", Trade { twin: true, error: .TrustsAnybody }),
+        slips("a shop that believes in an old copy", Trade { copy: true, shop_dies: 0, error: .NeverBehind }),
+        slips("two parcels before the first receipt", Trade { twin: true, error: .TwoAtOnce }),
+        slips("a newer term after something was sent", Trade { twin: true, error: .AlwaysRaises }),
+    ])
+}

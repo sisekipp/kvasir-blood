@@ -5,7 +5,7 @@
   <img src="docs/assets/banner-light.svg" alt="Kvasir. Actors for the Blood language. One blood, many vessels." width="860">
 </picture>
 
-[Guide](actor/README.md) · [Streams](stream/README.md) · [Persistence](persist/README.md) · [Views](persist/README.md#the-events-of-all-actors) · [Remoting](remote/README.md) · [Plan](#the-plan) · [How fast](#how-fast) · [Design](openspec/changes/archive/2026-12-29-actor-core/design.md) · [Working on it](#working-on-it)
+[Guide](actor/README.md) · [Streams](stream/README.md) · [Persistence](persist/README.md) · [Views](persist/README.md#the-events-of-all-actors) · [Remoting](remote/README.md) · [Reliable delivery](delivery/README.md) · [Plan](#the-plan) · [How fast](#how-fast) · [Design](openspec/changes/archive/2026-12-29-actor-core/design.md) · [Working on it](#working-on-it)
 
 </div>
 
@@ -35,6 +35,8 @@ Blood is good at: ownership, effects and structured concurrency.
   once, whatever crashes. [How](persist/README.md#the-events-of-all-actors).
 - **Actors in several programs.** Tell, ask and watch an actor on another machine. If the connection breaks for a moment, nobody
   notices, and nothing arrives twice. If the other program is gone, everybody is told. [How](remote/README.md).
+- **Messages that are kept until they are finished.** A shop and a bank that store what they have can both be killed at any moment, and
+  every payment still counts exactly once. [How](delivery/README.md).
 - **Failures are typed, and you decide what follows.** Stop the actor, go on, or start it again at once or after a delay. Its
   address and its waiting messages stay.
 - **Your actors can be checked in every order.** A test plays a small scene in all orders that are possible, and shows a
@@ -88,7 +90,7 @@ blood run kvasir.examples.account.main
 | [`projections`](openspec/changes/archive/2026-12-30-projections/proposal.md) | [Read the events of all actors in one order](persist/README.md#the-events-of-all-actors), and keep sums and lists of them | Works |
 | **Boðn** | | |
 | [`remoting`](openspec/changes/archive/2026-12-30-remoting/proposal.md) | [Tell, ask and watch actors in another program](remote/README.md) or on another machine | Works |
-| [`reliable-delivery`](openspec/changes/reliable-delivery/proposal.md) | Messages that are kept until they are processed or stored | Planned |
+| [`reliable-delivery`](openspec/changes/reliable-delivery/proposal.md) | [Messages that are kept until they are processed or stored](delivery/README.md) | Works |
 | | Cluster, sharding | Later |
 
 ## How fast
@@ -122,22 +124,28 @@ If a view follows all of them, storing is 5 to 15% slower. The view knows of an 
 **Between two programs.** On one machine, two lanes carry 1.6 million messages per second, and four carry 2.2 million. With a
 thousand questions at the same time, 0.5 million per second are answered. A single one takes 0.1 ms.
 
+**Reliable delivery.** Its messages travel in parcels, so 6.6 million per second go from 16 senders through a link, and 11 million from one actor
+to another one in the same program. If both sides store in files, a pair manages 150,000 per second, and a hundred pairs 400,000.
+
 The designs of [the core](openspec/changes/archive/2026-12-29-actor-core/design.md), of
 [supervision](openspec/changes/archive/2026-12-29-supervision/design.md#9-performance), of
 [asking](openspec/changes/archive/2026-12-29-ask-pattern/design.md#9-performance), of
 [timers](openspec/changes/archive/2026-12-29-timers/design.md#9-performance), of
 [streams](openspec/changes/archive/2026-12-30-streams/design.md#10-performance), of
 [persistence](openspec/changes/archive/2026-12-30-persistence/design.md#10-performance), of
-[views](openspec/changes/archive/2026-12-30-projections/design.md#9-performance) and of
-[remoting](openspec/changes/archive/2026-12-30-remoting/design.md#13-what-came-out) have all numbers. [`bench`](bench/main.blood),
-[`persist_bench`](persist_bench/main.blood) and [`remote_bench`](remote_bench/main.blood) are the programs.
+[views](openspec/changes/archive/2026-12-30-projections/design.md#9-performance), of
+[remoting](openspec/changes/archive/2026-12-30-remoting/design.md#13-what-came-out) and of
+[reliable delivery](openspec/changes/reliable-delivery/design.md#11-what-came-out) have all numbers. [`bench`](bench/main.blood),
+[`persist_bench`](persist_bench/main.blood), [`remote_bench`](remote_bench/main.blood) and [`delivery_bench`](delivery_bench/main.blood)
+are the programs.
 
 ## How it is tested
 
-Blood's [`verify`](https://github.com/anomalyco/blood/tree/HEAD/pkg/verify) explores every reachable state of nine models,
-up to 819,592 of them: the life cycle, the scheduler, watching, asking, timers, streams, the journal and its log, and a session between two programs. It checks the code against the first one in 82,085
-steps, and also against those of asking, timers, streams, the journal, its log and the session.
-It also plays 39 small scenes with real actors in every order, to check the promises above.
+Blood's [`verify`](https://github.com/anomalyco/blood/tree/HEAD/pkg/verify) explores every reachable state of ten models,
+up to 819,592 of them: the life cycle, the scheduler, watching, asking, timers, streams, the journal and its log, a session between two
+programs, and reliable delivery. It checks the code against the first one in 82,085 steps, and also against those of asking, timers,
+streams, the journal, its log, the session and reliable delivery.
+It also plays 45 small scenes with real actors in every order, to check the promises above.
 Calls from several threads at once have to fit some order. Random trees of actors run on many seeds, on real threads and under
 fuzzing. In the core this found four mistakes that ordinary tests had missed, and one more in asking. The testkit found one in
 restarts, and three more came to light in streams. They are described in the designs.
@@ -148,6 +156,9 @@ a view had counted each event once.
 
 Two real programs send each other payments while one of them is killed or stopped, or the connection is cut. In more than a million
 payments none arrived twice or out of order, and none was lost in silence.
+
+With reliable delivery, shops and banks in two programs are killed hundreds of times, and both store. In the end, each bank has exactly what its
+shop has paid.
 
 ## What it will not do
 
@@ -165,6 +176,7 @@ kept in three vessels, [Són, Boðn and Óðrerir](https://en.wikipedia.org/wiki
 blood check && blood lint && blood test
 checks/kill.py                                  # programs that are killed while they store
 checks/cut.py                                   # two programs whose connection breaks
+checks/deliver.py                               # two programs that both store and are both killed
 checks/run.sh                                   # programs that must not compile, or must end in a certain way
 python3 checks/docs.py                          # the code in the documentation is the code of the examples
 ```

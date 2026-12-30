@@ -1,0 +1,112 @@
+/// A waiter gives orders to a cook, and none gets lost, although the cook drops things:
+///
+///     blood run kvasir.examples.orders.main
+namespace kvasir.examples.orders
+
+enum Msg {
+    /// For the cook: some orders, and the right to say when they are finished.
+    Orders { parcel: kvasir.delivery.Parcel<str>, reply: kvasir.actor.Reply<Msg> },
+    /// For the waiter.
+    Receipt(kvasir.delivery.Receipt),
+}
+impl kvasir.actor.Protocol<Msg> for Msg { fn wrap(move m: Self) -> Msg { move m } }
+
+@derive(Copy, Eq, Show) enum Wrong { Dropped, Post(kvasir.delivery.PostError), NotTaken(u64), Full }
+
+/// The number of the timer that `Post` uses.
+const POST: u64 = 1
+
+struct Waiter { cook: kvasir.actor.Ref<Msg>, out: kvasir.delivery.Outbox<str>, post: kvasir.delivery.Post<str>, back: Vec<str> = [] }
+fn Waiter.handle(mut w: Waiter, move e: kvasir.actor.Event<Msg, Wrong>, c: kvasir.actor.Context<Actor, Msg, Wrong>) -> Result<kvasir.actor.Next, Wrong> needs { std.sys.Clock } {
+    match move e {
+        .Answered { ask, msg: .Receipt(r) } => { let _ = w.post.heard(ask, move r) }
+        .Unanswered { ask } => { let _ = w.post.missed(ask) }
+        _ => {}
+    }
+    // What the receipt means for the outbox. After that, new messages can be put into it.
+    while move w.post.step(w.out) is .Some(step) { w.out.note(move step) }
+    while move w.out.take_returned() is .Some(r) { w.back.push("${r.msg}: ${r.why}") }
+    // Nothing is stored here, so everything may leave at once.
+    w.post.safe(w.out.mark())
+    let cook = w.cook
+    let sent = w.post.flow(c, w.out, { (move p: kvasir.delivery.Parcel<str>, within: std.time.Duration) -> Result<kvasir.actor.AskId, kvasir.delivery.Unsent> =>
+        match c.ask(cook, within, { move reply: kvasir.actor.Reply<Msg> => Msg.Orders { parcel: p.clone(), reply: move reply } }) { .Ok(id) => .Ok(id), .Err(_) => .Err(.Later) }
+    })
+    if sent is .Err(f) { return .Err(.Post(f)) }
+    .Ok(if w.out.kept() == 0 { .Stop } else { .Continue })
+}
+
+struct Cook { cooked: Vec<str> = [], seen: kvasir.delivery.Inbox, desk: kvasir.delivery.Desk<str, kvasir.actor.Reply<Msg>> }
+fn Cook.handle(mut k: Cook, move e: kvasir.actor.Event<Msg, Wrong>, c: kvasir.actor.Context<Actor, Msg, Wrong>) -> Result<kvasir.actor.Next, Wrong> {
+    if move e is .Message(.Orders { parcel, reply }) { k.desk.arrived(move parcel, move reply) }
+    while move k.desk.next(k.seen) is .Some(letter) {
+        if letter.failures >= 3 { k.seen.refused(letter.ticket, "dropped three times"); continue }
+        // The soup works the second time, and the soufflé never does.
+        if letter.msg == "soup" && letter.failures == 0 || letter.msg == "soufflé" { return .Err(.Dropped) }
+        k.cooked.push(letter.msg.clone())
+        k.seen.took(letter.ticket)
+    }
+    match k.desk.mark(k.seen) { .Ok(.Some(done)) => k.desk.finished(done), .Ok(.None) => {}, .Err(x) => { return .Err(.NotTaken(x.number)) } }
+    while move k.desk.next_receipt() is .Some(r) { let _ = c.answer(r.to, Msg.Receipt(r.receipt)) }
+    .Ok(.Continue)
+}
+
+/// The states of all actors of the application. The restaurant starts the other two.
+enum Actor { Restaurant { orders: Vec<str> }, Waiter(Waiter), Cook(Cook), Gone }
+fn open(orders: Vec<str>, c: kvasir.actor.Context<Actor, Msg, Wrong>) -> Result<(), Wrong> {
+    let cook: Result<kvasir.actor.Ref<Msg>, kvasir.actor.SpawnRefused<Actor>> = c.spawn(Actor.Cook(Cook { seen: kvasir.delivery.Inbox.new(), desk: kvasir.delivery.Desk.new() }))
+    let .Ok(k) = cook else { return .Err(.Full) }
+    let out: kvasir.delivery.Outbox<str> = kvasir.delivery.Outbox.new()
+    for o in orders { out.put(o.clone()) }
+    let waiter: Result<kvasir.actor.Ref<Msg>, kvasir.actor.SpawnRefused<Actor>> = c.spawn(Actor.Waiter(Waiter { cook: k, out: move out, post: kvasir.delivery.Post.new(POST, "waiter") }))
+    if waiter.is_err() { .Err(.Full) } else { .Ok(()) }
+}
+fn step(mut a: Actor, move e: kvasir.actor.Event<Msg, Wrong>, c: kvasir.actor.Context<Actor, Msg, Wrong>) -> Result<kvasir.actor.Next, Wrong> needs { std.sys.Clock } {
+    let me = Actor.Gone
+    std.mem.swap(mut a, mut me)
+    match move me {
+        .Waiter(x) => { let w = move x; let next = w.handle(move e, c); a = .Waiter(move w); next }
+        .Cook(x) => { let k = move x; let next = k.handle(move e, c); a = .Cook(move k); next }
+        .Restaurant { orders } => {
+            // The waiter leaves when everything is finished, and then the restaurant closes.
+            let next: Result<kvasir.actor.Next, Wrong> = match move e { .Started => match open(orders, c) { .Ok(_) => .Ok(.Continue), .Err(f) => .Err(f) }, .ChildEnded { .. } => .Ok(.Stop), _ => .Ok(.Continue) }
+            a = .Restaurant { orders: move orders }
+            next
+        }
+        .Gone => .Ok(.Stop)
+    }
+}
+
+/// `Outbox` and `Inbox` stay as they are. Only the two ends begin again.
+fn renew(move a: Actor) -> Actor {
+    match move a {
+        .Cook(x) => { let Cook { cooked, seen, desk } = move x; .Cook(Cook { cooked: move cooked, seen: move seen, desk: desk.renewed() }) }
+        .Waiter(x) => { let w = move x; let post = w.post.renewed(); .Waiter(Waiter { post: move post, ..w }) }
+        other => move other
+    }
+}
+fn decide(f: Wrong) -> kvasir.actor.Directive { if f is .Dropped { .Restart { after: std.time.millis(1) } } else { .Stop } }
+
+/// What was cooked, and what came back.
+struct Evening { cooked: Vec<str> = [], back: Vec<str> = [] }
+fn serve(orders: Vec<str>) -> Evening needs { std.tasks.Tasks, std.sys.Clock } {
+    let all = std.sync.Mutex.new(Evening {})
+    let _ = kvasir.actor.run_supervised<Actor, Msg, Wrong>(Actor.Restaurant { orders: orders.clone() }, .{ workers: 2, max_actors: 3 },
+        { (mut a: Actor, move e: kvasir.actor.Event<Msg, Wrong>, c: kvasir.actor.Context<Actor, Msg, Wrong>) -> Result<kvasir.actor.Next, Wrong> => step(mut a, move e, c) },
+        { (_a: Actor, f: Wrong, _past: kvasir.actor.Past) -> kvasir.actor.Directive => decide(f) },
+        { (move a: Actor) -> Actor => renew(move a) },
+        { (move a: Actor, _x: kvasir.actor.Exit<Wrong>) -> Result<(), Wrong> => {
+            if a is .Cook(k) { all.with { mut e => e.cooked = k.cooked.clone() } }
+            if a is .Waiter(w) { all.with { mut e => e.back = w.back.clone() } }
+            .Ok(())
+        } },
+        { move _m: Msg => () },
+        { _sys: kvasir.actor.System<Actor, Msg, Wrong> => () })
+    all.into_inner()
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Clock } {
+    let e = provide { std.tasks.PoolTasks } { serve(["bread", "soup", "soufflé", "fish"]) }
+    std.sys.Stdio.eprintln("cooked: ${e.cooked}, came back: ${e.back}")
+    0
+}

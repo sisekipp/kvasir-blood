@@ -1,0 +1,165 @@
+/// The shop and the bank on real stores, whose disk fails in the middle of a batch. The two programs run
+/// with a store in memory. What their journals have written goes to a simulated disk, and the last batch, that
+/// nobody has heard of yet, is cut somewhere. The next life begins with what is left.
+namespace kvasir.examples.trade
+
+const SIDES: [str; 2] = ["shop", "bank"]
+
+struct Entry { name: str, record: kvasir.persist.Record }
+fn entries(s: kvasir.persist.Shelf) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    for name in s.names() { for r in s.read(name, 0, 1_000_000) { out.push(Entry { name: name.clone(), record: r.clone() }) } }
+    out
+}
+fn holds(all: Vec<Entry>, e: Entry) -> bool { for x in all { if x.name == e.name && x.record == e.record { return true } }; false }
+/// The batch between two shelves.
+fn between(old: kvasir.persist.Shelf, now: kvasir.persist.Shelf) -> Vec<kvasir.persist.Change> {
+    let (a, b) = (entries(old), entries(now))
+    let out: Vec<kvasir.persist.Change> = []
+    for x in a { if !holds(b, x) { out.push(.Drop { name: x.name.clone(), first: x.record.number, last: x.record.number }) } }
+    for x in b { if !holds(a, x) { out.push(.Put { name: x.name.clone(), record: x.record.clone() }) } }
+    out
+}
+
+/// What the journals of a life have written, and whether nobody has heard of the last batch of a side.
+struct Written { shop: Vec<Vec<kvasir.persist.Change>> = [], bank: Vec<Vec<kvasir.persist.Change>> = [], open: Option<str> = .None }
+
+/// One life in memory. It ends right after a batch, if there is one soon.
+fn life(s: Stores, mut t: std.Tape) -> Written {
+    let w = town(s, bills(t.pick(6)))
+    let out = Written {}
+    let last = s.shop.clone()
+    let other = s.bank.clone()
+    let least = t.pick(400)
+    for n in 0..least + 300 {
+        if t.pick(60) == 0 { let _ = w.r.me().tell(w.hub, kvasir.remote.cut(.None)) }
+        let all = w.r.ready()
+        if all.len() > 0 { let _ = w.r.turn(all[t.pick(all.len())]) } else { let _ = w.r.tick() }
+        let now = w.stores(Stores { shop: last.clone(), bank: other.clone() })
+        out.open = .None
+        if now.shop != last { out.shop.push(between(last, now.shop)); last = now.shop.clone(); out.open = .Some("shop") }
+        if now.bank != other { out.bank.push(between(other, now.bank)); other = now.bank.clone(); out.open = .Some("bank") }
+        if n >= least && out.open is .Some(_) { break }
+    }
+    w.r.close()
+    out
+}
+
+/// Everything that a store has of these names.
+fn stored(names: Vec<str>) -> Result<kvasir.persist.Shelf, kvasir.persist.StoreError> needs { kvasir.persist.Store } {
+    if (try kvasir.persist.Store.reopen()) is .Err(e) { return .Err(e) }
+    let s = kvasir.persist.Shelf.new()
+    for name in names {
+        let all: Vec<kvasir.persist.Change> = []
+        match try kvasir.persist.Store.read(name, 0, 1_000_000) {
+            .Err(e) => { return .Err(e) }
+            .Ok(found) => for r in found { all.push(.Put { name: name.clone(), record: r.clone() }) },
+        }
+        let _ = s.apply(all)
+    }
+    .Ok(s)
+}
+/// Writes the batches. Before the last one that nobody has heard of, the disk gets ready to fail.
+fn write_all(batches: Vec<Vec<kvasir.persist.Change>>, open: bool, mut t: std.Tape) needs { kvasir.persist.Store, std.sim.Disk, std.test.Asserts } {
+    if (try kvasir.persist.Store.reopen()) is .Err(e) { std.test.fail_msg("cannot be opened: $e"); return }
+    for i in 0..batches.len() {
+        let doubtful = open && i + 1 == batches.len()
+        if doubtful { let _ = try std.sim.Disk.run(.Cut { at: 1 + t.pick(5), before: t.pick(2) == 0 }) }
+        let done = try kvasir.persist.Store.append(batches[i])
+        if !doubtful && done is .Err(e) { std.test.fail_msg("batch $i failed: $e, ${batches[i]}") }
+    }
+}
+
+/// What was seen. A part that is missing in the middle is a hole.
+struct Seen { cuts: u64 = 0, lost: u64 = 0, kept: u64 = 0, holes: u64 = 0 }
+/// Both ends of the last batch have to occur, and holes have to be rare.
+fn Seen.enough(s: Seen) needs { std.test.Asserts } {
+    if s.cuts < 30 || s.lost < 15 || s.kept < 15 || s.holes > 10 { std.test.fail_msg("cuts ${s.cuts} lost ${s.lost} kept ${s.kept} holes ${s.holes}") }
+}
+fn Written.of(w: Written, side: str) -> Vec<Vec<kvasir.persist.Change>> { if side == "shop" { w.shop.clone() } else { w.bank.clone() } }
+fn Written.is_open(w: Written, side: str) -> bool { w.open is .Some(o) && o == side }
+/// The machine stops. True if the disk had stopped before that.
+fn stop(mut t: std.Tape) -> bool needs { std.sim.Disk } {
+    let hit = (try std.sim.Disk.run(.CutState)).ok() is .Some(.Cut { hit: true, .. })
+    let _ = try std.sim.Disk.run(.Cut { at: 0, before: false })
+    std.sim.Disk.crash_from(mut t)
+    hit
+}
+
+/// Several lives with the same two disks.
+struct Course { s: Stores = Stores {}, names: Vec<str> = [], over: bool = false }
+fn Course.live(mut c: Course, mut t: std.Tape) -> Written {
+    let w = life(c.s, mut t)
+    for side in SIDES { for b in w.of(side) { for x in b { if x is .Put { name, .. } { if !c.names.contains(name) { c.names.push(name.clone()) } } } } }
+    w
+}
+/// Compares what is left with what was confirmed. The next life begins with it. The files refuse a hole,
+/// see `persist_files/files_tests.blood`.
+fn Course.wake(mut c: Course, side: str, w: Written, found: Result<kvasir.persist.Shelf, kvasir.persist.StoreError>, mut seen: Seen, holes: bool = false) needs { std.test.Asserts } {
+    let batches = w.of(side)
+    let open = w.is_open(side)
+    let sure = if side == "shop" { c.s.shop.clone() } else { c.s.bank.clone() }
+    for i in 0..batches.len() { if !(open && i + 1 == batches.len()) { assert sure.apply(batches[i]) } }
+    match found {
+        .Err(.Damaged) if holes && open => { seen.holes += 1; c.over = true }
+        .Err(e) => { std.test.fail_msg("$side: $e"); c.over = true }
+        .Ok(now) => {
+            if open { if now == sure { seen.lost += 1 } else { seen.kept += 1; assert sure.apply(batches[batches.len() - 1]) } }
+            assert now == sure
+            if side == "shop" { c.s.shop = now.clone() } else { c.s.bank = now.clone() }
+        }
+    }
+}
+/// The last life goes on until everything is finished.
+fn Course.settle(c: Course, seed: u64) needs { std.test.Asserts } {
+    let w = town(c.s, [])
+    w.run(10)
+    let (cents, baker, open) = (w.purse().cents, w.baker(), w.purse().out.kept())
+    w.r.close()
+    if open != 0 || cents + baker != 1_000 { std.test.fail_msg("seed $seed: the shop has $cents, the baker $baker, not finished $open") }
+}
+
+test "files: no cent is lost or doubled when the disk stops in the middle of a batch" {
+    let seen = Seen {}
+    for seed in 0..60u64 {
+        let t = std.tape.fresh(seed)
+        let c = Course {}
+        provide { std.sim.SimDisk } {
+            provide { std.sys.SimFs } { for side in SIDES { std.sys.Fs.make_dir_all(side)? } }
+            for _ in 0..1 + t.pick(5) {
+                let w = c.live(mut t)
+                for side in SIDES {
+                    provide { std.sys.SimFs } { provide { kvasir.persist.files.Files(side) } { write_all(w.of(side), w.is_open(side), mut t) } }
+                    if stop(mut t) { seen.cuts += 1 }
+                    let found = provide { std.sys.SimFs } { provide { kvasir.persist.files.Files(side) } { stored(c.names) } }
+                    c.wake(side, w, found, mut seen, true)
+                }
+                if c.over { break }
+            }
+        }
+        if !c.over { c.settle(seed) }
+    }
+    seen.enough()
+}
+test "sqlite: no cent is lost or doubled when the disk stops in the middle of a batch" {
+    let seen = Seen {}
+    for seed in 0..60u64 {
+        let t = std.tape.fresh(seed)
+        let c = Course {}
+        provide { std.sim.SimDisk } {
+            provide { std.sys.SimFs } { for side in SIDES { std.sys.Fs.make_dir_all(side)? } }
+            for _ in 0..1 + t.pick(5) {
+                let w = c.live(mut t)
+                for side in SIDES {
+                    provide { std.sys.SimFs } { provide { kvasir.persist.sqlite.Sqlite("$side/a.sqlite") } { write_all(w.of(side), w.is_open(side), mut t) } }
+                    if stop(mut t) { seen.cuts += 1 }
+                    let found = provide { std.sys.SimFs } { provide { kvasir.persist.sqlite.Sqlite("$side/a.sqlite") } { stored(c.names) } }
+                    c.wake(side, w, found, mut seen)
+                }
+                if c.over { break }
+            }
+        }
+        if !c.over { c.settle(seed) }
+    }
+    seen.enough()
+}

@@ -1,0 +1,76 @@
+/// Shops and a bank on real threads, while somebody makes them fail all the time.
+namespace kvasir.delivery
+
+@derive(Copy, Eq, Hash, Show) struct Crowd { shops: u64, each: u64, shop_stores: bool, bank_stores: bool, parcel: u64, kicks: u64 }
+@derive(Eq, Hash, Show) struct Mayor { crowd: Crowd, left: u64 = 0, all: Vec<kvasir.actor.Ref<Tm>> = [], kicks: u64 = 0 }
+
+fn hire(c: kvasir.actor.Context<Person, Tm, Tf>, move p: Person) -> Result<kvasir.actor.Ref<Tm>, Tf> {
+    let r: Result<kvasir.actor.Ref<Tm>, kvasir.actor.SpawnRefused<Person>> = c.spawn(move p)
+    match move r { .Ok(x) => .Ok(x), .Err(_) => .Err(.Kicked) }
+}
+fn govern(mut m: Mayor, move e: kvasir.actor.Event<Tm, Tf>, c: kvasir.actor.Context<Person, Tm, Tf>) -> Result<kvasir.actor.Next, Tf> needs { std.sys.Clock } {
+    match move e {
+        .Started => {
+            let w = m.crowd
+            let whole = hire(c, .Book(kvasir.persist.Journal.memory()))?
+            let book: Option<kvasir.actor.Ref<kvasir.persist.Call<Tm>>> = .Some(whole.narrow())
+            let bank = hire(c, .Bank(Clerk { hates: w.each / 2, gives_up: 2, ..bank_new("city", if w.bank_stores { book } else { .None }) }))?
+            m.all.push(whole)
+            m.all.push(bank)
+            for i in 0..w.shops { m.all.push(hire(c, .Shop(Seller { wants: w.each, leaves: true, ..shop_new("s$i", .Some(bank), if w.shop_stores { book } else { .None }, 50, Posting { parcel: w.parcel }) }))?) }
+            m.left = w.shops
+            let _ = c.set_ticks(9, std.time.Duration { ns: 200_000 })
+        }
+        .Timer { .. } => if m.kicks < m.crowd.kicks && m.left > 0 { m.kicks += 1; let _ = c.tell(m.all[1 + m.kicks * 7 % (m.all.len() - 1)], Tm.Hate(0)) }
+        .ChildEnded { exit, .. } => {
+            if m.left == 0 { return .Ok(.Stop) }
+            if exit is .Failed(f) { return .Err(f) }
+            m.left -= 1
+            // It ends as soon as it knows again what it has, if it was just made to fail.
+            if m.left == 0 { let _ = c.tell(m.all[1], Tm.Quit) }
+        }
+        _ => {}
+    }
+    .Ok(.Continue)
+}
+
+/// What the bank has got, sorted, and what each shop has paid and got back. A shop that fails can forget to
+/// buy something, but not to pay for it.
+struct Evening { got: Vec<u64> = [], paid: Vec<u64> = [], back: Vec<Vec<u64>> = [] }
+fn day(w: Crowd, workers: u64) -> (Evening, kvasir.actor.Exit<Tf>) needs { std.tasks.Tasks, std.sys.Clock } {
+    let all = std.sync.Mutex.new(Evening {})
+    let end = kvasir.actor.run_supervised<Person, Tm, Tf>(Person.Mayor(Mayor { crowd: w }), kvasir.actor.Config { workers: kvasir.actor.Workers(workers), max_actors: 20, mailbox: 32 },
+        { (mut s: Person, move e: kvasir.actor.Event<Tm, Tf>, c: kvasir.actor.Context<Person, Tm, Tf>) -> Result<kvasir.actor.Next, Tf> => provide { kvasir.persist.NoStore } { person(mut s, move e, c) } },
+        { (_s: Person, f: Tf, _p: kvasir.actor.Past) -> kvasir.actor.Directive => if f is .Post(_) || f is .NotTaken(_) { .Stop } else { .Restart { after: std.time.Duration { ns: 0 } } } },
+        { (move s: Person) -> Person => again(move s) },
+        { (move s: Person, _x: kvasir.actor.Exit<Tf>) -> Result<(), Tf> => {
+            if s is .Bank(b) { let got = b.state().got.clone(); all.with { mut v => for x in got { v.got.push(x) } } }
+            if s is .Shop(b) { let (paid, back) = (b.state().paid, b.state().back.clone()); all.with { mut v => v.paid.push(paid); v.back.push(back.clone()) } }
+            .Ok(())
+        } },
+        { move _m: Tm => () },
+        { _sys: kvasir.actor.System<Person, Tm, Tf> => () })
+    let e = all.into_inner()
+    e.got.sort()
+    (move e, end.exit)
+}
+
+@timeout(ms: 60000)
+test "threads: everything arrives once, whoever stores and whoever fails" {
+    let t = std.tape.fresh(3)
+    for k: u64 in 0..24 {
+        let w = Crowd { shops: 1 + t.pick(4), each: 100 + t.pick(600), shop_stores: k % 2 == 0, bank_stores: k / 2 % 2 == 0, parcel: 1 + t.pick(20), kicks: t.pick(40) }
+        let (e, well) = provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock = std.sys.Clock.Live } { day(w, 1 + t.pick(4)) }
+        assert well == kvasir.actor.Exit.Stopped && e.paid.len() == w.shops
+        let bad = w.each / 2
+        let want: Vec<u64> = []
+        for i in 0..w.shops {
+            let paid = e.paid[i]
+            for n in 1..paid + 1 { if n != bad { want.push(n) } }
+            assert e.back[i] == (if paid >= bad { [bad] } else { [] })
+            assert w.shop_stores || paid == w.each
+        }
+        want.sort()
+        assert e.got == want
+    }
+}

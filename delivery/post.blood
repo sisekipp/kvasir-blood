@@ -1,0 +1,196 @@
+namespace kvasir.delivery
+
+/// Settings of a `Post`.
+@derive(Copy, Eq, Hash, Show)
+pub struct Posting {
+    /// So many messages travel together at most.
+    pub parcel: u64 = 64,
+    /// How long to wait for the receiver to be finished with a parcel.
+    pub within: std.time.Duration = std.time.Duration { ns: 30_000_000_000 },
+}
+
+/// Why a parcel could not be sent now.
+@derive(Copy, Eq, Hash, Show)
+pub enum Unsent { Later, TooLarge }
+
+/// Why a sender cannot go on.
+@derive(Copy, Eq, Hash, Show)
+pub enum PostError {
+    /// Another sender has the same name.
+    Taken,
+    /// The receiver has finished messages that this sender has never sent, so its store is an old copy.
+    Behind,
+    /// The oldest message is too large to be sent, even alone.
+    TooLarge,
+    TooManyTimers,
+}
+
+/// Sends what is in an outbox. It lies beside the state of the sender and is not stored.
+@derive(Eq, Hash, Show)
+pub struct Post<T> {
+    priv key: u64,
+    priv name: str,
+    priv posting: Posting,
+    priv term: u64,
+    /// Up to here the outbox is stored.
+    priv safe: Mark,
+    /// Finished up to here, and what was refused among them, until `step` has said so.
+    priv upto: u64,
+    priv refused: Vec<Refusal>,
+    /// Up to where everything was sent, and the highest number ever.
+    priv sent: u64,
+    priv top: u64,
+    /// What the outbox had when this post saw it first.
+    priv began: Option<u64>,
+    /// Whether the receiver has said anything, and whether this post has begun the term.
+    priv met: bool,
+    priv fresh: bool,
+    /// Take this term, because the receiver knows a newer one.
+    priv raise: Option<u64>,
+    priv open: Vec<Journey>,
+    /// Counts how often it began again. What was sent before does not count any more.
+    priv turn: u64,
+    priv size: u64,
+    /// How long to wait after a failed attempt, whether to begin with that, and until when it lasts.
+    priv pause: u64,
+    priv tired: bool,
+    priv until: u64,
+    priv trouble: Option<PostError>,
+    /// Nothing of this type is kept, but the messages have one.
+    priv kind: Vec<T>,
+}
+@derive(Copy, Eq, Hash, Show)
+priv struct Journey { ask: kvasir.actor.AskId, turn: u64, last: u64 }
+
+priv const FLYING: u64 = 2
+priv const SHORTEST: u64 = 100_000_000
+priv const LONGEST: u64 = 30_000_000_000
+
+/// Sends under `name`, which no other sender of this receiver uses. `key` is the number of a timer that
+/// nothing else in this actor uses.
+pub fn Post.new<T>(key: u64, name: str, posting: Posting = Posting {}) -> Post<T>
+requires posting.parcel > 0
+{
+    Post {
+        key, name: name.clone(), posting, term: 0, safe: Mark { term: 0, upto: 0, first: 1 }, upto: 0, refused: [], sent: 0, top: 0, began: .None, met: false, fresh: false,
+        raise: .None, open: [], turn: 0, size: posting.parcel, pause: SHORTEST, tired: false, until: 0, trouble: .None, kind: [],
+    }
+}
+/// For `renew`: the same again. Everything that is not finished is sent again.
+pub fn Post.renewed<T>(p: Post<T>) -> Post<T> { Post.new(p.key, p.name, p.posting) }
+
+/// What the sender has to remember now, if there is something. It goes to `Outbox.note`. Call it at the
+/// beginning of every event, before anything is put into the outbox, but not while the state is still
+/// being read.
+pub fn Post.step<T>(mut p: Post<T>, o: Outbox<T>) -> Option<Step> needs { std.sys.Clock } {
+    if p.began is .None { p.began = .Some(o.last()); p.term = o.term; p.upto = o.first - 1 }
+    let term = if p.raise is .Some(t) { t } else if o.term == 0 { std.num.max(std.sys.Clock.wall().ns, 1).to_u64() } else { 0 }
+    if term > 0 {
+        p.fresh = p.raise is .None
+        p.raise = .None
+        p.term = term
+        p.turn += 1
+        p.sent = 0
+        p.top = 0
+        return .Some(Step { what: .Began { term } })
+    }
+    if p.upto < o.first || p.trouble is .Some(_) { return .None }
+    let refused: Vec<Refusal> = []
+    std.mem.swap(mut refused, mut p.refused)
+    .Some(Step { what: .Finished { upto: p.upto, refused: move refused } })
+}
+
+/// Everything up to this mark is stored, or does not have to be. Only that is sent.
+pub fn Post.safe<T>(mut p: Post<T>, m: Mark) { p.safe = m }
+
+/// For `Answered`. False if this was not a question of this `Post`.
+pub fn Post.heard<T>(mut p: Post<T>, ask: kvasir.actor.AskId, move r: Receipt) -> bool {
+    let .Some(j) = p.end_of(ask) else { return false }
+    if p.trouble is .Some(_) { return true }
+    let Receipt { what } = move r
+    match move what {
+        .Lost => p.again(j)
+        .Done { term, upto, refused } => {
+            if term > p.term {
+                // The clock was set back, or somebody else has this name. If nobody can have processed a
+                // message of ours, it does not matter which of them it is.
+                if p.fresh && !p.met { p.raise = .Some(term + 1) } else { p.trouble = .Some(.Taken) }
+                return true
+            }
+            if term < p.term { p.again(j); return true }
+            if upto > std.num.max(p.top, p.began ?? 0) { p.trouble = .Some(.Behind); return true }
+            p.met = true
+            let further = upto > p.upto
+            if further {
+                for x in refused { if x.number > p.upto { p.refused.push(x.clone()) } }
+                p.upto = upto
+                p.pause = SHORTEST
+                p.size = std.num.min(2 * p.size, p.posting.parcel)
+            }
+            if upto < j.last { p.again(j); if !further { p.tired = true } }
+        }
+    }
+    true
+}
+/// For `Unanswered`. False if this was not a question of this `Post`.
+pub fn Post.missed<T>(mut p: Post<T>, ask: kvasir.actor.AskId) -> bool {
+    let .Some(j) = p.end_of(ask) else { return false }
+    if p.trouble is .Some(_) { return true }
+    // Perhaps the parcel was too much for the time.
+    if j.turn == p.turn { p.size = 1; p.tired = true }
+    p.fresh = false
+    p.again(j)
+    true
+}
+priv fn Post.end_of<T>(mut p: Post<T>, ask: kvasir.actor.AskId) -> Option<Journey> {
+    for k in 0..p.open.len() { if p.open[k].ask == ask { let j = p.open[k]; let _ = try p.open.remove(k); return .Some(j) } }
+    .None
+}
+/// Sends what was in this parcel again, and everything after it.
+priv fn Post.again<T>(mut p: Post<T>, j: Journey) { if j.turn == p.turn { p.turn += 1; p.sent = p.upto } }
+
+/// Sends what can be sent. Call it at the end of every event. `ask` asks the receiver, wherever it is,
+/// and says if that was not possible.
+pub fn Post.flow<T: std.Clone + std.Storable, A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(
+    mut p: Post<T>, c: kvasir.actor.Context<A, M, F>, o: Outbox<T>, ask: (move Parcel<T>, std.time.Duration) -> Result<kvasir.actor.AskId, Unsent>,
+) -> Result<(), PostError> needs { std.sys.Clock } {
+    let pause = p.send(std.sys.Clock.now(), o, ask)?
+    if pause is .Some(ns) { if c.set_timer(p.key, std.time.Duration { ns: ns.to_i64() }) is .Err(.TooMany) { return .Err(.TooManyTimers) } }
+    .Ok(())
+}
+/// `flow` without a clock and a timer. Answers how long to wait, if that is necessary.
+fn Post.send<T: std.Clone + std.Storable>(mut p: Post<T>, now: u64, o: Outbox<T>, ask: (move Parcel<T>, std.time.Duration) -> Result<kvasir.actor.AskId, Unsent>) -> Result<Option<u64>, PostError> {
+    if p.trouble is .Some(x) { return .Err(x) }
+    if p.tired { return .Ok(.Some(p.rest(now))) }
+    if p.until > 0 { if now < p.until { return .Ok(.None) }; p.until = 0 }
+    if p.term == 0 || p.term != o.term || p.safe.term != o.term || p.raise is .Some(_) { return .Ok(.None) }
+    let base = o.first - 1
+    p.sent = std.num.max(p.sent, base)
+    let end = std.num.min(p.safe.upto, o.last())
+    // The store could be an old copy. Then the receiver knows more than there was at the beginning, and
+    // that only shows as long as nothing new has been sent.
+    if !p.met && !p.fresh { end = std.num.min(end, std.num.max(p.began ?? 0, base + 1)) }
+    // Until the first receipt there is only one parcel. If the receipt names a newer term, it is certain
+    // that nothing of ours was processed.
+    while p.open.len() < (if p.met { FLYING } else { 1 }) && p.sent < end {
+        let n = std.num.min(p.size, end - p.sent)
+        match ask(Parcel { from: p.name.clone(), term: p.term, base, settled: p.safe.first - 1, first: p.sent + 1, items: o.some(p.sent + 1, n) }, p.posting.within) {
+            .Ok(id) => {
+                p.sent += n
+                p.top = std.num.max(p.top, p.sent)
+                p.open.push(Journey { ask: id, turn: p.turn, last: p.sent })
+            }
+            .Err(.TooLarge) => { if n == 1 { p.trouble = .Some(.TooLarge); return .Err(.TooLarge) }; p.size = n / 2 }
+            .Err(.Later) => return .Ok(.Some(p.rest(now)))
+        }
+    }
+    .Ok(.None)
+}
+/// The next attempt has to wait, longer each time.
+priv fn Post.rest<T>(mut p: Post<T>, now: u64) -> u64 {
+    let ns = p.pause
+    p.tired = false
+    p.until = now + ns
+    p.pause = std.num.min(2 * ns, LONGEST)
+    ns
+}

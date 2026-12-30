@@ -1,0 +1,6 @@
+namespace kvasir.examples.orders
+
+test "nothing is lost when the cook drops something, and nothing is cooked twice" {
+    let e = provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock = std.sys.Clock.Live } { serve(["bread", "soup", "soufflé", "fish"]) }
+    assert e.cooked == ["bread", "soup", "fish"] && e.back == ["soufflé: dropped three times"]
+}

@@ -1,0 +1,232 @@
+/// Whether the real `Outbox`, `Post`, `Inbox` and `Desk` do what the model says, along every edge.
+namespace kvasir.delivery
+
+/// What is stored of the bank: the numbers, and which version of each payment it has.
+@derive(Eq, Hash, Show) struct Room { seen: Inbox, did: [u8; 3] }
+/// A parcel on its way, whose receipt goes `to`, and what the shop had then.
+struct Load { parcel: Parcel<u8>, to: u8, gen: [u8; 3] }
+/// A payment is its number plus 10 times its version.
+struct Real {
+    m: Trade,
+    /// Questions that the shop can use, one after the other.
+    asks: Vec<kvasir.actor.AskId>, used: u64,
+    out: Outbox<u8>, out_safe: Outbox<u8>, post: Post<u8>, trips: [Option<kvasir.actor.AskId>; 2],
+    way: Vec<Load>, heard: [Option<Receipt>; 2],
+    now: Room, kept: Room, desk: Desk<u8, u8>, owed: Vec<Done>, time: u64,
+    old: Option<Outbox<u8>>,
+    back: bool, back_safe: bool,
+    /// Which version of each payment there is.
+    gen: [u8; 3],
+    shop_died: u8, bank_died: u8, late: u8, copied: bool, twin: bool, forgot: bool,
+}
+fn real(m: Trade, asks: Vec<kvasir.actor.AskId>) -> Real {
+    let r = Real {
+        m, asks: asks.clone(), used: 0, out: Outbox.new(), out_safe: Outbox.new(), post: post_two(), trips: [.None, .None], way: [], heard: [.None, .None],
+        now: Room { seen: Inbox.new(), did: [0, 0, 0] }, kept: Room { seen: Inbox.new(), did: [0, 0, 0] }, desk: Desk.new(), owed: [], time: 0, old: .None,
+        back: false, back_safe: false, gen: [0, 0, 0], shop_died: 0, bank_died: 0, late: 0, copied: false, twin: false, forgot: false,
+    }
+    r.steps()
+    r
+}
+fn post_two() -> Post<u8> { Post.new(1, "anna", .{ parcel: 2 }) }
+
+/// Everything that the shop does at the beginning of an event.
+fn Real.steps(mut r: Real) {
+    let wall = 1 + 4 * r.shop_died.to_u64()
+    provide { kvasir.actor.RehearsalClock(wall) } {
+        while r.post.step(r.out) is .Some(s) { r.out.note(s) }
+    }
+    if move r.out.take_returned() is .Some(_) { r.back = true }
+    if !r.m.shop { r.keep_shop() }
+}
+fn Real.keep_shop(mut r: Real) { r.out_safe = r.out.clone(); r.back_safe = r.back; r.post.safe(r.out.mark()) }
+fn Real.keep_bank(mut r: Real) {
+    r.kept = r.now.clone()
+    for d in r.owed { r.desk.finished(d) }
+    r.owed.clear()
+    r.answer()
+}
+fn Real.answer(mut r: Real) { while move r.desk.next_receipt() is .Some(x) { let Return { to, receipt } = move x; if to != NOBODY { r.heard[to.to_u64()] = .Some(move receipt) } } }
+/// Nobody waits for the receipt of this trip any more.
+fn Real.unask(mut r: Real, k: u8) {
+    for i in 0..r.way.len() { if r.way[i].to == k { r.way[i].to = NOBODY } }
+    r.heard[k.to_u64()] = .None
+    for i in 0..r.desk.marked.len() { if r.desk.marked[i].back.to == k { r.desk.marked[i].back.to = NOBODY } }
+}
+fn Real.new_post(mut r: Real) {
+    r.unask(0)
+    r.unask(1)
+    r.trips = [.None, .None]
+    r.post = r.post.renewed()
+    // Everything that was read is stored.
+    r.post.safe(r.out.mark())
+    r.steps()
+}
+
+impl verify.Sut<Scenes, Deed> for Real {
+    fn reset(mut r: Self) { r = real(r.m, r.asks) }
+    fn apply(mut r: Self, a: Deed) fails { verify.Refused } {
+        match a {
+            .Buy => { let n = r.out.last() + 1; let v = 1 + r.shop_died + if r.copied { 3 } else { 0 }; r.gen[n - 1] = v; r.out.put(n.to_u8() + 10 * v); if !r.m.shop { r.keep_shop() } }
+            .SaveShop => { r.keep_shop(); if r.old is .None && r.out_safe.first == 1 { r.old = .Some(r.out_safe.clone()) } }
+            .Flow => {
+                r.time += 1_000_000_000_000
+                let sent: Vec<Parcel<u8>> = []
+                let ids: Vec<kvasir.actor.AskId> = []
+                let (first, all) = (r.used, r.asks.clone())
+                let _ = r.post.send(r.time, r.out, { move p: Parcel<u8>, _w: std.time.Duration => {
+                    let id = all[(first + ids.len()) % all.len()]
+                    ids.push(id)
+                    sent.push(move p)
+                    .Ok(id)
+                } })
+                r.used = (first + ids.len()) % all.len()
+                let i: u64 = 0
+                for x in move sent {
+                    let k: u8 = if r.trips[0] is .None { 0 } else { 1 }
+                    r.trips[k.to_u64()] = .Some(ids[i])
+                    i += 1
+                    r.way.push(Load { parcel: move x, to: k, gen: r.gen })
+                }
+            }
+            .Listen => {
+                let .Ok(x) = try r.way.remove(0) else { fail verify.Refused {} }
+                let Load { parcel: p, to, .. } = move x
+                r.desk.arrived(move p, to)
+                while move r.desk.next(r.now.seen) is .Some(l) {
+                    let (number, version) = (l.msg % 10, l.msg / 10)
+                    if r.m.bad && number == BAD {
+                        if l.failures == 0 { r.fails(); return }
+                        r.now.seen.refused(l.ticket, "bad")
+                        r.now.did[at_of(number)] = version + 8
+                        continue
+                    }
+                    r.now.seen.took(l.ticket)
+                    r.now.did[at_of(number)] = version
+                }
+                let .Ok(m) = r.desk.mark(r.now.seen) else { fail verify.Refused {} }
+                if m is .Some(d) { r.owed.push(d) }
+                if !r.m.bank { r.keep_bank() }
+            }
+            .SaveBank => r.keep_bank()
+            .Hear(k) => {
+                let i = k.to_u64()
+                if move std.mem.take(mut r.heard[i]) is .Some(x) { if r.trips[i] is .Some(id) { assert r.post.heard(id, move x) } }
+                r.trips[i] = .None
+                r.steps()
+            }
+            .GiveUp(k) => {
+                let i = k.to_u64()
+                let there = r.heard[i] is .Some(_)
+                for p in r.way { if p.to == k { there = true } }
+                for x in r.desk.marked { if x.back.to == k { there = true } }
+                if there { r.late += 1 }
+                r.unask(k)
+                if r.trips[i] is .Some(id) { assert r.post.missed(id) }
+                r.trips[i] = .None
+                r.steps()
+            }
+            .ShopDies => {
+                r.shop_died += 1
+                if r.m.shop { r.out = r.out_safe.clone(); r.back = r.back_safe } else { r.out = Outbox.new(); r.back = false; r.gen = [0, 0, 0] }
+                r.new_post()
+            }
+            .BankDies => {
+                r.bank_died += 1
+                r.owed.clear()
+                r.desk = Desk.new()
+                if r.m.bank { r.now = r.kept.clone() } else { r.forgot = true; r.now.seen = Inbox.new(); r.kept = r.now.clone() }
+            }
+            .Lose => { let _ = try r.way.remove(0); r.late += 1 }
+            .OldCopy => {
+                r.copied = true
+                let o: Outbox<u8> = Outbox.new()
+                o.note(Step { what: .Began { term: 1 } })
+                o.put(r.gen[0] * 10 + 1)
+                r.gen = [r.gen[0], 0, 0]
+                r.out = move o
+                r.back = false
+                r.out_safe = r.out.clone()
+                r.back_safe = false
+                r.new_post()
+                r.post.safe(r.out.mark())
+            }
+            .Twin => { r.twin = true; r.now.seen.took(Ticket { from: "anna", term: 2, number: 1, settled: 0 }); if !r.m.bank { r.kept = r.now.clone() } }
+        }
+    }
+    fn observe(r: Self) -> Scenes {
+        let p = r.post
+        let w = Scenes {
+            term: r.out.term.to_u8(), term_safe: r.out_safe.term.to_u8(), made: r.out.last().to_u8(), safe: r.out_safe.last().to_u8(), base: (r.out.first - 1).to_u8(), base_safe: (r.out_safe.first - 1).to_u8(),
+            back: r.back, back_safe: r.back_safe, began: (p.began ?? 0).to_u8(), sent: std.num.max(p.sent, r.out.first - 1).to_u8(), top: p.top.to_u8(), met: p.met, fresh: p.fresh, size: p.size.to_u8(), tired: p.tired,
+            stuck: match p.trouble { .Some(.Taken) => 1, .Some(.Behind) => 2, .Some(_) => 9, .None => 0 },
+            now: r.safe_of(r.now), kept: r.safe_of(r.kept), failed: if r.desk.fails.len() == 1 { r.desk.fails[0].ticket.term.to_u8() } else { 0 },
+            shop_died: r.shop_died, bank_died: r.bank_died, late: r.late, copied: r.copied, twin: r.twin, forgot: r.forgot,
+        }
+        w.gen = r.gen
+        for i: u64 in 0..2 {
+            if r.trips[i] is .Some(id) { for j in p.open { if j.ask == id { w.trips[i] = Trip { on: true, valid: j.turn == p.turn, last: j.last.to_u8() } } } }
+            if r.heard[i] is .Some(x) { w.heard[i] = word_of(x) }
+        }
+        for x in r.desk.marked { if x.back.to != NOBODY { w.owed[x.back.to.to_u64()] = word_of(x.back.receipt) } }
+        for i in 0..std.num.min(r.way.len(), 3) {
+            let (c, to) = (r.way[i].parcel.clone(), r.way[i].to)
+            let v = Crate { on: true, to, term: c.term.to_u8(), base: c.base.to_u8(), settled: c.settled.to_u8(), first: c.first.to_u8(), n: c.items.len().to_u8(), gen: r.way[i].gen }
+            for k in 0..c.items.len() { assert c.items[k] == 10 * v.gen[c.first + k - 1] + (c.first + k).to_u8() }
+            w.way[i] = v
+        }
+        w
+    }
+}
+fn word_of(r: Receipt) -> Word { match r.what { .Lost => Word { on: true, lost: true }, .Done { term, upto, refused } => Word { on: true, term: term.to_u8(), upto: upto.to_u8(), refused: refused.len() > 0 } } }
+fn Real.safe_of(r: Real, x: Room) -> Safe {
+    let (term, upto) = x.seen.known("anna")
+    Safe { term: term.to_u8(), upto: upto.to_u8(), refused: x.seen.all.len() > 0 && x.seen.all[0].refused.len() > 0, did: x.did }
+}
+/// The bank fails, and is started again by its supervision.
+fn Real.fails(mut r: Real) {
+    let d: Desk<u8, u8> = Desk.new()
+    std.mem.swap(mut d, mut r.desk)
+    r.desk = d.renewed()
+    r.owed.clear()
+    if r.m.bank { r.now = r.kept.clone() }
+    r.answer()
+}
+
+/// Some thousand questions that nobody answers.
+fn questions() -> Vec<kvasir.actor.AskId> {
+    let r = kvasir.actor.Rehearsal.open<People, Person, Tm, Tf>(People {}, .{ max_actors: 2, mailbox: 1000 })
+    let to: kvasir.actor.Ref<Tm> = r.start(Person.Nobody)
+    let out: Vec<kvasir.actor.AskId> = []
+    for _ in 0u64..500 { if r.ask(to, std.time.seconds(1), { move reply: kvasir.actor.Reply<Tm> => Tm.Parcel { parcel: Parcel { from: "", term: 1, base: 0, settled: 0, first: 1, items: [] }, reply: move reply } }) is .Ok(id) { out.push(id) } }
+    r.close()
+    out
+}
+fn follows(m: Trade) -> verify.Proof<Deed> needs { std.test.Asserts } {
+    let sp = deal(m)
+    let space = sp.explore(.{ name: "course", max_states: .Some(1_500_000) })
+    let r = real(m, questions())
+    sp.try_conform(space, mut r, .{ name: "course" })
+}
+fn follow(m: Trade) needs { std.test.Asserts } {
+    let p = follows(m)
+    if p is .Violated { detail, witness: .Edge { steps, .. }, .. } { assert "$detail after $steps" == "" }
+    p.assert_ok()
+}
+@timeout(ms: 90000)
+test "course: the code follows the model if both store" { follow(Trade {}) }
+@timeout(ms: 90000)
+test "course: the code follows the model if both store, and one payment is bad" { follow(Trade { bad: true }) }
+@timeout(ms: 90000)
+test "course: the code follows the model if only one side stores" { follow(Trade { bank: false, bad: true }); follow(Trade { shop: false, bad: true }) }
+@timeout(ms: 90000)
+test "course: the code follows the model with an old copy and with a twin" { follow(Trade { copy: true, shop_dies: 0 }); follow(Trade { twin: true }) }
+@timeout(ms: 90000)
+test "course: a model that differs from the code is noticed" {
+    let all: Vec<verify.BreakVerdict> = []
+    for (name, m) in [
+        ("two at once", Trade { shop_dies: 0, bank_dies: 0, lates: 0, error: .TwoAtOnce }),
+        ("settled early", Trade { bad: true, shop_dies: 0, bank_dies: 0, lates: 0, error: .SettlesEarly }),
+    ] { all.push(verify.breaks(name, follows(m), .{})) }
+    verify.assert_all_break(all)
+}

@@ -1,0 +1,68 @@
+namespace kvasir.delivery
+
+/// What a receiver has finished, for each of its senders. It is a part of the state of the receiver.
+/// If that is stored, `took` and `refused` belong into `Remembers.apply`, with the effect of the
+/// message. Then no message has its effect twice.
+@derive(Eq, Hash, Show, std.Json)
+pub struct Inbox { priv all: Vec<Sender> }
+/// Sorted by name.
+@derive(Eq, Hash, Show, std.Json)
+priv struct Sender {
+    name: str,
+    term: u64,
+    upto: u64,
+    /// Those that the sender may not have heard of yet.
+    refused: Vec<Refusal>,
+}
+
+pub fn Inbox.new() -> Inbox { Inbox { all: [] } }
+
+/// The message is finished.
+pub fn Inbox.took(mut i: Inbox, t: Ticket) { let _ = i.go_to(t) }
+
+/// The message is finished without having been processed. The sender gets it back with this reason, of
+/// which up to 1,000 bytes arrive.
+pub fn Inbox.refused(mut i: Inbox, t: Ticket, why: str) {
+    if i.go_to(t) is .Some(k) { i.all[k].refused.push(Refusal { number: t.number, why: short(why) }) }
+}
+priv fn short(s: str) -> str {
+    if s.len() <= 1_000 { return s.clone() }
+    let n: u64 = 1_000
+    while !s.is_char_boundary(n) { n -= 1 }
+    s[0..n].clone()
+}
+/// Forgets a sender that will not come back. If it does, its last messages can come twice.
+pub fn Inbox.forget(mut i: Inbox, name: str) { let (k, there) = i.find(name); if there { let _ = try i.all.remove(k) } }
+/// How many senders it knows.
+pub fn Inbox.len(i: Inbox) -> u64 { i.all.len() }
+
+/// Where the sender is or belongs, and whether it is there.
+fn Inbox.find(i: Inbox, name: str) -> (u64, bool) {
+    let (lo, hi) = (0u64, i.all.len())
+    // Most receivers have one sender.
+    if hi == 1 && i.all[0].name == name { return (0, true) }
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if i.all[mid].name == name { return (mid, true) }
+        if i.all[mid].name < name { lo = mid + 1 } else { hi = mid }
+    }
+    (lo, false)
+}
+/// The term of a sender and up to where it is finished. Both are 0 if it is unknown.
+fn Inbox.known(i: Inbox, name: str) -> (u64, u64) { let (k, there) = i.find(name); if there { (i.all[k].term, i.all[k].upto) } else { (0, 0) } }
+
+/// `None` if the message was finished before.
+fn Inbox.go_to(mut i: Inbox, t: Ticket) -> Option<u64> {
+    let (k, there) = i.find(t.from)
+    if !there { let _ = try i.all.insert(k, Sender { name: t.from.clone(), term: 0, upto: 0, refused: [] }) }
+    let (term, upto) = (i.all[k].term, i.all[k].upto)
+    if t.term < term || (t.term == term && t.number <= upto) { return .None }
+    if i.all[k].refused.len() > 0 {
+        let kept: Vec<Refusal> = []
+        if t.term == term { for r in i.all[k].refused { if r.number > t.settled { kept.push(r.clone()) } } }
+        i.all[k].refused = move kept
+    }
+    i.all[k].term = t.term
+    i.all[k].upto = t.number
+    .Some(k)
+}

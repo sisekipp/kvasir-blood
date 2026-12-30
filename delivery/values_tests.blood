@@ -1,0 +1,262 @@
+/// The outbox and the inbox compared with lists, and what goes over the wire.
+namespace kvasir.delivery
+
+/// Random work on an outbox and the same on lists. After some steps it goes through JSON.
+fn same_as_lists(mut t: std.Tape) -> bool {
+    let o: Outbox<u32> = Outbox.new(10)
+    o.note(Step { what: .Began { term: 7 } })
+    let kept: Vec<u32> = []
+    let back: Vec<Returned<u32>> = []
+    let first: u64 = 1
+    let next: u32 = 1
+    for _ in 0..t.pick(60) {
+        match t.pick(6) {
+            0 | 1 | 2 => if o.has_room() { o.put(next); kept.push(next); next += 1 }
+            3 => {
+                let upto = first - 1 + t.pick(kept.len() + 1)
+                let refused: Vec<Refusal> = []
+                let left: Vec<u32> = []
+                let n = first
+                for x in kept {
+                    if n > upto { left.push(x) } else if t.pick(3) == 0 { refused.push(Refusal { number: n, why: "no $x" }); back.push(Returned { msg: x, why: "no $x" }) }
+                    n += 1
+                }
+                // One that is known already does not matter.
+                if first > 1 { refused.push(Refusal { number: first - 1, why: "old" }) }
+                o.note(Step { what: .Finished { upto, refused } })
+                kept = move left
+                first = upto + 1
+            }
+            4 => {
+                let one = o.take_returned()
+                if back.len() == 0 { if one is .Some(_) { return false } } else {
+                    let .Ok(want) = try back.remove(0) else { return false }
+                    if one != .Some(want) { return false }
+                }
+            }
+            _ => { let .Ok(p) = try std.json.decode<Outbox<u32>>(std.json.encode(o)) else { return false }; if p != o { return false }; o = move p }
+        }
+        if o.unfinished() != kept || o.first != first || o.last() + 1 != first + kept.len() || o.kept() != kept.len() + back.len() || o.room() != 10u64.saturating_sub(o.kept()) { return false }
+        if kept.len() > 0 {
+            let i = t.pick(kept.len())
+            let n = 1 + t.pick(kept.len() - i)
+            if o.some(first + i, n).view_of() != kept[i..i + n] { return false }
+        }
+    }
+    true
+}
+test "an outbox is a list" { verify.property(.{ name: "outbox", trials: 400 }, { mut t => same_as_lists(mut t) }) }
+
+/// Takes and refusals of some senders in random order, compared with a map.
+fn same_as_map(mut t: std.Tape) -> bool {
+    let i = Inbox.new()
+    let all: Map<str, (u64, u64)> = Map.new()
+    for _ in 0..t.pick(80) {
+        let name = "s${t.pick(9)}"
+        let ticket = Ticket { from: name.clone(), term: 1 + t.pick(3), number: 1 + t.pick(6), settled: 0 }
+        let (term, upto) = all.get_cloned(name) ?? (0u64, 0u64)
+        match t.pick(8) {
+            0 => { i.forget(name); let _ = all.remove(name) }
+            _ => {
+                i.took(ticket)
+                if ticket.term > term || (ticket.term == term && ticket.number > upto) { all.insert(name.clone(), (ticket.term, ticket.number)) }
+            }
+        }
+        if i.known(name) != (all.get_cloned(name) ?? (0u64, 0u64)) || i.len() != all.len() { return false }
+    }
+    let .Ok(j) = try std.json.decode<Inbox>(std.json.encode(i)) else { return false }
+    j == i
+}
+test "an inbox is a map" { verify.property(.{ name: "inbox", trials: 400 }, { mut t => same_as_map(mut t) }) }
+
+test "an inbox forgets refusals when the sender has stored them, and with a new term" {
+    let i = Inbox.new()
+    i.refused(Ticket { from: "a", term: 1, number: 1, settled: 0 }, "x".repeat(3_000))
+    i.refused(Ticket { from: "a", term: 1, number: 2, settled: 0 }, "z${"é".repeat(700)}")
+    assert i.all[0].refused.len() == 2 && i.all[0].refused[0].why.len() == 1_000 && i.all[0].refused[1].why.len() == 999
+    // Again, and too late.
+    i.refused(Ticket { from: "a", term: 1, number: 2, settled: 0 }, "again")
+    assert i.all[0].refused.len() == 2
+    i.took(Ticket { from: "a", term: 1, number: 3, settled: 1 })
+    assert i.all[0].refused.len() == 1
+    i.took(Ticket { from: "a", term: 2, number: 1, settled: 0 })
+    assert i.all[0].refused.len() == 0
+}
+
+fn write_one(x: u32, mut out: std.bytes.Bytes) { out.push_u32_le(x) }
+fn read_one(b: [u8]) -> Option<u32> { if b.len == 4 { .Some(b[0].to_u32() + b[1].to_u32() * 256 + b[2].to_u32() * 65_536 + b[3].to_u32() * 16_777_216) } else { .None } }
+fn parcel_of(mut t: std.Tape) -> Parcel<u32> {
+    let base = t.pick(1_000_000)
+    let items: Vec<u32> = []
+    for _ in 0..1 + t.pick(5) { items.push(t.pick(4_000_000_000).to_u32()) }
+    Parcel { from: ["", "anna", "Jürgen/7"][t.pick(3)].clone(), term: 1 + t.pick(1_000_000_000), base, settled: base - t.pick(base + 1), first: base + 1 + t.pick(100), items }
+}
+fn receipt_of(mut t: std.Tape) -> Receipt {
+    if t.pick(4) == 0 { return Receipt { what: .Lost } }
+    let refused: Vec<Refusal> = []
+    for _ in 0..t.pick(4) { refused.push(Refusal { number: t.pick(1_000), why: ["", "no", "größer"][t.pick(3)].clone() }) }
+    Receipt { what: .Done { term: t.pick(1_000_000), upto: t.pick(1_000_000), refused } }
+}
+test "parcels and receipts can be written down, and nothing is read that was cut or changed in length" {
+    verify.property(.{ name: "wire", trials: 300 }, { mut t =>
+        let (p, r) = (parcel_of(mut t), receipt_of(mut t))
+        let (a, b) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+        p.write(mut a, write_one)
+        r.write(mut b)
+        let (x, y) = (a.view_of(), b.view_of())
+        let cut = t.pick(x.len)
+        let cut2 = t.pick(y.len)
+        Parcel.read(x, read_one) == .Some(p) && Receipt.read(y) == .Some(r) && Parcel.read(x[0..cut], read_one) is .None && Receipt.read(y[0..cut2]) is .None && Parcel.read(longer(x).view_of(), read_one) is .None && Receipt.read(longer(y).view_of()) is .None
+    })
+}
+fn longer(b: [u8]) -> Vec<u8> { let v = b.to_vec(); v.push(0); v }
+fn there(p: Parcel<u32>) -> Vec<u8> { let w = std.bytes.Bytes.new(); p.write(mut w, write_one); w.into_vec() }
+test "a parcel that cannot be one is not read" {
+    let items: Vec<u32> = [7]
+    let good = Parcel { from: "anna", term: 1, base: 2, settled: 1, first: 3, items }
+    assert Parcel.read(there(good).view_of(), read_one) == .Some(good.clone())
+    for bad in [Parcel { items: [], ..good.clone() }, Parcel { term: 0, ..good.clone() }, Parcel { first: 2, ..good.clone() }, Parcel { settled: 3, ..good.clone() }, Parcel { first: std.u64.MAX, ..good.clone() }] {
+        assert Parcel.read(there(bad).view_of(), read_one) is .None
+    }
+    let next = there(good)
+    next[0] += 1
+    assert Parcel.read(next.view_of(), read_one) is .None
+}
+/// For `--fuzz`, which only takes tests with fibers. The fork makes it one.
+test "arbitrary bytes, for fuzzing" (seed: u64, mut tape: std.Tape) {
+    let b: Vec<u8> = []
+    // Half of them begin like something real.
+    if seed % 2 == 0 { let w = std.bytes.Bytes.new(); parcel_of(mut tape).write(mut w, write_one); b = w.into_vec(); for _ in 0..tape.pick(4) { let k = tape.pick(b.len()); b[k] = tape.pick(256).to_u8() } }
+    else { for _ in 0..tape.pick(80) { b.push(tape.pick(256).to_u8()) } }
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } { scope { let one = fork { () }; one.join_ok() } }
+    if Parcel.read(b.view_of(), read_one) is .Some(p) {
+        // Whatever can be read is a parcel that a desk can take.
+        assert p.items.len() > 0 && p.first > p.base && p.settled <= p.base
+        let d: Desk<u32, u8> = Desk.new()
+        let i = Inbox.new()
+        d.arrived(move p, 0)
+        while move d.next(i) is .Some(l) { i.took(l.ticket) }
+        assert d.mark(i).is_ok()
+    }
+    if Receipt.read(b.view_of()) is .Some(r) { let w = std.bytes.Bytes.new(); r.write(mut w); assert w.view_of() == b.view_of() }
+}
+
+/// What `Post` sends to somebody who takes up to `most` messages at once.
+struct Tried { sizes: Vec<u64> = [], waits: Vec<Option<u64>> = [], end: Option<PostError> = .None }
+fn sent_to(most: u64) -> (Tried, Outbox<u32>) {
+    provide { kvasir.actor.RehearsalClock(1_000) } {
+        let o: Outbox<u32> = Outbox.new()
+        let p: Post<u32> = Post.new(1, "anna", .{ parcel: 16 })
+        while move p.step(o) is .Some(s) { o.note(move s) }
+        for i: u32 in 0..20 { o.put(i) }
+        p.safe(o.mark())
+        let t = Tried {}
+        for k: u64 in 1..4 {
+            let sizes: Vec<u64> = []
+            match p.send(k * LONGEST, o, { (move x: Parcel<u32>, _within: std.time.Duration) -> Result<kvasir.actor.AskId, Unsent> => { sizes.push(x.len()); .Err(if x.len() > most { .TooLarge } else { .Later }) } }) {
+                .Ok(w) => t.waits.push(w)
+                .Err(e) => t.end = .Some(e)
+            }
+            for x in sizes { t.sizes.push(x) }
+        }
+        (move t, move o)
+    }
+}
+test "a parcel that is too large is sent in parts, and a message that is too large is named" {
+    let (t, _) = sent_to(3)
+    // Only the first attempt has to find out what fits. The others wait longer each time.
+    assert t.sizes == [16u64, 8, 4, 2, 2, 2] && t.end is .None
+    assert t.waits == [Option<u64>.Some(SHORTEST), .Some(2 * SHORTEST), .Some(4 * SHORTEST)]
+    let (t, o) = sent_to(0)
+    assert t.sizes == [16u64, 8, 4, 2, 1] && t.end == .Some(PostError.TooLarge)
+    // Nothing is lost.
+    assert o.kept() == 20
+}
+
+/// Nothing happens at an end that has nothing to do.
+@budget(max_heap_allocs: 0)
+fn idle(mut p: Post<u32>, o: Outbox<u32>, mut d: Desk<u32, u64>, i: Inbox) -> bool needs { std.sys.Clock } {
+    let sent = p.send(5, o, { (move _x: Parcel<u32>, _w: std.time.Duration) -> Result<kvasir.actor.AskId, Unsent> => .Err(.Later) })
+    p.step(o) is .None && sent == .Ok(.None) && d.next(i) is .None && d.mark(i) == .Ok(.None) && d.next_receipt() is .None
+}
+test "memory: ends that have nothing to do use no heap, and a sender takes about 130 bytes" {
+    provide { kvasir.actor.RehearsalClock(1_000) } {
+        let before = std.perf.heap_bytes()
+        let o: Outbox<u32> = Outbox.new()
+        let p: Post<u32> = Post.new(1, "anna")
+        let d: Desk<u32, u64> = Desk.new()
+        let small = Inbox.new()
+        while move p.step(o) is .Some(s) { o.note(move s) }
+        assert idle(mut p, o, mut d, small)
+        let ends = std.perf.heap_bytes() - before
+        // Nothing on the heap.
+        assert ends == 0
+        assert std.mem.size_of<Post<u32>>() + std.mem.size_of<Outbox<u32>>() <= 384 && std.mem.size_of<Desk<u32, u64>>() + std.mem.size_of<Inbox>() <= 256
+        let all = Inbox.new()
+        let from = std.perf.heap_bytes()
+        for n: u64 in 0..1_000 { all.took(Ticket { from: "shop number $n", term: 1, number: 1, settled: 0 }) }
+        // With everything that the list has given back while it grew.
+        assert std.perf.heap_bytes() - from <= 140_000
+    }
+}
+
+fn one_from(name: str, first: u64, items: Vec<u32>) -> Parcel<u32> { Parcel { from: name.clone(), term: 1, base: 0, settled: 0, first, items: items.clone() } }
+test "a failure counts for one message of one sender" {
+    let i = Inbox.new()
+    let d: Desk<u32, u64> = Desk.new()
+    d.arrived(one_from("bob", 1, [7, 8]), 1)
+    for n: u64 in 0..3 {
+        // It always fails with the 7 of Bob.
+        let l = d.next(i)
+        assert l is .Some(x) && x.msg == 7 && x.failures == n
+        d = d.renewed()
+        while d.next_receipt() is .Some(_) {}
+        d.arrived(one_from("anna", 1 + n, [n.to_u32()]), 2)
+        let l = d.next(i)
+        assert l is .Some(x) && x.ticket.from == "anna" && x.failures == 0
+        if l is .Some(x) { i.took(x.ticket) }
+        d.arrived(one_from("bob", 1, [7, 8]), 1)
+    }
+    if d.next(i) is .Some(x) { assert x.failures == 3; i.refused(x.ticket, "no") }
+    assert d.next(i) is .Some(x) && x.msg == 8 && x.failures == 0
+}
+
+test "a receipt of an older term counts for nothing, and a refusal is reported once" {
+    let ids = questions()
+    provide { kvasir.actor.RehearsalClock(1_000) } {
+        let o: Outbox<u32> = Outbox.new()
+        let p: Post<u32> = Post.new(1, "anna", .{ parcel: 2 })
+        while move p.step(o) is .Some(s) { o.note(move s) }
+        for i: u32 in 0..8 { o.put(i) }
+        p.safe(o.mark())
+        let used: u64 = 0
+        let firsts: Vec<u64> = []
+        for _ in 0..3 {
+            let _ = p.send(5, o, { (move x: Parcel<u32>, _w: std.time.Duration) -> Result<kvasir.actor.AskId, Unsent> => { firsts.push(x.first); used += 1; .Ok(ids[used - 1]) } })
+            if used == 1 {
+                // From a receiver that has mixed something up.
+                assert p.heard(ids[0], Receipt { what: .Done { term: p.term - 1, upto: 2, refused: [] } })
+                assert p.step(o) is .None && o.kept() == 8
+            } else if used == 2 { assert p.heard(ids[1], Receipt { what: .Done { term: p.term, upto: 2, refused: [Refusal { number: 2, why: "no" }] } }) }
+            else {
+                // The receiver names the refusal until the sender has stored it.
+                assert p.heard(ids[2], Receipt { what: .Done { term: p.term, upto: 6, refused: [Refusal { number: 2, why: "no" }] } })
+                assert p.step(o) == .Some(Step { what: .Finished { upto: 6, refused: [Refusal { number: 2, why: "no" }] } })
+            }
+        }
+        assert firsts[0] == 1 && firsts[1] == 1 && firsts[2] == 3
+    }
+}
+
+test "a pause has an end" {
+    provide { kvasir.actor.RehearsalClock(1_000) } {
+        let o: Outbox<u32> = Outbox.new()
+        let p: Post<u32> = Post.new(1, "anna")
+        while move p.step(o) is .Some(s) { o.note(move s) }
+        o.put(1)
+        p.safe(o.mark())
+        let last: Option<u64> = .None
+        for k: u64 in 1..70 { if p.send(k * LONGEST, o, { (move _x: Parcel<u32>, _w: std.time.Duration) -> Result<kvasir.actor.AskId, Unsent> => .Err(.Later) }) is .Ok(w) { last = w } }
+        assert last == .Some(LONGEST)
+    }
+}
