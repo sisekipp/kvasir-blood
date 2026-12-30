@@ -1,0 +1,257 @@
+/// Ties the code to the model of `log_model_tests.blood`: the journal and both views are the real
+/// ones, in a rehearsal. After every step both must agree.
+namespace kvasir.persist
+
+const LEDGERS: [str; 2] = ["fast", "slow"]
+/// The events under the name "w" are written by the test, which takes the part of all the others.
+/// Event `e` is a payment of 4^e cents, as in `journal_conform_tests.blood`. A view keeps them in their order.
+@derive(Eq, Hash, Show, std.Json) struct Roll { all: Vec<u64> = [] }
+impl Follows for Roll { fn follow(mut r: Self, e: Entry) fails { Unfit } { match e.read<Ev>()? { .Paid { cents } => r.all.push(cents) } } }
+
+@derive(Eq, Hash, Show) enum Shop { Book(Journal<Bm>), Seer(View<Roll, Bm>) }
+@derive(Copy) struct Printers { plan: u64 }
+impl kvasir.actor.App<Shop, Bm, SaveError> for Printers {
+    fn handle(t: Self, now: u64, mut s: Shop, move e: kvasir.actor.Event<Bm, SaveError>, c: kvasir.actor.Context<Shop, Bm, SaveError>) -> Result<kvasir.actor.Next, SaveError> {
+        if e is .Message(.Fail) { return .Err(.NoJournal) }
+        provide { kvasir.actor.RehearsalClock(now), NoStore } {
+            match s {
+                .Book(x) => {
+                    let j = x.clone()
+                    let plan = std.hot.with_box_mut<u64, u64>(t.plan) { mut x => let y = x; x = 0; y }
+                    if plan != 0 { j.fail_later(0, plan == KEEPS) }
+                    if move e is .Message(.Asks(m)) { j.called(move m, c) }
+                    let r = j.flow()
+                    s = .Book(move j)
+                    match r { .Ok(_) => .Ok(.Continue), .Err(f) => .Err(.Store(f)) }
+                }
+                .Seer(x) => {
+                    let v = x.clone()
+                    match move e { .Answered { ask, msg: .Told(m) } => { assert v.heard(ask, move m) }, .Unanswered { ask } => { assert v.missed(ask) }, _ => {} }
+                    let r = v.flow(c)
+                    s = .Seer(move v)
+                    r
+                }
+            }
+        }
+    }
+    fn decide(_t: Self, _s: Shop, _f: SaveError, _p: kvasir.actor.Past) -> kvasir.actor.Directive { .Restart { after: std.time.Duration { ns: 0 } } }
+    fn renew(_t: Self, move s: Shop) -> Shop { match move s { .Book(j) => .Book(j.renewed()), .Seer(v) => .Seer(v.renewed()) } }
+    fn finish(_t: Self, move _s: Shop, _x: kvasir.actor.Exit<SaveError>) -> Result<(), SaveError> { .Ok(()) }
+    fn discard(_t: Self, move _m: Bm) {}
+}
+struct Stall {
+    r: kvasir.actor.Rehearsal<Printers, Shop, Bm, SaveError>,
+    plan: u64,
+    book: kvasir.actor.Ref<Bm>,
+    all: Vec<kvasir.actor.Ref<Bm>>,
+    safe: Shelf,
+    guess: Press,
+    m: Paper,
+}
+fn stall(m: Paper, plan: u64, shelf: Shelf, guess: Press) -> Stall {
+    let r = kvasir.actor.Rehearsal.open<Printers, Shop, Bm, SaveError>(Printers { plan }, .{ max_actors: 12, mailbox: kvasir.actor.MailboxSize(m.room) })
+    let until: Vec<str> = []
+    for i in 0..m.views.to_u64() { until.push(LEDGERS[i].clone()) }
+    let j = Journal.memory<Bm>(shelf).logged(Logging { until })
+    // It knows the one who writes already, so that there is no recovery to be compared.
+    j.owners.all.insert("w", Owner { term: 1, last: guess.events.to_u64(), batch: 0 })
+    let book: kvasir.actor.Ref<Bm> = r.start(Shop.Book(move j))
+    let all: Vec<kvasir.actor.Ref<Bm>> = []
+    for i in 0..m.views.to_u64() {
+        all.push(r.start(Shop.Seer(View.new(KEY, LEDGERS[i], book.narrow(), Roll {}, Viewing { store_after: m.store_after.to_u64() }))))
+        let _ = r.turn(all[i].id())
+    }
+    Stall { r: move r, plan, book, all: move all, safe: shelf.clone(), guess: guess.clone(), m }
+}
+fn stall_close(move d: Stall) { let Stall { r, .. } = move d; r.close() }
+fn Stall.next(d: Stall, who: kvasir.actor.Id) -> str { let p = d.r.picture(); match p.of(who) { .Some(s) => if s.ready { s.upcoming() } else { "nothing" }, .None => "gone" } }
+fn Stall.rise(d: Stall, id: kvasir.actor.Id) { while d.next(id) == "its restart" || d.next(id) == "Started" { let _ = d.r.turn(id) } }
+/// Lets the time pass until this actor hears of it.
+fn Stall.waits_for(d: Stall, id: kvasir.actor.Id, what: str) -> bool { while d.next(id) != what { if !d.r.tick() { return false } }; d.r.turn(id) }
+fn Stall.shelf(d: Stall) -> Shelf { for s in d.r.picture().states() { if s is .Book(j) { return j.shelf() } }; Shelf.new() }
+
+fn stall_act(mut d: Stall, a: Act) -> bool {
+    let next: Option<Press> = verify.Model.step(d.m, d.guess, a)
+    let .Some(after) = next else { return false }
+    match a {
+        .Write => {
+            let n = d.guess.events.to_u64()
+            let p = Piece { name: "w", term: 1, before: n, drop: 0, records: [Record { number: n + 1, whole: false, body: paid(worth(d.guess.events).to_u64()) }], replaced: [], forgets: false, read: .None }
+            if (d.r.ask_as(d.r.part(), d.book, std.time.seconds(1_000_000), { move x: kvasir.actor.Reply<Told<Bm>> => Bm.Asks(Call<Bm> { what: .Store(p.clone()), reply: .Some(move x) }) })).is_err() { return false }
+        }
+        .Hear(i) => { let id = d.all[i.to_u64()].id(); if !d.next(id).starts_with("Answered") || !d.r.turn(id) { return false }; d.rise(id) }
+        .Ring(i) => if !d.waits_for(d.all[i.to_u64()].id(), "Timer(9)") { return false }
+        .MissState(i) | .MissNews(i) | .Slow(i) => { let id = d.all[i.to_u64()].id(); if !d.waits_for(id, "Unanswered") { return false }; d.rise(id) }
+        .Fail(i) => { let id = d.all[i.to_u64()].id(); if d.r.me().tell(d.all[i.to_u64()], Bm.Fail).is_err() || !d.r.turn(id) { return false }; d.rise(id) }
+        .Run(end) => {
+            let how = match end { .Good => 0u64, .Lost => LOSES, .Unsure => KEEPS }
+            std.hot.with_box_mut<u64, ()>(d.plan) { mut x => x = how }
+            if !d.r.turn(d.book.id()) { return false }
+            if end != End.Good && d.next(d.book.id()) != "its restart" { return false }
+        }
+        .Trip => if d.r.me().tell(d.book, Bm.Fail).is_err() || !d.r.turn(d.book.id()) { return false }
+        .Crash | .Outage { .. } => {
+            let left = if a == (Act.Outage { keeps: false }) { d.safe.clone() } else { d.shelf() }
+            let safe = if a is .Crash { d.safe.clone() } else { left.clone() }
+            let e = stall(d.m, d.plan, left, after)
+            std.mem.swap(mut d, mut e)
+            stall_close(move e)
+            d.safe = move safe
+        }
+    }
+    while move d.r.next() is .Some(_) {}
+    d.guess = stall_look(d, after)
+    if d.guess.safe == d.guess.seen { d.safe = d.shelf() }
+    true
+}
+
+fn cents_as_event(c: u64) -> u8 { for k: u8 in 0..7 { if worth(k).to_u64() == c { return k } }; 99 }
+fn events_of(r: Roll) -> Vec<u8> { let out: Vec<u8> = []; for c in r.all { out.push(cents_as_event(c)) }; out }
+/// A place in the words of the model. It never lies within a record here.
+fn spot(place: u64) -> u8 { if place % PLACES == 0 { (place / PLACES).to_u8() } else { 98 } }
+fn snap_of(all: Vec<Record>) -> Snap {
+    if all.len() == 0 { return Snap {} }
+    match move try std.json.decode<Bookmark<Roll>>(all[0].body) { .Ok(b) if all.len() == 1 => Snap { number: all[0].number.to_u8(), place: spot(b.place), has: events_of(b.state) }, _ => Snap { number: 97 } }
+}
+/// The events in a record of the log.
+fn page_of(r: Record) -> Vec<u8> {
+    let v: Reader<Bm> = Reader.new(KEY, nobody())
+    v.take([r.clone()], r.number + 1, true)
+    let out: Vec<u8> = []
+    while move v.next() is .Some(e) { out.push(match try e.read<Ev>() { .Ok(.Paid { cents }) => cents_as_event(cents), .Err(_) => 96 }) }
+    out
+}
+fn viewer_of(d: Stall, r: Option<kvasir.actor.Reply<Told<Bm>>>) -> u8 { for i: u8 in 0..d.m.views { if "$r".contains("to: ${d.all[i.to_u64()].id()},") { return i } }; 9 }
+
+/// The state of the model, with everything that the real actors say. What only the model knows, such
+/// as who still waits, comes from `guess`.
+fn stall_look(d: Stall, guess: Press) -> Press {
+    let x = guess.clone()
+    let p = d.r.picture()
+    for i: u8 in 0..d.m.views {
+        let y = x.seer(i)
+        if p.of(d.all[i.to_u64()].id()) is .Some(seat) {
+            y.words = []
+            for m in seat.mail { if m is .Told(t) { y.words.push(match t.what {
+                .Page { records, .. } => .Page(snap_of(records)), .Kept => .Kept, .Refused(_) | .Taken | .NoLog => .Refused, .Later => .Later, .Missing => .Missing
+                .News { records, next, end } => { let all: Vec<Vec<u8>> = []; for r in records { all.push(page_of(r)) }; .News { all, next: next.to_u8(), end } }
+            }) } }
+            if seat.state is .Some(.Seer(v)) {
+                y.ready = v.saved.is_ready()
+                y.now = Snap { number: v.saved.last.to_u8(), place: spot(v.reader.at.number), has: events_of(v.state()) }
+                y.since = v.since.to_u8()
+                y.wants = v.saved.must
+                y.snap = if v.saved.piece is .Some(k) { .Some(snap_of(k.records)) } else { .None }
+                y.stores = v.saved.asked is .Some(_)
+                y.asks = v.reader.asked is .Some(_)
+                y.end = v.reader.end
+                y.many = v.reader.most > 1
+                y.quiet = v.reader.quiet
+            }
+            y.timer = "$seat".contains("timers: [(9,") || d.next(seat.id) == "Timer(9)"
+        }
+        x.put(i, move y)
+    }
+    if p.of(d.book.id()) is .Some(seat) {
+        let old = x.mail.clone()
+        x.mail = []
+        for m in seat.mail { if m is .Asks(q) {
+            let who = viewer_of(d, q.reply)
+            let k = x.mail.len()
+            let live = k < old.len() && (old[k] is .Load { live: true, .. } || old[k] is .Save { live: true, .. } || old[k] is .Ask { live: true, .. })
+            x.mail.push(match q.what {
+                .Read { .. } => .Load { who, live }
+                .Store(s) => if who == 9 { .Write((s.before).to_u8()) } else { .Save { who, live, snap: snap_of(s.records) } }
+                .Follow { from, most, waits, .. } => .Ask { who, live, from: spot(from), many: most > 1, waits }
+                .Mark => .Mark
+            })
+        } }
+        if seat.state is .Some(.Book(j)) {
+            let down = d.next(d.book.id()) == "its restart"
+            x.open = j.open && !down
+            x.marked = if down { 0 } else { j.marked.to_u8() }
+            if !down {
+                if x.waits.len() != j.waits.len() || x.held.len() != j.diary[0].held.len() { x.events = 99 }
+                else {
+                    for k in 0..x.waits.len() { x.waits[k] = (viewer_of(d, .Some(j.waits[k])), x.waits[k].1) }
+                    let who: Vec<u8> = []
+                    for h in j.diary[0].held { who.push(viewer_of(d, .Some(h.reply))) }
+                    for k in 0..who.len() { x.held[k] = (who[k], x.held[k].1) }
+                }
+                x.batch = []
+                for c in j.changes { if c is .Put { name, record } { x.batch.push(if name == "w" { .Event((record.number - 1).to_u8()) } else { .State { who: if name == LEDGERS[0] { 0 } else { 1 }, snap: snap_of([record.clone()]) } }) } }
+                for k in 0..j.diary[0].places.len() { x.places[k] = spot(j.diary[0].places[k]) }
+            }
+            let s = j.shelf()
+            x.seen.a = snap_of(s.read(LEDGERS[0], 0, 9))
+            x.seen.b = snap_of(s.read(LEDGERS[1], 0, 9))
+            let pages = s.read(LOG, 0, 99)
+            if pages.len() > 0 { x.seen.first = pages[0].number.to_u8() }
+            for r in pages { let k = r.number - 1; if k < x.seen.log.len() { x.seen.log[k] = page_of(r) } else { x.events = 95 } }
+            if !down && x.open && j.diary[0].next != x.seen.next().to_u64() { x.events = 94 }
+        }
+    }
+    x
+}
+
+struct Fair_ { all: std.sync.Mutex<Vec<Stall>>, plan: u64, m: Paper }
+@derive(Copy) struct Guard { b: view Fair_ }
+impl verify.Sut<Press, Act> for Guard {
+    fn reset(mut w: Self) { w.b.all.with { mut v => if move (try v.pop()).ok() is .Some(p) { stall_close(move p) }; v.push(stall(w.b.m, w.b.plan, Shelf.new(), press(w.b.m))) } }
+    fn apply(mut w: Self, a: Act) fails { verify.Refused } { if !w.b.all.with({ mut v => stall_act(mut v[0], a) }) { fail verify.Refused {} } }
+    fn observe(w: Self) -> Press { w.b.all.with { mut v => v[0].guess.clone() } }
+}
+/// The code against a model that may have a mistake.
+fn compare_log(m: Paper, slur: Slur) -> (u64, verify.Proof<Act>) needs { std.test.Asserts } {
+    let sp = paper(Paper { slur, strict: true, unchecked: slur != Slur.None, ..m })
+    let space = sp.try_explore(.{ name: "log", max_states: .Some(400_000) }).space
+    let plan = std.hot.box_new<u64>(0)
+    let real = Paper { strict: true, ..m }
+    let b = Fair_ { all: std.sync.Mutex.new([stall(real, plan, Shelf.new(), press(real))]), plan, m: real }
+    let w = Guard { b }
+    let proof = sp.try_conform(space, mut w, .{ name: "log" })
+    let Fair_ { all, .. } = move b
+    all.into_inner().drain_with() { move p => stall_close(move p) }
+    std.hot.box_drop<u64>(plan)
+    (space.states_len(), proof)
+}
+/// The way to the first difference, and what differs.
+fn log_differs(m: Paper, way: Vec<Act>) -> str {
+    let plan = std.hot.box_new<u64>(0)
+    let d = stall(m, plan, Shelf.new(), press(m))
+    let text = ""
+    for a in way {
+        let want: Option<Press> = verify.Model.step(m, d.guess, a)
+        let ok = stall_act(mut d, a)
+        if !ok || want != .Some(d.guess.clone()) { text = "$way\n $a $ok\n want $want\n got ${d.guess}"; break }
+    }
+    stall_close(move d)
+    std.hot.box_drop<u64>(plan)
+    text
+}
+fn log_follows(m: Paper, at_least: u64) needs { std.test.Asserts } {
+    let (n, proof) = compare_log(m, .None)
+    if proof is .Violated { witness: .Edge { steps, .. }, .. } { std.test.fail_msg(log_differs(Paper { strict: true, ..m }, steps.clone())) }
+    proof.assert_proved()
+    if n <= at_least { std.test.fail_msg("only $n") }
+}
+
+@timeout(ms: 60000)
+test "log conform: one view" { log_follows(Paper { views: 1 }, 2_500) }
+@timeout(ms: 60000)
+test "log conform: two views" {
+    log_follows(Paper { events: 1, harm: 1 }, 3_000)
+    log_follows(Paper { harm: 0 }, 2_000)
+}
+@timeout(ms: 60000)
+test "log conform: a full mailbox, and a state that is stored rarely" { log_follows(Paper { views: 1, events: 3, harm: 1, store_after: 2, room: 2 }, 2_500) }
+
+@timeout(ms: 60000)
+test "log conform: a model that differs from the code is noticed" {
+    let all: Vec<verify.BreakVerdict> = []
+    for (name, s) in [("early", Slur.Early), ("hasty", .Hasty), ("asleep", .Asleep), ("forgets", .Forgets), ("greedy", .Greedy), ("apart", .Apart)] {
+        let (_, proof) = compare_log(if s == Slur.Apart { Paper { views: 1, events: 3, harm: 1 } } else { Paper { events: 2, harm: if s == Slur.Hasty { 1 } else { 0 } } }, s)
+        all.push(verify.breaks(name, proof, .{}))
+    }
+    verify.assert_all_break(all)
+}

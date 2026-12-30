@@ -1,0 +1,72 @@
+namespace kvasir.examples.family
+
+/// The actors of the application, for tests. The journal keeps its data in its own state.
+struct Home {}
+impl kvasir.actor.App<Actor, Msg, kvasir.persist.SaveError> for Home {
+    fn handle(_app: Self, now: u64, mut a: Actor, move e: kvasir.actor.Event<Msg, kvasir.persist.SaveError>, c: kvasir.actor.Context<Actor, Msg, kvasir.persist.SaveError>) -> Result<kvasir.actor.Next, kvasir.persist.SaveError> {
+        provide { kvasir.actor.RehearsalClock(now), kvasir.persist.NoStore } { handle(mut a, move e, c) }
+    }
+    fn decide(_app: Self, _a: Actor, _f: kvasir.persist.SaveError, past: kvasir.actor.Past) -> kvasir.actor.Directive { decide(past) }
+    fn renew(_app: Self, move a: Actor) -> Actor { renew(move a) }
+    fn finish(_app: Self, move _a: Actor, _x: kvasir.actor.Exit<kvasir.persist.SaveError>) -> Result<(), kvasir.persist.SaveError> { .Ok(()) }
+    fn discard(_app: Self, move _m: Msg) {}
+}
+
+test "the parents know what is in all piggy banks, also after a crash" {
+    let shelf = kvasir.persist.Shelf.new()
+    for day in 1..4u64 {
+        let r = kvasir.actor.Rehearsal.open<Home, Actor, Msg, kvasir.persist.SaveError>(Home {}, .{ max_actors: 6 })
+        let journal: kvasir.actor.Ref<kvasir.persist.Call<Msg>> = r.start(Actor.Journal(kvasir.persist.Journal.memory<Msg>(shelf).logged()))
+        for name in NAMES {
+            let piggy: kvasir.actor.Ref<Msg> = r.start(Actor.Piggy(Piggy { saved: kvasir.persist.Saved.new(1, name, journal, Purse { cents: 0 }) }))
+            assert (r.ask(piggy, std.time.seconds(1), { move reply: kvasir.actor.Reply<Msg> => Msg.PayIn { cents: 5, reply: move reply } })).is_ok()
+        }
+        r.settle()
+        // Whoever comes last gets to know everything.
+        let _: kvasir.actor.Ref<Msg> = r.start(Actor.Parents(Parents { view: kvasir.persist.View.new(1, "savings", journal, Savings {}), family: r.me().self_ref(), told: 0 }))
+        r.settle()
+        let known: u64 = 0
+        while move r.next() is .Some(e) { if e is .Message(.Together(n)) { known = n } }
+        assert known == 15 * day
+        for s in r.picture().states() { if s is .Journal(j) { shelf = j.shelf() } }
+        r.close()
+    }
+}
+
+test "the whole family, on a simulated disk" {
+    provide { std.sim.SimDisk, std.tasks.PoolTasks, std.sys.Clock.Live } { provide { std.sys.SimFs } {
+        for day in 1..4u64 {
+            assert provide { kvasir.persist.files.Files("family") } { save_up() } == .Some(day * 15)
+            // The power fails.
+            std.sim.Disk.crash(day)
+        }
+    } }
+}
+
+/// What was known in the best case, and how often the family had no answer.
+struct Weather { best: u64 = 0, failed: u64 = 0 }
+/// Lets the power fail somewhere in the next life, unless it is the last one.
+fn cloud(mut tape: std.Tape, life: u64) needs { std.sim.Disk } { let _ = try std.sim.Disk.run(.Cut { at: if life == 4 { 0 } else { 1 + tape.pick(60) }, before: tape.pick(2) == 0 }) }
+/// After a life. `save_up` only answers if the parents know exactly what the children know.
+fn Weather.look(mut w: Weather, mut tape: std.Tape, life: u64, cents: Option<u64>) needs { std.sim.Disk, std.test.Asserts } {
+    if cents is .Some(n) { assert n >= w.best + 15 && n <= 15 * (life + 1); w.best = n } else { w.failed += 1; assert life < 4 }
+    let _ = try std.sim.Disk.run(.Cut { at: 0, before: false })
+    std.sim.Disk.crash_from(mut tape)
+}
+@timeout(ms: 120000)
+test "the power fails in the middle, and the parents still know everything" {
+    let failed: u64 = 0
+    for seed in 0..24u64 {
+        let tape = std.tape.fresh(seed)
+        let w = Weather {}
+        provide { std.sim.SimDisk, std.tasks.PoolTasks, std.sys.Clock.Live } { provide { std.sys.SimFs } {
+            for life in 0..5u64 {
+                cloud(mut tape, life)
+                let cents = if seed % 2 == 0 { provide { kvasir.persist.files.Files("family") } { save_up() } } else { provide { kvasir.persist.sqlite.Sqlite("family.db") } { save_up() } }
+                w.look(mut tape, life, cents)
+            }
+        } }
+        failed += w.failed
+    }
+    if failed < 10 { std.test.fail_msg("only $failed") }
+}

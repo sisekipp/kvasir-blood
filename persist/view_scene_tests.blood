@@ -1,0 +1,105 @@
+/// Two accounts and a view that adds up their payments, in every order in which this can happen.
+namespace kvasir.persist
+
+@derive(Copy) struct Fair_day {
+    /// The batch after so many others fails, and whether it is stored nevertheless.
+    fault: Option<(u64, bool)> = .None,
+    /// Somebody lets the view fail at some moment, or the journal.
+    kick: bool = false,
+    trip: bool = false,
+    accounts: u64 = 2,
+    whole_after: u64 = 1000,
+    lives: u64 = 1,
+    store_after: u64 = 1,
+    /// How many questions of the view may end without news. Then it leaves, so that there is an end.
+    patience: u64 = 0,
+}
+impl kvasir.actor.App<Bank, Bm, SaveError> for Fair_day {
+    fn handle(_t: Self, now: u64, mut s: Bank, move e: kvasir.actor.Event<Bm, SaveError>, c: kvasir.actor.Context<Bank, Bm, SaveError>) -> Result<kvasir.actor.Next, SaveError> { provide { kvasir.actor.RehearsalClock(now), NoStore } { bank(mut s, move e, c) } }
+    /// An account that fails stays away here, and so does the view if the journal is what fails.
+    fn decide(t: Self, s: Bank, _f: SaveError, p: kvasir.actor.Past) -> kvasir.actor.Directive { if p.failures > t.lives || s is .Acct(_) || (t.trip && s is .Sum(_)) { .Stop } else { .Restart { after: std.time.Duration { ns: 0 } } } }
+    fn renew(_t: Self, move s: Bank) -> Bank { again(move s) }
+    fn finish(_t: Self, move _s: Bank, _x: kvasir.actor.Exit<SaveError>) -> Result<(), SaveError> { .Ok(()) }
+    fn discard(_t: Self, move _m: Bm) {}
+}
+impl kvasir.testkit.Scene<Fair_day, Bank, Bm, SaveError> for Fair_day {
+    fn app(d: Self) -> Fair_day { d }
+    fn config(_d: Self) -> kvasir.actor.Config { .{ max_actors: 7, mailbox: 4, calm: std.time.seconds(1_000_000) } }
+    fn begin(d: Self, r: kvasir.actor.Rehearsal<Fair_day, Bank, Bm, SaveError>) {
+        let j = Journal.memory<Bm>().logged(Logging { until: ["total"] })
+        if d.fault is .Some(f) { let (after, stored) = f; j.fail_later(after, stored) }
+        for i in 0..d.accounts { j.owners.all.insert("account/$i", Owner { term: 1, last: 0, batch: 0 }) }
+        let b: kvasir.actor.Ref<Bm> = r.start(Bank.Book(move j))
+        let v: kvasir.actor.Ref<Bm> = r.start(Bank.Sum(Sum { view: View.new(KEY, "total", b.narrow(), Ledger {}, Viewing { store_after: d.store_after }), patience: d.patience }))
+        let cents: u64 = 1
+        for i in 0..d.accounts {
+            // It has recovered already, and a payment is on its way. `scene_tests.blood` has the rest.
+            let saved: Saved<Purse, Ev, Due, Bm> = Saved.new(KEY, "account/$i", b.narrow(), Purse { cents: 0 }, .{ whole_after: d.whole_after })
+            saved.phase = .Ready
+            saved.term = 1
+            saved.logs = true
+            saved.save(Ev.Paid { cents })
+            let _a: kvasir.actor.Ref<Bm> = r.start(Bank.Acct(Acct { saved: move saved }))
+            cents *= 10
+        }
+        for (yes, whom) in [(d.kick, v), (d.trip, b)] { if yes { let _k: kvasir.actor.Ref<Bm> = r.start(Bank.Payer { to: whom, cents: 0, heard: .None }) } }
+    }
+    fn check(d: Self, now: kvasir.actor.Picture<Bank, Bm, SaveError>, mut broken: Vec<str>) {
+        for s in now.states() { if s is .Book(j) {
+            let kept = stored_sum(j.shelf())
+            // What a start would find now: the state of the view, and the log from there.
+            let saved = 0u64
+            let from: u64 = 0
+            for r in j.shelf().read("total", 0, 9) { match move try std.json.decode<Bookmark<Ledger>>(r.body) { .Ok(m) => { saved = m.state.cents(); from = m.place / PLACES }, .Err(_) => broken.push("the view would not start") } }
+            let rest: Reader<Bm> = Reader.new(KEY, nobody())
+            let pages = j.shelf().read(LOG, from, 99)
+            if pages.len() > 0 { rest.take(pages.clone(), pages[pages.len() - 1].number + 1, true) }
+            while move rest.next() is .Some(e) { match try e.read<Ev>() { .Ok(.Paid { cents }) => saved += cents, .Err(_) => broken.push("an entry cannot be read") } }
+            if saved != kept { broken.push("the log does not fit the accounts") }
+            let asleep = !now.busy() && j.open && j.diary[0].held.len() == 1
+            for x in now.states() { if x is .Sum(v) {
+                let l = v.view.state()
+                if l.wrong > 0 || !within(l.cents(), kept) { broken.push("the view has a payment that is not stored, or twice") }
+                // Nobody has anything to do, and the view only waits for news: then it knows everything.
+                if asleep && v.view.reader.end && l.cents() != kept && v.patience == d.patience && !d.trip { broken.push("the view is behind") }
+            } }
+        } }
+    }
+}
+/// The payments of 1, 10, 100 ... cents that the accounts would have after a start.
+fn stored_sum(s: Shelf) -> u64 {
+    let n: u64 = 0
+    for i in 0..2u64 { for r in s.read("account/$i", 0, 99) { if r.whole { n += match try std.json.decode<Purse>(r.body) { .Ok(p) => p.cents, .Err(_) => 0 } } else { n += match try std.json.decode<Ev>(r.body) { .Ok(.Paid { cents }) => cents, .Err(_) => 0 } } } }
+    n
+}
+fn within(some: u64, all: u64) -> bool { some % 10 <= all % 10 && some / 10 <= all / 10 }
+fn fair(d: Fair_day, name: str) -> kvasir.testkit.Findings<Fair_day, Fair_day, Bank, Bm, SaveError> { kvasir.testkit.every_order<Fair_day, Fair_day, Bank, Bm, SaveError>(d, .{ name: name.clone(), max_states: .Some(100_000) }) }
+fn view_has(p: kvasir.actor.Picture<Bank, Bm, SaveError>) -> u64 { for s in p.states() { if s is .Sum(v) { return v.view.state().cents() } }; 0 }
+
+@timeout(ms: 180000)
+test "every order: two accounts and a view" {
+    let f = fair(Fair_day { lives: 0, store_after: 100 }, "two accounts and a view")
+    f.assert_proved()
+    assert f.reaches { p => view_has(p) == 11 }
+    assert f.reaches { p => view_has(p) == 10 }
+}
+@timeout(ms: 180000)
+test "every order: the view fails" {
+    let f = fair(Fair_day { accounts: 1, kick: true, whole_after: 1 }, "the view fails")
+    f.assert_proved()
+    assert f.reaches { p => view_has(p) == 1 }
+}
+@timeout(ms: 180000)
+test "every order: a batch fails, and the view goes on" {
+    for stored in [false, true] {
+        let f = fair(Fair_day { accounts: 1, fault: .Some((1, stored)) }, "a batch fails")
+    f.assert_proved()
+        assert f.reaches { p => view_has(p) == 1 } == stored
+    }
+}
+@timeout(ms: 180000)
+test "every order: the journal fails, and the view goes on" {
+    let f = fair(Fair_day { accounts: 1, trip: true, patience: 1, store_after: 100 }, "the journal fails")
+    f.assert_proved()
+    assert f.reaches { p => view_has(p) == 1 }
+}

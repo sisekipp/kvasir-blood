@@ -1,0 +1,195 @@
+namespace kvasir.persist
+
+/// Reads the log of a journal: first what is stored already, then what comes, each event once and in
+/// order. It is a part of the state of an actor. The actor decides when it takes the next entry, and
+/// the journal does not send more than about 1 MiB ahead.
+@derive(Eq, Hash, Show)
+pub struct Reader<M> {
+    priv key: u64,
+    priv journal: kvasir.actor.Ref<Call<M>>,
+    /// Where it began.
+    priv from: Position,
+    /// The place of the next entry.
+    priv at: Position,
+    /// What the journal has sent, the next record last, and how far the next record is read.
+    priv records: Vec<Record>,
+    priv byte: u64,
+    /// How many records it asks for at once.
+    priv most: u64,
+    /// Whether the last answer had everything.
+    priv end: bool,
+    priv asked: Option<kvasir.actor.AskId>,
+    /// Whether to be quiet until the timer rings.
+    priv quiet: bool,
+    priv trouble: Option<SaveError>,
+    /// The position that is stored under a name.
+    /// Not more than one.
+    priv mark: Vec<Saved<Bookmark<u8>, Never, u8, M>>,
+}
+/// What is stored for a reader or a view.
+@derive(Eq, Hash, Show, std.Json) priv struct Bookmark<S> { place: u64, state: S }
+/// They have no events.
+@derive(Copy, Eq, Hash, Show, std.Json) priv enum Never { Never }
+impl<S> Remembers<Never> for Bookmark<S> { fn apply(mut _b: Self, move _e: Never) {} }
+
+/// How long a question for news stays with the journal. The journal answers earlier, so this only
+/// matters if it has failed with the question in its hands.
+priv const WATCH: std.time.Duration = std.time.Duration { ns: 1_000_000_000 }
+/// How long to wait for an answer that does not need any news.
+priv const PATIENCE: std.time.Duration = std.time.Duration { ns: 30_000_000_000 }
+/// How long to wait before asking a journal again that is about to begin again, in nanoseconds.
+priv const PAUSE: i64 = 10_000_000
+
+/// Begins after `from`. `key` is the number of a timer that nothing else in this actor uses.
+pub fn Reader.new<M>(key: u64, journal: kvasir.actor.Ref<Call<M>>, from: Position = Position.first()) -> Reader<M> {
+    Reader { key, journal, from, at: from, records: [], byte: 0, most: 1, end: false, asked: .None, quiet: false, trouble: .None, mark: [] }
+}
+/// Goes on where `done` was called last under this name, which no actor and no other reader uses.
+/// The first time it begins after `from`.
+pub fn Reader.named<M>(key: u64, name: str, journal: kvasir.actor.Ref<Call<M>>, from: Position = Position.first()) -> Reader<M> {
+    Reader { mark: [Saved.new(key, name, journal, Bookmark<u8> { place: from.number, state: 0 })], ..Reader.new(key, journal, from) }
+}
+/// For `renew`: with a name it goes on after the last `done`, and otherwise where it began.
+pub fn Reader.renewed<M>(r: Reader<M>) -> Reader<M> {
+    let mark: Vec<Saved<Bookmark<u8>, Never, u8, M>> = []
+    for s in r.mark { mark.push(s.renewed()) }
+    Reader { mark, ..Reader.new(r.key, r.journal, r.from) }
+}
+
+/// The next entry that is here. After the last one, `flow` asks for more.
+pub fn Reader.next<M>(mut r: Reader<M>) -> Option<Entry> {
+    if r.records.len() == 0 || r.trouble is .Some(_) { return .None }
+    let i = r.records.len() - 1
+    let number = r.records[i].number
+    let e = entry_at(r.records[i].body, mut r.byte, .Some((number, r.at.number % PLACES)))
+    let .Some(x) = e else { r.trouble = .Some(.Unreadable { number }); return .None }
+    if r.byte == r.records[i].body.len() { let _ = try r.records.pop(); r.byte = 0 }
+    r.at = x.position
+    .Some(x)
+}
+
+/// Reads the entry that begins at `at`, and leaves `at` behind it, or at the end if it is the last
+/// one. `place` is the number of its record and its own. Without it, it is only skipped.
+priv fn entry_at(b: str, mut at: u64, place: Option<(u64, u64)>) -> Option<Entry> {
+    // `[[` or `,[`.
+    at += 2
+    let size = digits(b, mut at)
+    if !passes(b, mut at, 44) { return .None }
+    let name = match move try std.json.get_str(b, mut at) { .Ok(n) => n, .Err(_) => { return .None } }
+    if !passes(b, mut at, 44) { return .None }
+    let number = digits(b, mut at)
+    let body: Option<str> = .None
+    if size > 0 {
+        if !passes(b, mut at, 44) || b.len() - at < size { return .None }
+        if place is .Some(_) { if std.text.get_view(b, at, at + size) is .Some(v) { body = .Some(v.to_owned()) } else { return .None } }
+        at += size
+    }
+    if !passes(b, mut at, 93) || at >= b.len() { return .None }
+    let last = b.byte(at) == 93
+    if last { at = b.len() }
+    let (record, entry) = place ?? (0, 0)
+    .Some(Entry { position: Position { number: if last { place_of(record + 1, 0) } else { place_of(record, entry + 1) } }, name: move name, number, body: move body })
+}
+@inline
+priv fn passes(b: str, mut at: u64, c: u8) -> bool { let ok = at < b.len() && b.byte(at) == c; at += 1; ok }
+@inline
+priv fn digits(b: str, mut at: u64) -> u64 {
+    let n: u64 = 0
+    while at < b.len() && b.byte(at) >= 48 && b.byte(at) <= 57 && n < 1_000_000_000_000_000_000 { n = n * 10 + (b.byte(at) - 48).to_u64(); at += 1 }
+    n
+}
+
+/// Whether it has given out everything that was stored when it last heard from the journal.
+pub fn Reader.is_current<M>(r: Reader<M>) -> bool { r.end && r.records.len() == 0 }
+
+/// Where it is: behind the last entry that it has given out.
+pub fn Reader.position<M>(r: Reader<M>) -> Position { r.at }
+
+/// For a reader with a name: what comes up to this position has been dealt with, and does not come
+/// again after a restart. It is stored soon, together with what others store.
+pub fn Reader.done<M>(mut r: Reader<M>, position: Position) {
+    if r.mark.len() > 0 && r.mark[0].is_ready() { r.mark[0].state.place = position.number; r.mark[0].save_whole(position) }
+}
+
+/// For `Answered`. False if this was not a question of this reader.
+pub fn Reader.heard<M>(mut r: Reader<M>, ask: kvasir.actor.AskId, move told: Told<M>) -> bool {
+    if r.asked != .Some(ask) {
+        if r.mark.len() == 0 || r.mark[0].asked != .Some(ask) { return false }
+        let begins = !r.mark[0].is_ready()
+        let ok = r.mark[0].heard(ask, move told)
+        if begins && r.mark[0].is_ready() { r.at = Position { number: r.mark[0].state.place } }
+        return ok
+    }
+    r.asked = .None
+    let Told { what } = move told
+    match move what {
+        .News { records, next, end } => r.take(move records, next, end)
+        .Later => r.quiet = true
+        .NoLog => r.trouble = .Some(.NoLog)
+        .Missing => r.trouble = .Some(.Missing)
+        .Refused(e) => r.trouble = .Some(.Store(e))
+        .Page { .. } | .Kept | .Taken => {}
+    }
+    true
+}
+fn Reader.take<M>(mut r: Reader<M>, move records: Vec<Record>, next: u64, end: bool) {
+    r.end = end
+    let n = records.len()
+    let first = next - n
+    let begins = r.at == Position.now()
+    // The journal knows better where the log begins and ends.
+    if r.at == Position.first() || begins { r.at = Position { number: place_of(if begins { next } else { first }, 0) } }
+    if begins { r.done(r.at) }
+    let size: u64 = 0
+    for i in 0..n {
+        if records[i].number != first + i || first != r.at.number / PLACES { r.trouble = .Some(.Gap { number: records[i].number }); return }
+        size += records[i].body.len()
+    }
+    if n > 0 && !begins {
+        // About as many as fit into one MiB, but no sudden leaps.
+        r.most = std.num.clamp(LONG * n / size, 1, 4 * r.most)
+        records.reverse()
+        r.records = move records
+        r.byte = 0
+        // It may begin in the middle.
+        for _ in 0..r.at.number % PLACES {
+            if r.byte == r.records[n - 1].body.len() || entry_at(r.records[n - 1].body, mut r.byte, .None) is .None { r.trouble = .Some(.Missing); return }
+        }
+    }
+}
+
+/// For `Unanswered`. False if this was not a question of this reader.
+pub fn Reader.missed<M>(mut r: Reader<M>, ask: kvasir.actor.AskId) -> bool {
+    if r.asked == .Some(ask) { r.asked = .None; return true }
+    r.mark.len() > 0 && r.mark[0].missed(ask)
+}
+
+/// Asks for more if nothing is here any more. Call it at the end of every event, also of `Started`,
+/// and answer what it says: `Await` while a reader with a name finds out where it was.
+pub fn Reader.flow<A: ?Discard + std.Portable + std.Storable, M: std.Portable + std.Storable + Messages, F: std.Portable + std.Storable>(
+    mut r: Reader<M>, c: kvasir.actor.Context<A, M, F>,
+) -> Result<kvasir.actor.Next, SaveError> needs { std.sys.Clock } {
+    if r.mark.len() > 0 {
+        let next = match r.mark[0].flow(c) { .Ok(n) => n, .Err(e) => { return .Err(e) } }
+        if !r.mark[0].is_ready() { return .Ok(next) }
+    }
+    if r.asked is .None && r.trouble is .None && r.records.len() == 0 { r.ask(c) }
+    if r.trouble is .Some(e) { return .Err(e) }
+    .Ok(.Continue)
+}
+priv fn Reader.ask<A: ?Discard + std.Portable + std.Storable, M: std.Portable + std.Storable + Messages, F: std.Portable + std.Storable>(
+    mut r: Reader<M>, c: kvasir.actor.Context<A, M, F>,
+) needs { std.sys.Clock } {
+    if r.quiet {
+        r.quiet = false
+        if c.set_timer(r.key, std.time.Duration { ns: PAUSE }) is .Err(.TooMany) { r.trouble = .Some(.TooManyTimers) }
+        return
+    }
+    let who = Asker { id: c.id(), key: r.key }
+    let (from, most, waits) = (r.at.number, r.most, r.end)
+    match move c.ask(r.journal, if waits { WATCH } else { PATIENCE }, { move x: kvasir.actor.Reply<Told<M>> => Call<M> { what: .Follow { who, from, most, waits }, reply: .Some(move x) } }) {
+        .Ok(id) => r.asked = .Some(id)
+        .Err(.Stopped { .. }) => r.trouble = .Some(.NoJournal)
+        .Err(.Full { .. }) | .Err(.Busy { .. }) => if c.set_timer(r.key, std.time.Duration { ns: AGAIN }) is .Err(.TooMany) { r.trouble = .Some(.TooManyTimers) }
+    }
+}

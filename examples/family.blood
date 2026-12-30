@@ -1,0 +1,172 @@
+/// Three children save money, and their parents always know how much it is together. Every start pays
+/// in once for each child. `family.blood` is a chapter of the guide of `kvasir.persist`.
+namespace kvasir.examples.family
+
+/// The piggy bank of one child, as in `piggy.blood`.
+@derive(Copy, Eq, Hash, Show, std.Json) struct Purse { cents: u64 }
+@derive(Copy, Eq, Hash, Show, std.Json) enum Event { PaidIn { cents: u64 }, Emptied }
+impl kvasir.persist.Remembers<Event> for Purse {
+    fn apply(mut p: Self, move e: Event) { match e { .PaidIn { cents } => p.cents += cents, .Emptied => p.cents = 0 } }
+}
+
+/// What the parents know: how much each child has.
+@derive(Eq, Hash, Show, std.Json) struct Child { name: str, cents: u64 }
+@derive(Eq, Hash, Show, std.Json) struct Savings { children: Vec<Child> = [] }
+
+/// The only place where it changes. Every event of every child comes by here once.
+impl kvasir.persist.Follows for Savings {
+    fn follow(mut s: Self, e: kvasir.persist.Entry) fails { kvasir.persist.Unfit } {
+        let i = s.place_of(e.name)
+        if e.body is .None {
+            // The child has forgotten everything.
+            s.children[i].cents = 0
+            return
+        }
+        match e.read<Event>()? {
+            .PaidIn { cents } => s.children[i].cents += cents
+            .Emptied => s.children[i].cents = 0
+        }
+    }
+}
+fn Savings.place_of(mut s: Savings, name: str) -> u64 {
+    for i in 0..s.children.len() { if s.children[i].name == name { return i } }
+    s.children.push(Child { name: name.clone(), cents: 0 })
+    s.children.len() - 1
+}
+fn Savings.total(s: Savings) -> u64 { let sum: u64 = 0; for c in s.children { sum += c.cents }; sum }
+
+@derive(Eq, Hash, Show)
+enum Msg {
+    PayIn { cents: u64, reply: kvasir.actor.Reply<Msg> },
+    /// How much is in a piggy bank, when it is safe.
+    Cents(u64),
+    /// How much there is together, whenever the parents hear something new.
+    Together(u64),
+    Journal(kvasir.persist.Call<Msg>), Saved(kvasir.persist.Told<Msg>),
+}
+impl kvasir.actor.Protocol<Msg> for Msg { fn wrap(move m: Self) -> Msg { m } }
+impl kvasir.persist.Messages for Msg {
+    fn call(move c: kvasir.persist.Call<Self>) -> Self { Msg.Journal(move c) }
+    fn told(move t: kvasir.persist.Told<Self>) -> Self { Msg.Saved(move t) }
+}
+
+@derive(Eq, Hash, Show) struct Answer { to: kvasir.actor.Reply<Msg>, cents: u64 }
+@derive(Eq, Hash, Show) struct Piggy { saved: kvasir.persist.Saved<Purse, Event, Answer, Msg> }
+
+fn Piggy.handle(mut p: Piggy, move e: kvasir.actor.Event<Msg, kvasir.persist.SaveError>, c: kvasir.actor.Context<Actor, Msg, kvasir.persist.SaveError>) -> Result<kvasir.actor.Next, kvasir.persist.SaveError> needs { std.sys.Clock } {
+    match move e {
+        .Message(.PayIn { cents, reply }) => {
+            p.saved.save(Event.PaidIn { cents })
+            p.saved.when_saved(Answer { to: move reply, cents: p.saved.state().cents })
+        }
+        .Answered { ask, msg: .Saved(t) } => { let _ = p.saved.heard(ask, move t) }
+        .Unanswered { ask } => { let _ = p.saved.missed(ask) }
+        _ => {}
+    }
+    let next = p.saved.flow(c)
+    while move p.saved.next_saved() is .Some(a) { let _ = c.answer(a.to, Msg.Cents(a.cents)) }
+    next
+}
+
+/// Tells the family how much there is, whenever that has changed.
+@derive(Eq, Hash, Show)
+struct Parents { view: kvasir.persist.View<Savings, Msg>, family: kvasir.actor.Ref<Msg>, told: u64 }
+
+fn Parents.handle(mut p: Parents, move e: kvasir.actor.Event<Msg, kvasir.persist.SaveError>, c: kvasir.actor.Context<Actor, Msg, kvasir.persist.SaveError>) -> Result<kvasir.actor.Next, kvasir.persist.SaveError> needs { std.sys.Clock } {
+    match move e {
+        .Answered { ask, msg: .Saved(t) } => { let _ = p.view.heard(ask, move t) }
+        .Unanswered { ask } => { let _ = p.view.missed(ask) }
+        _ => {}
+    }
+    let now = p.view.state().total()
+    if p.view.is_current() && now != p.told { p.told = now; let _ = c.tell(p.family, Msg.Together(now)) }
+    p.view.flow(c)
+}
+
+/// The actor that stores for all others.
+fn keep(mut j: kvasir.persist.Journal<Msg>, move e: kvasir.actor.Event<Msg, kvasir.persist.SaveError>, c: kvasir.actor.Context<Actor, Msg, kvasir.persist.SaveError>) -> Result<kvasir.actor.Next, kvasir.persist.SaveError> needs { kvasir.persist.Store } {
+    if move e is .Message(.Journal(m)) { j.called(move m, c) }
+    match j.flow() { .Ok(_) => .Ok(.Continue), .Err(why) => .Err(.Store(why)) }
+}
+
+/// The states of all actors of the application.
+@derive(Eq, Hash, Show)
+enum Actor {
+    /// Starts all others, pays in, and leaves when the parents know of everything that is safe.
+    Family { open: u64, safe: u64, together: u64 },
+    Journal(kvasir.persist.Journal<Msg>), Piggy(Piggy), Parents(Parents),
+    /// For the moment in which a handler has the state in its hands.
+    Away,
+}
+const NAMES: [str; 3] = ["anna", "bert", "carl"]
+
+fn begin(c: kvasir.actor.Context<Actor, Msg, kvasir.persist.SaveError>) -> Option<u64> needs { std.sys.Clock } {
+    let journal: Result<kvasir.actor.Ref<kvasir.persist.Call<Msg>>, kvasir.actor.SpawnRefused<Actor>> = c.spawn(Actor.Journal(kvasir.persist.Journal.new<Msg>().logged()))
+    let .Ok(j) = journal else { return .None }
+    let view = kvasir.persist.View.new(1, "savings", j, Savings {})
+    let parents: Result<kvasir.actor.Ref<Msg>, kvasir.actor.SpawnRefused<Actor>> = c.spawn(Actor.Parents(Parents { view: move view, family: c.self_ref(), told: 0 }))
+    if parents.is_err() { return .None }
+    for name in NAMES {
+        let piggy: Result<kvasir.actor.Ref<Msg>, kvasir.actor.SpawnRefused<Actor>> = c.spawn(Actor.Piggy(Piggy { saved: kvasir.persist.Saved.new(1, name, j, Purse { cents: 0 }) }))
+        let .Ok(p) = piggy else { return .None }
+        if (c.ask(p, std.time.seconds(10), { move reply: kvasir.actor.Reply<Msg> => Msg.PayIn { cents: 5, reply: move reply } })).is_err() { return .None }
+    }
+    .Some(NAMES.len)
+}
+
+fn handle(mut a: Actor, move e: kvasir.actor.Event<Msg, kvasir.persist.SaveError>, c: kvasir.actor.Context<Actor, Msg, kvasir.persist.SaveError>) -> Result<kvasir.actor.Next, kvasir.persist.SaveError> needs { kvasir.persist.Store, std.sys.Clock } {
+    let me = Actor.Away
+    std.mem.swap(mut a, mut me)
+    match move me {
+        .Journal(x) => { let j = move x; let next = keep(mut j, move e, c); a = .Journal(move j); next }
+        .Piggy(x) => { let p = move x; let next = p.handle(move e, c); a = .Piggy(move p); next }
+        .Parents(x) => { let p = move x; let next = p.handle(move e, c); a = .Parents(move p); next }
+        .Family { open, safe, together } => {
+            let (left, sum, view) = (open, safe, together)
+            match move e {
+                .Started => left = match begin(c) { .Some(n) => n, .None => { return .Err(.NoJournal) } }
+                .Answered { msg: .Cents(n), .. } => { left -= 1; sum += n }
+                .Message(.Together(n)) => view = n
+                // Somebody has given up.
+                .ChildEnded { exit: .Failed(why), .. } => return .Err(why)
+                .Unanswered { .. } => return .Err(.NoAnswer)
+                _ => {}
+            }
+            a = .Family { open: left, safe: sum, together: view }
+            .Ok(if left == 0 && view == sum { .Stop } else { .Continue })
+        }
+        .Away => .Ok(.Stop)
+    }
+}
+
+fn renew(move a: Actor) -> Actor {
+    match move a {
+        .Journal(j) => .Journal(j.renewed())
+        .Piggy(p) => .Piggy(Piggy { saved: p.saved.renewed() })
+        .Parents(p) => .Parents(Parents { view: p.view.renewed(), family: p.family, told: p.told })
+        .Family { .. } | .Away => .Away
+    }
+}
+/// Several times in case the store only has a moment of weakness.
+fn decide(past: kvasir.actor.Past) -> kvasir.actor.Directive { kvasir.actor.Backoff.new(std.time.millis(10), std.time.seconds(1), kvasir.actor.Tries(5)).next(past) }
+
+/// Pays in for each child and says how much there is together, as the parents know it.
+fn save_up() -> Option<u64> needs { kvasir.persist.Store, std.tasks.Tasks, std.sys.Clock } {
+    let result: std.sync.Mutex<Option<u64>> = std.sync.Mutex.new(.None)
+    let _ = kvasir.actor.run_supervised<Actor, Msg, kvasir.persist.SaveError>(Actor.Family { open: 0, safe: 0, together: 0 }, .{ workers: 2, max_actors: 6 },
+        { (mut a: Actor, move e: kvasir.actor.Event<Msg, kvasir.persist.SaveError>, c: kvasir.actor.Context<Actor, Msg, kvasir.persist.SaveError>) -> Result<kvasir.actor.Next, kvasir.persist.SaveError> => handle(mut a, move e, c) },
+        { (a: Actor, _f: kvasir.persist.SaveError, past: kvasir.actor.Past) -> kvasir.actor.Directive => if a is .Family { .. } { .Stop } else { decide(past) } },
+        { (move a: Actor) -> Actor => renew(move a) },
+        { (move a: Actor, x: kvasir.actor.Exit<kvasir.persist.SaveError>) -> Result<(), kvasir.persist.SaveError> => if a is .Family { together, .. } && x is .Stopped { result.with({ mut r => { r = .Some(together) } }) }; .Ok(()) },
+        { move _m: Msg => () },
+        { _sys: kvasir.actor.System<Actor, Msg, kvasir.persist.SaveError> => () })
+    result.into_inner()
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs } {
+    let cents = provide { std.tasks.PoolTasks, kvasir.persist.files.Files("family") } { save_up() }
+    match cents {
+        .Some(n) => { std.sys.Stdio.eprintln("the children have $n cents together"); 0 }
+        .None => { std.sys.Stdio.eprintln("the piggy banks do not answer"); 1 }
+    }
+}

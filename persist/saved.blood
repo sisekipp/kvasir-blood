@@ -20,12 +20,20 @@ pub enum SaveError {
     Unreadable { number: u64 },
     /// The record before this number is missing.
     Gap { number: u64 },
-    /// An event or a state is larger than `MAX_RECORD`.
+    /// An event or a state is larger than `MAX_RECORD`, or an event is almost as large and there is a
+    /// log.
     TooLarge,
     /// See `is_name`.
     BadName,
     /// The actor has so many timers that it cannot set one more.
     TooManyTimers,
+    /// For readers and views. The journal has no log.
+    NoLog,
+    /// What comes after the position of this reader is not in the log, because it was removed or the
+    /// log has begun again.
+    Missing,
+    /// The view could not use the entry in front of this position.
+    Unfit { position: Position },
 }
 
 /// Settings of a `Saved`.
@@ -69,6 +77,11 @@ pub struct Saved<S, E, X, M> {
     priv free: Vec<X>,
     priv asked: Option<kvasir.actor.AskId>,
     priv trouble: Option<SaveError>,
+    /// Whether the journal has a log.
+    priv logs: bool,
+    /// The next piece is a whole state, also without an event. `read` is for `Piece.read`.
+    priv must: bool,
+    priv read: Option<u64>,
     /// Nothing of this type is kept, but the events have one.
     priv events: Vec<E>,
 }
@@ -80,7 +93,7 @@ pub struct Saved<S, E, X, M> {
 pub fn Saved.new<S: std.Clone, E, X, M>(key: u64, name: str, journal: kvasir.actor.Ref<Call<M>>, blank: S, saving: Saving = Saving {}) -> Saved<S, E, X, M> {
     Saved {
         key, name: name.clone(), journal, saving, blank: blank.clone(), state: blank.clone(), term: 0, phase: .Reading { from: 0 }, line: [], forgets: false,
-        first: 0, last: 0, since: 0, piece: .None, made: 0, sent: 0, safe: 0, waits: [], free: [], asked: .None, trouble: if is_name(name) { .None } else { .Some(.BadName) }, events: [],
+        first: 0, last: 0, since: 0, piece: .None, made: 0, sent: 0, safe: 0, waits: [], free: [], asked: .None, trouble: if is_name(name) { .None } else { .Some(.BadName) }, logs: false, must: false, read: .None, events: [],
     }
 }
 
@@ -102,9 +115,16 @@ pub fn Saved.save<S: Remembers<E>, E: std.Json + std.Storable, X, M>(mut s: Save
 requires s.phase == Phase.Ready
 {
     let body = std.json.encode(event)
-    if body.len() > MAX_RECORD { s.trouble = .Some(.TooLarge) }
+    if body.len() > if s.logs { MAX_RECORD - FRAME } else { MAX_RECORD } { s.trouble = .Some(.TooLarge) }
     Remembers.apply(mut s.state, move event)
     s.line.push(move body)
+    s.made += 1
+}
+
+/// Stores the whole state, which was changed without an event. It says how far a reader is.
+fn Saved.save_whole<S, E, X, M>(mut s: Saved<S, E, X, M>, read: Position) {
+    s.must = true
+    s.read = .Some(read.number)
     s.made += 1
 }
 
@@ -147,11 +167,14 @@ pub fn Saved.heard<S: Remembers<E> + std.Json + std.Storable, E: std.Json + std.
         .Kept => s.safe = s.sent
         .Taken => s.trouble = .Some(.Taken)
         .Refused(e) => s.trouble = .Some(.Store(e))
-        .Page { term, records, more } => {
+        .Page { term, records, more, logs } => {
             s.term = term
+            s.logs = logs
             s.recover(records)
             s.phase = if more { .Reading { from: s.last + 1 } } else { .Ready }
         }
+        // Answers to a `Reader`.
+        .News { .. } | .Later | .NoLog | .Missing => {}
     }
     true
 }
@@ -190,14 +213,18 @@ pub fn Saved.missed<S, E, X, M>(mut s: Saved<S, E, X, M>, ask: kvasir.actor.AskI
 /// Everything that was not sent becomes one piece.
 priv fn Saved.pack<S: std.Json, E, X, M>(mut s: Saved<S, E, X, M>) -> Piece {
     let before = s.last
-    let some = s.line.len()
+    let events = s.line.len()
+    // Without an event, a whole state needs a number nevertheless.
+    let some = if s.must { std.num.max(events, 1) } else { events }
     let base = if s.forgets { 0 } else { s.last }
     let since = if s.forgets { 0 } else { s.since }
-    let whole = some > 0 && since + some >= s.saving.whole_after
+    let whole = s.must || some > 0 && since + some >= s.saving.whole_after
     let drop = if s.forgets || whole { s.first } else { 0 }
     let records: Vec<Record> = []
+    let replaced: Vec<str> = []
     if whole {
-        // It has everything in it, so the events of this piece need not be stored.
+        // It has everything in it, so only a log needs the events of this piece.
+        if s.logs { std.mem.swap(mut replaced, mut s.line) }
         let body = std.json.encode(s.state)
         if body.len() > MAX_RECORD { s.trouble = .Some(.TooLarge) }
         records.push(Record { number: base + some, whole: true, body: move body })
@@ -209,9 +236,11 @@ priv fn Saved.pack<S: std.Json, E, X, M>(mut s: Saved<S, E, X, M>) -> Piece {
     s.line.clear()
     s.last = base + some
     s.since = if whole { 0 } else { since + some }
+    let forgets = s.forgets
     s.forgets = false
+    s.must = false
     s.sent = s.made
-    Piece { name: s.name.clone(), term: s.term, before, drop, records }
+    Piece { name: s.name.clone(), term: s.term, before, drop, records, replaced, forgets, read: std.mem.take(mut s.read) }
 }
 
 /// Sends what has to be sent. Call it at the end of every event, also of `Started`, and answer what

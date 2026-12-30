@@ -17,6 +17,9 @@ priv enum Request {
     /// `from` is 0 at the beginning of a recovery. Whoever asks for that owns the name from then on.
     Read { name: str, term: u64, from: u64 },
     Store(Piece),
+    /// What the log has from here on, at most so many records. If there is nothing yet and `waits`,
+    /// the journal answers when there is.
+    Follow { who: Asker, from: u64, most: u64, waits: bool },
     /// The journal sends this to itself, so that it arrives behind everything that waits already.
     Mark,
 }
@@ -30,19 +33,30 @@ priv struct Piece {
     /// The numbers from here to `before` are not needed any more. 0 if all are.
     drop: u64,
     records: Vec<Record>,
+    /// For the log: events that the whole state in `records` replaces, whether everything before is
+    /// forgotten, and how far a reader of this name is.
+    replaced: Vec<str>,
+    forgets: bool,
+    read: Option<u64>,
 }
 
-/// What a journal answers. For `Saved.heard`.
+/// What a journal answers. For `heard` of a `Saved`, a `Reader` or a `View`.
 @derive(Eq, Hash, Show)
 pub struct Told<M> { priv what: Answer }
 @derive(Eq, Hash, Show)
 priv enum Answer {
-    Page { term: u64, records: Vec<Record>, more: bool },
+    Page { term: u64, records: Vec<Record>, more: bool, logs: bool },
     /// The piece is safe.
     Kept,
     /// Somebody else has recovered under this name since.
     Taken,
     Refused(StoreError),
+    /// Records of the log. `next` is the one behind them, and the last of all if `end`.
+    News { records: Vec<Record>, next: u64, end: bool },
+    /// The journal is about to begin again. Ask once more.
+    Later,
+    /// There is no log, or this place is not in it.
+    NoLog, Missing,
 }
 
 /// How many records are read at once.
@@ -69,6 +83,8 @@ pub struct Journal<M> {
     /// How many waited when it last sent itself a mark, and 0 without one.
     priv marked: u64,
     priv broken: Option<StoreError>,
+    /// At most one.
+    priv diary: Vec<Diary<M>>,
     /// The data, if it is not in a `Store`.
     priv shelf: Option<Shelf>,
     /// After so many batches, one fails, and whether it is stored nevertheless.
@@ -100,12 +116,23 @@ impl std.Show for Owners { fn show(o: Self, mut out: str) { o.sorted().show(mut 
 
 /// A journal that keeps everything in the `Store` that the program provides.
 pub fn Journal.new<M>() -> Journal<M> {
-    Journal { open: false, life: 0, terms: 0, owners: Owners { all: std.Map.new() }, changes: [], bytes: 0, waits: [], batch: 1, marked: 0, broken: .None, shelf: .None, fault: .None }
+    Journal { open: false, life: 0, terms: 0, owners: Owners { all: std.Map.new() }, changes: [], bytes: 0, waits: [], batch: 1, marked: 0, broken: .None, diary: [], shelf: .None, fault: .None }
 }
 
 /// A journal that has its data in its own state, for tests. It does not use the `Store`. Unlike a
 /// store in memory it can go back in time with a rehearsal, so it also works in `every_order`.
 pub fn Journal.memory<M>(shelf: Shelf = Shelf.new()) -> Journal<M> { Journal { shelf: .Some(shelf.clone()), ..Journal.new() } }
+
+/// The same journal, but it keeps a log of all events for `Reader` and `View`.
+pub fn Journal.logged<M>(move j: Journal<M>, logging: Logging = Logging {}) -> Journal<M> { Journal { diary: [diary_new(logging)], ..j } }
+
+/// How many records of the log each reader in `Logging.until` has not read yet, with its name.
+/// One record belongs to one batch, or to a part of about 1 MiB.
+pub fn Journal.behind<M>(j: Journal<M>) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = []
+    for d in j.diary { for i in 0..d.places.len() { out.push((d.logging.until[i].clone(), d.next - std.num.min(d.next, std.num.max(d.first, d.places[i] / PLACES)))) } }
+    out
+}
 
 /// Lets a batch of a journal in memory fail, after `after` others. `stored` says whether it is there
 /// nevertheless: after a failure of a disk or a connection, nobody can know that.
@@ -117,7 +144,9 @@ pub fn Journal.shelf<M>(j: Journal<M>) -> Shelf { if j.shelf is .Some(s) { s.clo
 /// For `renew`: a journal that opens its store again. It still knows who owns which name, so those
 /// who have nothing at stake do not notice.
 pub fn Journal.renewed<M>(j: Journal<M>) -> Journal<M> {
-    Journal { terms: j.terms, life: j.life, owners: j.owners.clone(), batch: j.batch, shelf: j.shelf.clone(), fault: j.fault, ..Journal.new() }
+    let diary: Vec<Diary<M>> = []
+    for d in j.diary { diary.push(diary_new(d.logging)) }
+    Journal { diary, terms: j.terms, life: j.life, owners: j.owners.clone(), batch: j.batch, shelf: j.shelf.clone(), fault: j.fault, ..Journal.new() }
 }
 
 /// For the messages of its owners.
@@ -145,6 +174,11 @@ pub fn Journal.called<A: ?Discard + std.Portable + std.Storable, M: std.Portable
             if j.changes.len() >= MANY || j.bytes >= HEAVY { j.commit(c) }
             else if j.marked == 0 { j.mark(c) }
         }
+        .Follow { who, from, most, waits } => {
+            let .Some(r) = reply else { return }
+            if j.follow(from, most, waits, c) is .Some(a) { let _ = c.answer(r, Told<M> { what: a.clone() }) }
+            else { j.diary[0].hold(who, move r) }
+        }
     }
 }
 /// Comes back when everything that is in the mailbox now has been read.
@@ -163,7 +197,12 @@ pub fn Journal.flow<M>(mut j: Journal<M>) -> Result<(), StoreError> needs { Stor
 }
 
 /// What a journal stores for itself, under the empty name.
-@derive(std.Json) priv struct Marker { kvasir: u64 }
+@derive(Copy, std.Json) priv struct Marker {
+    kvasir: u64,
+    /// The first record of the log, and whether it has everything since then.
+    from: u64 = 0,
+    logs: bool = false,
+}
 
 /// Opens the store. What it shows may not be safe yet, if only the program has crashed in the middle
 /// of a batch. A record behind it makes sure, and nobody hears anything earlier.
@@ -171,16 +210,58 @@ priv fn Journal.begin<M>(mut j: Journal<M>) needs { Store } fails { StoreError }
     if j.shelf is .None { Store.reopen()? }
     let old = j.look("", 0, 2)?
     let last: u64 = 0
+    let was = Marker { kvasir: 1 }
     if old.len() > 1 { fail StoreError.Foreign }
     if old.len() == 1 {
         last = old[0].number
-        let ok = match try std.json.decode<Marker>(old[0].body) { .Ok(m) => m.kvasir == 1, .Err(_) => false }
-        if !ok { fail StoreError.Foreign }
+        was = match try std.json.decode<Marker>(old[0].body) { .Ok(m) => m, .Err(_) => fail StoreError.Foreign }
+        if was.kvasir != 1 { fail StoreError.Foreign }
     }
-    let all: Vec<Change> = [.Put { name: "", record: Record { number: last + 1, whole: true, body: std.json.encode(Marker { kvasir: 1 }) } }]
+    let all: Vec<Change> = []
+    let from = if j.diary.len() > 0 { j.begin_log(was, last == 0, mut all)? } else { was.from }
+    all.push(.Put { name: "", record: Record { number: last + 1, whole: true, body: std.json.encode(Marker { kvasir: 1, from, logs: j.diary.len() > 0 }) } })
     if last > 0 { all.push(.Drop { name: "", first: last, last }) }
     j.keep(all)?
     j.life = last + 1
+}
+
+/// Finds out where the log begins and ends. Answers its first record.
+priv fn Journal.begin_log<M>(mut j: Journal<M>, was: Marker, is_new: bool, mut all: Vec<Change>) -> u64 needs { Store } fails { StoreError } {
+    let d = diary_new<M>(j.diary[0].logging)
+    let whole = is_new || was.logs
+    if !whole && !d.logging.may_begin_now { fail StoreError.Incomplete }
+    d.origin = std.num.max(was.from, 1)
+    d.first = d.origin
+    d.next = d.origin
+    if j.ends()? is .Some(x) { d.first = x.0; d.next = x.1 + 1 }
+    if !whole {
+        // One number stays free, so that a place in the old log is none in the new one.
+        if d.next > d.first { all.push(.Drop { name: LOG, first: d.first, last: d.next - 1 }) }
+        d.origin = if was.from == 0 && d.next == 1 { 1 } else { d.next + 1 }
+        d.first = d.origin
+        d.next = d.origin
+    }
+    for n in d.logging.until {
+        let r = j.look(n, 0, 1)?
+        d.places.push(if r.len() > 0 { match try std.json.decode<Place>(r[0].body) { .Ok(p) => p.place, .Err(_) => 0 } } else { 0 })
+    }
+    let from = d.origin
+    j.diary = [move d]
+    from
+}
+/// What a journal wants to know about the record of a reader.
+@derive(Copy, std.Json) priv struct Place { place: u64 }
+/// The first and the last record of the log. A store can only be asked for what comes after a
+/// number, so it takes a few steps to find the last one.
+priv fn Journal.ends<M>(j: Journal<M>) -> Option<(u64, u64)> needs { Store } fails { StoreError } {
+    let some = j.look(LOG, 0, 1)?
+    if some.len() == 0 { return .None }
+    let first = some[0].number
+    let (low, step) = (first, 1u64)
+    while j.look(LOG, low + step, 1)?.len() > 0 { low += step; step *= 2 }
+    // `low` is there, and `low + step` is not.
+    while step > 1 { step /= 2; if j.look(LOG, low + step, 1)?.len() > 0 { low += step } }
+    .Some((first, low))
 }
 
 priv fn Journal.look<M>(j: Journal<M>, name: str, from: u64, most: u64) -> Vec<Record> from {} needs { Store } fails { StoreError } {
@@ -220,7 +301,7 @@ priv fn Journal.page<A: ?Discard + std.Portable + std.Storable, M: std.Portable 
             let n = records.len()
             let last = if n > 0 { records[n - 1].number } else { from.saturating_sub(1) }
             let _ = j.owners.all.replace(name.clone(), Owner { term: mine, last, batch: 0 })
-            return .Page { term: mine, records: move records, more: n == PAGE }
+            return .Page { term: mine, records: move records, more: n == PAGE, logs: j.diary.len() > 0 }
         }
         .Err(e) => {
             if e != StoreError.Damaged { j.break_down(e, c) }
@@ -229,14 +310,53 @@ priv fn Journal.page<A: ?Discard + std.Portable + std.Storable, M: std.Portable 
     }
 }
 
+/// Reads for a reader. `None` if it has to wait.
+priv fn Journal.follow<A: ?Discard + std.Portable + std.Storable, M: std.Portable + std.Storable + Messages, F: std.Portable + std.Storable>(
+    mut j: Journal<M>, from: u64, most: u64, waits: bool, c: kvasir.actor.Context<A, M, F>,
+) -> Option<Answer> from {} needs { Store } {
+    if j.diary.len() == 0 { return .Some(.NoLog) }
+    if j.broken is .Some(_) { return .Some(.Later) }
+    let next = j.diary[0].next
+    let at = if from == 0 { j.diary[0].origin } else if from == Position.now().number { next } else { from / PLACES }
+    if at < j.diary[0].first || at > next { return .Some(.Missing) }
+    if at == next { return if waits { .None } else { .Some(.News { records: [], next, end: true }) } }
+    let found = try j.pages(at, most)
+    match move found {
+        .Ok(records) => {
+            let n = records.len()
+            if n == 0 { return .Some(.Refused(.Damaged)) }
+            let after = records[n - 1].number + 1
+            return .Some(.News { records: move records, next: after, end: after == next })
+        }
+        .Err(e) => {
+            if e == StoreError.Damaged { return .Some(.Refused(e)) }
+            j.break_down(e, c)
+            return .Some(.Later)
+        }
+    }
+}
+priv fn Journal.pages<M>(j: Journal<M>, from: u64, most: u64) -> Vec<Record> from {} needs { Store } fails { StoreError } {
+    let known = j.diary[0].remembers(from, most)
+    if known.len() > 0 { known } else { j.look(LOG, from, most)? }
+}
+
 /// Puts a piece into the next batch. False if it is not from the owner, or not the next one.
 priv fn Journal.take<M>(mut j: Journal<M>, move p: Piece) -> bool {
-    let Piece { name, term, before, drop, records } = move p
+    let Piece { name, term, before, drop, records, replaced, forgets, read } = move p
     let .Some(o) = j.owners.all.lookup_str(name) else { return false }
     if o.term != term || o.last != before { return false }
     let last = if records.len() > 0 { records[records.len() - 1].number } else if drop > 0 { 0 } else { before }
     if drop > 0 { j.changes.push(.Drop { name: name.clone(), first: drop, last: before }) }
     for r in records { j.bytes += r.body.len(); j.changes.push(.Put { name: name.clone(), record: r.clone() }) }
+    if j.diary.len() > 0 {
+        let had = j.diary[0].page.len()
+        if forgets && before > 0 { j.diary[0].write(name, before, .None) }
+        for i in 0..replaced.len() { j.diary[0].write(name, last + 1 + i - replaced.len(), .Some(replaced[i])) }
+        for r in records { if !r.whole { j.diary[0].write(name, r.number, .Some(r.body)) } }
+        // Records that are full are few, so this is close enough.
+        j.bytes += j.diary[0].page.len().saturating_sub(had)
+        if read is .Some(at) { for i in 0..j.diary[0].places.len() { if j.diary[0].logging.until[i] == name { j.diary[0].places[i] = at } } }
+    }
     let _ = j.owners.all.replace(move name, Owner { term, last, batch: j.batch })
     true
 }
@@ -254,9 +374,22 @@ priv fn Journal.commit<A: ?Discard + std.Portable + std.Storable, M: std.Portabl
     if j.waits.len() == 0 || j.broken is .Some(_) { return }
     let changes: Vec<Change> = []
     std.mem.swap(mut changes, mut j.changes)
+    let pages: Vec<Record> = []
+    let old: Option<(u64, u64)> = .None
+    if j.diary.len() > 0 {
+        old = j.diary[0].old()
+        pages = j.diary[0].pages()
+        if old is .Some(x) { changes.push(.Drop { name: LOG, first: x.0, last: x.1 }) }
+        for r in pages { changes.push(.Put { name: LOG, record: r.clone() }) }
+    }
     match try j.keep(changes) {
         .Ok(_) => {
             for r in j.waiting() { let _ = c.answer(move r, Told<M> { what: .Kept }) }
+            if old is .Some(x) { j.diary[0].first = x.1 + 1 }
+            if pages.len() > 0 {
+                for h in move std.mem.take(mut j.diary[0].held) { let _ = c.answer(move h.reply, Told<M> { what: .News { records: [pages[0].clone()], next: pages[0].number + 1, end: pages.len() == 1 } }) }
+                j.diary[0].keep(pages)
+            }
             j.bytes = 0
             j.batch += 1
         }
@@ -272,6 +405,7 @@ priv fn Journal.break_down<A: ?Discard + std.Portable + std.Storable, M: std.Por
 ) {
     j.broken = .Some(e)
     for r in j.waiting() { let _ = c.answer(move r, Told<M> { what: .Refused(e) }) }
+    if j.diary.len() > 0 { for h in move std.mem.take(mut j.diary[0].held) { let _ = c.answer(move h.reply, Told<M> { what: .Later }) } }
     j.changes.clear()
     j.batch += 1
 }

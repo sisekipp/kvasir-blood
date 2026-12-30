@@ -1,0 +1,83 @@
+namespace kvasir.persist
+
+/// A state that follows from the events of all actors. `follow` only calculates: it runs again with
+/// the same entries after a restart. Skip what the state does not need.
+pub trait Follows { fn follow(mut state: Self, e: Entry) fails { Unfit }; }
+
+/// Settings of a `View`.
+@derive(Copy, Eq, Hash, Show)
+pub struct Viewing {
+    /// Where it begins the first time.
+    pub from: Position = Position.first(),
+    /// After so many entries, the state is stored. After a restart, at most as many are read again.
+    pub store_after: u64 = 10_000,
+}
+
+/// The state `S` of an actor that follows from the events of all others. Every event of the log
+/// counts exactly once in it, whatever fails.
+@derive(Eq, Hash, Show)
+pub struct View<S, M> {
+    priv viewing: Viewing,
+    priv reader: Reader<M>,
+    /// The state and its position are always stored together.
+    priv saved: Saved<Bookmark<S>, Never, u8, M>,
+    /// How many entries are not in the stored state.
+    priv since: u64,
+}
+
+/// Stores its state under `name`, which no actor uses, and begins with `blank` if there is nothing.
+/// `key` is the number of a timer that nothing else in this actor uses.
+pub fn View.new<S: std.Clone, M>(key: u64, name: str, journal: kvasir.actor.Ref<Call<M>>, blank: S, viewing: Viewing = Viewing {}) -> View<S, M> {
+    View { viewing, reader: Reader.new(key, journal, viewing.from), saved: Saved.new(key, name, journal, Bookmark<S> { place: viewing.from.number, state: blank.clone() }), since: 0 }
+}
+/// For `renew`: the same again. It goes on with the state that was stored last.
+pub fn View.renewed<S: std.Clone, M>(v: View<S, M>) -> View<S, M> { View { viewing: v.viewing, reader: v.reader.renewed(), saved: v.saved.renewed(), since: 0 } }
+
+/// The state, with everything that the view has read so far.
+pub fn View.state<S, M>(v: View<S, M>) -> view S from { v } { v.saved.state.state }
+
+/// Whether the state has everything that was stored when the view last heard from the journal. An
+/// event is a moment later in the view than its confirmation.
+pub fn View.is_current<S, M>(v: View<S, M>) -> bool { v.saved.is_ready() && v.reader.is_current() }
+
+/// Behind the last event that is in the state.
+pub fn View.position<S, M>(v: View<S, M>) -> Position { v.reader.at }
+
+/// For `Answered`. False if this was not a question of this view.
+pub fn View.heard<S: Follows + std.Json + std.Storable, M>(mut v: View<S, M>, ask: kvasir.actor.AskId, move told: Told<M>) -> bool {
+    if v.saved.asked == .Some(ask) {
+        let begins = !v.saved.is_ready()
+        let ok = v.saved.heard(ask, move told)
+        if begins && v.saved.is_ready() { v.reader.at = Position { number: v.saved.state.place } }
+        return ok
+    }
+    let was = v.reader.at
+    if !v.reader.heard(ask, move told) { return false }
+    // Who begins now has to know tomorrow where that was.
+    let begins = was == Position.now() && v.reader.at != was
+    while move v.reader.next() is .Some(e) {
+        if (try Follows.follow(mut v.saved.state.state, e)).is_err() { v.reader.trouble = .Some(.Unfit { position: e.position }); return true }
+        v.since += 1
+    }
+    // The journal may still be busy with the state before. Whenever the next one goes out, it has
+    // everything up to here.
+    v.saved.state.place = v.reader.at.number
+    if v.saved.must { v.saved.read = .Some(v.reader.at.number) }
+    if begins || v.since >= v.viewing.store_after { v.store() }
+    true
+}
+priv fn View.store<S, M>(mut v: View<S, M>) {
+    v.since = 0
+    v.saved.save_whole(v.reader.at)
+}
+
+/// For `Unanswered`. False if this was not a question of this view.
+pub fn View.missed<S, M>(mut v: View<S, M>, ask: kvasir.actor.AskId) -> bool { v.reader.missed(ask) || v.saved.missed(ask) }
+
+/// Asks for more. Call it at the end of every event, also of `Started`, and answer what it says:
+/// `Await` until the view has the state that was stored last.
+pub fn View.flow<S: std.Json, A: ?Discard + std.Portable + std.Storable, M: std.Portable + std.Storable + Messages, F: std.Portable + std.Storable>(
+    mut v: View<S, M>, c: kvasir.actor.Context<A, M, F>,
+) -> Result<kvasir.actor.Next, SaveError> needs { std.sys.Clock } {
+    match v.saved.flow(c) { .Ok(.Continue) => v.reader.flow(c), .Ok(n) => .Ok(n), .Err(e) => .Err(e) }
+}

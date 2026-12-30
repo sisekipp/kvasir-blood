@@ -1,0 +1,106 @@
+/// Random courses of a bank with a log over several lives: accounts, two views, one that sends
+/// something for each payment, and everything that can go wrong.
+namespace kvasir.persist
+
+/// How often the interesting situations came up, over all courses of a test.
+struct Sights { lives: u64 = 0, payments: u64 = 0, forgotten: u64 = 0, removed: u64 = 0, again: u64 = 0, failures: u64 = 0, behind: u64 = 0 }
+
+fn log_course(mut tape: std.Tape, mut t: Sights) -> Option<str> {
+    let shelf = Shelf.new()
+    let until: Vec<str> = if tape.pick(2) == 0 { ["fast", "slow", "mailer"] } else { [] }
+    // Everything that was sent, over all lives.
+    let sent: Vec<(u64, str, u64)> = []
+    let lives = 1 + tape.pick(4)
+    for life in 0..lives + 1 {
+        t.lives += 1
+        // The last life is quiet, so that everybody catches up.
+        let quiet = life == lives
+        let j = Journal.memory<Bm>(shelf).logged(Logging { until: until.clone() })
+        if !quiet && tape.pick(2) == 0 { j.fail_later(1 + tape.pick(15), tape.pick(2) == 0) }
+        let w = town_with(move j, 2 + tape.pick(7))
+        let who: Vec<kvasir.actor.Ref<Bm>> = []
+        for i in 0..3u64 { who.push(w.open("account/$i", Saving { whole_after: 1 + tape.pick(6) })) }
+        let fast = w.view("fast", Viewing { store_after: 1 + tape.pick(4) })
+        let slow = w.view("slow", Viewing { store_after: 1 + tape.pick(30) })
+        let mailer = w.post("mailer")
+        let all = [who[0], who[1], who[2], fast, slow, mailer, w.whole]
+        let wrong: Option<str> = .None
+        for _ in 0..if quiet { 0u64 } else { tape.pick(60) } {
+            match tape.pick(14) {
+                0 => { let _ = w.r.me().tell(all[tape.pick(7)], Bm.Fail); t.failures += 1 }
+                1 => if tape.pick(3) == 0 { w.r.advance(std.time.seconds(2)) } else { w.r.settle() }
+                2 | 3 | 4 | 5 | 6 => { for _ in 0..tape.pick(5) { let _ = w.r.turn(all[tape.pick(7)].id()) } }
+                7 => if tape.pick(3) == 0 { if (w.r.ask(who[tape.pick(3)], std.time.seconds(100), { move r: kvasir.actor.Reply<Bm> => Bm.Close(move r) })).is_ok() { t.forgotten += 1 } }
+                _ => { let _ = w.r.ask(who[tape.pick(3)], std.time.seconds(100), { move r: kvasir.actor.Reply<Bm> => Bm.Pay { cents: 1, reply: move r } }) }
+            }
+            let _ = w.heard()
+            // At every moment, a view is a true state of the past.
+            for v in [fast, slow] { if w.ledger(v).wrong != 0 && w.ledger(v).wrong != 99 { wrong = .Some("a view has a gap or a repetition") } }
+        }
+        if quiet {
+            w.r.settle()
+            for _ in 0..3 { w.r.advance(std.time.seconds(31)); w.r.settle() }
+            let s = w.shelf()
+            for v in [fast, slow] {
+                let l = w.ledger(v)
+                if !w.current(v) { wrong = .Some("a view does not catch up: ${w.r.picture()}") }
+                for i in 0..3u64 {
+                    let have: u64 = 0
+                    for r in s.read("account/$i", 0, 1_000_000) { if r.whole { have = match try std.json.decode<Purse>(r.body) { .Ok(p) => p.cents, .Err(_) => 0 } } else { have += 1 } }
+                    let seen: u64 = 0
+                    for x in l.shares { if x.name == "account/$i" { seen = x.cents } }
+                    if have != seen { wrong = .Some("account $i has $have, but the view says $seen") }
+                    t.payments += have
+                }
+            }
+        }
+        for x in w.sent(mailer) {
+            if sent.contains(x) { t.again += 1 } else { sent.push(x.clone()) }
+        }
+        let left = logged(w.shelf())
+        if left.len() > 0 && left[0] > 1 { t.removed += 1 }
+        for s in w.r.picture().states() { if s is .Book(b) { for (_, n) in b.behind() { t.behind += n } } }
+        shelf = w.crash()
+        if wrong is .Some(_) { return wrong }
+    }
+    // Nothing was left out: the numbers of each account go up by one, or begin again.
+    sent.sort_by { (a: (u64, str, u64), b: (u64, str, u64)) -> std.Ordering => a.0.cmp(b.0) }
+    for i in 0..3u64 {
+        let before: u64 = 0
+        for (_, name, n) in sent { if name == "account/$i" {
+            // An entry that says "forgotten" has the last number again.
+            if n != before + 1 && n != before && n != 1 { return .Some("account $i: $n was sent after $before") }
+            before = n
+        } }
+    }
+    .None
+}
+
+/// For `--seeds`.
+@timeout(ms: 60000)
+test "views: one course" (seed: u64, mut tape: std.Tape) {
+    let t = Sights {}
+    let wrong = log_course(mut tape, mut t)
+    assert wrong.unwrap_or("nothing in seed $seed") == "nothing in seed $seed"
+}
+
+/// The same for `--fuzz`, which only takes tests with fibers. The fork makes it one.
+@timeout(ms: 60000)
+test "views: one course, for fuzzing" (seed: u64, mut tape: std.Tape) {
+    let t = Sights {}
+    let wrong = provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        scope { let one = fork { () }; one.join_ok() }
+        log_course(mut tape, mut t)
+    }
+    assert wrong.unwrap_or("nothing in seed $seed") == "nothing in seed $seed"
+}
+
+@timeout(ms: 60000)
+test "views: random courses reach everything" {
+    let t = Sights {}
+    for seed in 0..300u64 {
+        let tape = std.tape.fresh(seed)
+        if log_course(mut tape, mut t) is .Some(x) { std.test.fail_msg("seed $seed: $x"); return }
+    }
+    if t.lives < 700 || t.payments < 4_000 || t.forgotten < 200 || t.removed < 100 || t.again < 50 || t.failures < 500 || t.behind < 1_000 { std.test.fail_msg("${t.lives} ${t.payments} ${t.forgotten} ${t.removed} ${t.again} ${t.failures} ${t.behind}") }
+}

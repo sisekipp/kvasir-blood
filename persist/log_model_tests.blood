@@ -1,0 +1,365 @@
+/// The log as a model: somebody who writes, a journal, a store and two views. The store can fail so
+/// that nobody knows what became of the batch, every part can fail, and the program or the machine
+/// can stop at any moment. Together with `journal_model_tests.blood` it covers the whole journal.
+namespace kvasir.persist
+
+/// What is stored for a view: its own record, and the events in its state in their order.
+@derive(Eq, Hash, Show) struct Snap { number: u8 = 0, place: u8 = 0, has: Vec<u8> = [] }
+/// A store. `log` also knows the records that were removed, which are those before `first`.
+@derive(Eq, Hash, Show) struct World { log: Vec<Vec<u8>> = [], first: u8 = 1, a: Snap = Snap {}, b: Snap = Snap {} }
+/// In the mailbox of the journal. `live` is false if nobody waits for the answer any more.
+@derive(Eq, Hash, Show) enum Slip { Write(u8), Load { who: u8, live: bool }, Save { who: u8, live: bool, snap: Snap }, Ask { who: u8, live: bool, from: u8, many: bool, waits: bool }, Mark }
+/// In the mailbox of a view.
+@derive(Eq, Hash, Show) enum Word { Page(Snap), Kept, Refused, News { all: Vec<Vec<u8>>, next: u8, end: bool }, Later, Missing }
+@derive(Eq, Hash, Show) struct Seer {
+    ready: bool = false,
+    now: Snap = Snap {},
+    since: u8 = 0,
+    /// It wants to store its state, and where it was when it wanted that.
+    wants: bool = false, then: u8 = 0,
+    /// What did not fit into the mailbox of the journal.
+    snap: Option<Snap> = .None,
+    /// The question about its own state, and the one about the log.
+    stores: bool = false, asks: bool = false,
+    end: bool = false, many: bool = false,
+    quiet: bool = false, timer: bool = false,
+    words: Vec<Word> = [],
+}
+@derive(Eq, Hash, Show) enum Item { Event(u8), State { who: u8, snap: Snap } }
+@derive(Eq, Hash, Show) struct Press {
+    a: Seer = Seer {}, b: Seer = Seer {},
+    open: bool = false, marked: u8 = 0,
+    mail: Vec<Slip> = [],
+    batch: Vec<Item> = [],
+    /// Who waits for the batch. 9 is the one who writes.
+    waits: Vec<(u8, bool)> = [],
+    held: Vec<(u8, bool)> = [],
+    /// How far the views are, as far as the journal knows.
+    places: Vec<u8> = [0, 0],
+    seen: World = World {}, safe: World = World {},
+    events: u8 = 0, harm: u8 = 0,
+}
+@derive(Copy, Eq, Hash, Show) enum Act {
+    Write,
+    /// A view handles what is in its mailbox, or its timer.
+    Hear(u8), Ring(u8),
+    /// A question that nobody will answer any more has reached its limit: about the own state, or
+    /// about the log. `Slow` is one that would still be answered.
+    MissState(u8), MissNews(u8), Slow(u8),
+    Fail(u8),
+    Run(End), Trip, Crash, Outage { keeps: bool },
+}
+@derive(Copy, Eq) enum Slur {
+    None,
+    /// Shows what is in the next batch, or what is in one that has failed.
+    Early, Hasty,
+    /// Lets somebody wait who has not read everything, or forgets that somebody waits.
+    Asleep, Forgets,
+    /// Removes what only one of them has read, or in a batch of its own.
+    Greedy, Apart,
+    /// Stores the present state with the place where it wanted to do that.
+    OldPlace,
+    /// Listens to an answer that it has given up.
+    Twice,
+    /// Nobody limits the time of a question for news.
+    NoLimit,
+}
+@derive(Copy) struct Paper {
+    views: u8 = 2, events: u8 = 2, harm: u8 = 2, store_after: u8 = 1, room: u64 = 9,
+    /// How many records a view gets at once, except for the first time.
+    bulk: u8 = 4,
+    /// Only courses that a rehearsal can follow.
+    strict: bool = false, slur: Slur = Slur.None, unchecked: bool = false,
+}
+
+fn World.snap(w: World, i: u8) -> Snap { if i == 0 { w.a.clone() } else { w.b.clone() } }
+fn World.next(w: World) -> u8 { w.log.len().to_u8() + 1 }
+/// All events before a record.
+fn World.until(w: World, place: u8) -> Vec<u8> { let out: Vec<u8> = []; for i: u8 in 1..place { for e in w.log[(i - 1).to_u64()] { out.push(e) } }; out }
+fn Press.seer(o: Press, i: u8) -> Seer { if i == 0 { o.a.clone() } else { o.b.clone() } }
+fn Press.put(mut o: Press, i: u8, move s: Seer) { if i == 0 { o.a = move s } else { o.b = move s } }
+fn press(m: Paper) -> Press { let o = Press {}; for i: u8 in 0..m.views { o = seer_flow(m, o, i) }; o }
+
+/// The end of every event of a view, as `View.flow`.
+fn seer_flow(m: Paper, o: Press, i: u8) -> Press {
+    let x = o.clone()
+    let s = x.seer(i)
+    let room = x.mail.len() < m.room
+    if !s.stores {
+        if s.ready && s.snap is .None && s.wants {
+            s.now.number += 1
+            s.snap = .Some(if m.slur == Slur.OldPlace { Snap { place: s.then, ..s.now.clone() } } else { s.now.clone() })
+            s.wants = false
+        }
+        let slip: Option<Slip> = if !s.ready { .Some(.Load { who: i, live: true }) } else if s.snap is .Some(k) { .Some(.Save { who: i, live: true, snap: k.clone() }) } else { .None }
+        if slip is .Some(l) { if room { x.mail.push(l.clone()); s.stores = true; s.snap = .None } else { s.timer = true } }
+    }
+    if s.ready && !s.asks {
+        if s.quiet { s.quiet = false; s.timer = true }
+        else if x.mail.len() < m.room { x.mail.push(.Ask { who: i, live: true, from: s.now.place, many: s.many, waits: s.end }); s.asks = true }
+        else { s.timer = true }
+    }
+    x.put(i, move s)
+    x
+}
+/// Nobody waits for the questions of this view any more, or only not for those about the log.
+fn drop_asks(mut x: Press, i: u8, all: bool) {
+    for k in 0..x.mail.len() {
+        x.mail[k] = match x.mail[k] {
+            .Load { who, live } => .Load { who, live: live && !(all && who == i) }
+            .Save { who, live, snap } => .Save { who, live: live && !(all && who == i), snap: snap.clone() }
+            .Ask { who, live, from, many, waits } => .Ask { who, live: live && who != i, from, many, waits }
+            .Write(e) => .Write(e)
+            .Mark => .Mark
+        }
+    }
+    for k in 0..x.held.len() { let (who, live) = x.held[k]; x.held[k] = (who, live && who != i) }
+    if all { for k in 0..x.waits.len() { let (who, live) = x.waits[k]; x.waits[k] = (who, live && who != i) } }
+}
+fn seer_reborn(m: Paper, o: Press, i: u8) -> Press { let x = o.clone(); drop_asks(mut x, i, true); x.put(i, Seer {}); seer_flow(m, x, i) }
+fn tell_seer(mut o: Press, who: u8, live: bool, w: Word) { if live && who < 2 { let s = o.seer(who); s.words.push(w.clone()); o.put(who, move s) } }
+
+/// Stores the next batch. False if the store has failed.
+fn print(m: Paper, mut o: Press, end: End) -> bool {
+    if o.waits.len() == 0 { return true }
+    let w = o.seen.clone()
+    // What all have read, but not the last record.
+    let to = w.next() - 1
+    let far = if m.slur == Slur.Greedy { std.num.max(o.places[0], o.places[1]) } else { std.num.min(o.places[0], o.places[1]) }
+    to = std.num.max(w.first, std.num.min(to, if m.views == 1 { o.places[0] } else { far }))
+    w.first = to
+    if m.slur == Slur.Apart { o.seen.first = to; o.safe.first = to }
+    let page: Vec<u8> = []
+    for b in o.batch { match b { .Event(e) => page.push(e), .State { who, snap } => if who == 0 { w.a = snap.clone() } else { w.b = snap.clone() } } }
+    let next = w.next()
+    if page.len() > 0 { w.log.push(page.clone()) }
+    if end != End.Lost { o.seen = w.clone() }
+    if end == End.Good { o.safe = move w }
+    let (waits, held) = (o.waits.clone(), o.held.clone())
+    o.waits.clear()
+    o.batch.clear()
+    for (who, live) in waits { tell_seer(mut o, who, live, if end == End.Good { .Kept } else { .Refused }) }
+    if end == End.Good || m.slur == Slur.Hasty {
+        if page.len() > 0 && m.slur != Slur.Forgets { o.held.clear(); for (who, live) in held { tell_seer(mut o, who, live, .News { all: [page.clone()], next: next + 1, end: true }) } }
+    } else { o.held.clear(); for (who, live) in held { tell_seer(mut o, who, live, .Later) } }
+    end == End.Good
+}
+fn press_down(o: Press) -> Press { Press { open: false, marked: 0, waits: [], batch: [], held: [], ..o.clone() } }
+
+/// One event of the journal. `None` if it stores nothing, but `end` is a failure.
+fn press_run(m: Paper, o: Press, end: End) -> Option<Press> {
+    let x = o.clone()
+    if !x.open {
+        if end == End.Good { x.safe = x.seen.clone(); x.open = true; x.places = [x.seen.a.place, x.seen.b.place] }
+        return .Some(x)
+    }
+    if x.mail.len() == 0 { return .None }
+    let slip = x.mail[0].clone()
+    let _ = try x.mail.remove(0)
+    let good = true
+    let stores = false
+    let item: Option<(Item, u8, bool)> = .None
+    match slip {
+        .Mark => {
+            let before = x.marked.to_u64()
+            x.marked = 0
+            if x.waits.len() > before && x.mail.len() < m.room { x.mail.push(.Mark); x.marked = x.waits.len().to_u8() }
+            else { stores = x.waits.len() > 0; good = print(m, mut x, end) }
+        }
+        .Load { who, live } => {
+            for b in x.batch { if b is .State { who: w, .. } && w == who { stores = true } }
+            if stores { good = print(m, mut x, end) }
+            tell_seer(mut x, who, live, if good { .Page(x.seen.snap(who)) } else { .Refused })
+        }
+        .Write(e) => item = .Some((.Event(e), 9, false))
+        .Save { who, live, snap } => { item = .Some((.State { who, snap: snap.clone() }, who, live)); x.places[who.to_u64()] = snap.place }
+        .Ask { who, live, from, many, waits } => {
+            let next = x.seen.next()
+            let at = std.num.max(from, 1)
+            if at < x.seen.first || at > next { tell_seer(mut x, who, live, .Missing) }
+            else if at < next && !(m.slur == Slur.Asleep && waits) {
+                let to = std.num.min(next, at + if many { m.bulk } else { 1 })
+                let all: Vec<Vec<u8>> = []
+                for k: u8 in at..to { all.push(x.seen.log[(k - 1).to_u64()].clone()) }
+                tell_seer(mut x, who, live, .News { all, next: to, end: to == next })
+            } else {
+                let page: Vec<u8> = []
+                if m.slur == Slur.Early { for b in x.batch { if b is .Event(e) { page.push(e) } } }
+                if page.len() > 0 { tell_seer(mut x, who, live, .News { all: [page], next: next + 1, end: true }) }
+                else if !waits { tell_seer(mut x, who, live, .News { all: [], next, end: true }) }
+                else {
+                    let known = false
+                    for k in 0..x.held.len() { if x.held[k].0 == who { x.held[k] = (who, live); known = true } }
+                    if !known { x.held.push((who, live)) }
+                }
+            }
+        }
+    }
+    if item is .Some(t) {
+        let (what, who, live) = t
+        x.batch.push(what.clone())
+        x.waits.push((who, live))
+        if x.marked == 0 { if x.mail.len() < m.room { x.mail.push(.Mark); x.marked = x.waits.len().to_u8() } else { stores = true; good = print(m, mut x, end) } }
+    }
+    if end != End.Good && !stores { return .None }
+    .Some(if good { x } else { press_down(x) })
+}
+
+/// Handles an answer, as `View.heard`.
+fn seer_hear(m: Paper, o: Press, i: u8) -> Press {
+    let x = o.clone()
+    let s = x.seer(i)
+    let w = s.words[0].clone()
+    let _ = try s.words.remove(0)
+    match w {
+        .Page(k) => { s.stores = false; s.ready = true; s.now = k.clone() }
+        .Kept => s.stores = false
+        .Refused => return seer_reborn(m, x, i)
+        .Later => { s.asks = false; s.quiet = true }
+        .Missing => { s.asks = false; s.now.place = 99 }
+        .News { all, next, end } => {
+            s.asks = false
+            s.end = end
+            for r in all { for e in r { s.now.has.push(e); s.since += 1 } }
+            if all.len() > 0 { s.many = true }
+            s.now.place = next
+            if s.since >= m.store_after { s.since = 0; s.wants = true; s.then = next }
+        }
+    }
+    x.put(i, move s)
+    seer_flow(m, x, i)
+}
+/// Whether a rehearsal can let the time pass until a question of view `i` ends, without anything else
+/// that would happen before. A question that waits for news ends after a second, all others later.
+fn alone(o: Press, i: u8, news: bool) -> bool {
+    let (s, t) = (o.seer(i), o.seer(1 - i))
+    if s.timer || t.timer || s.words.len() > 0 || t.words.len() > 0 { return false }
+    if news && s.end { return !(t.asks && t.end) }
+    !t.asks && !t.stores && !(if news { s.stores } else { s.asks })
+}
+/// Whether somebody will answer this question.
+fn alive(o: Press, i: u8, news: bool) -> bool {
+    for l in o.mail { match l { .Load { who, live } | .Save { who, live, .. } => if !news && who == i && live { return true }, .Ask { who, live, .. } => if news && who == i && live { return true }, _ => {} } }
+    for (who, live) in if news { o.held.clone() } else { o.waits.clone() } { if who == i && live { return true } }
+    for w in o.seer(i).words { if (w is .News { .. } || w is .Later || w is .Missing) == news { return true } }
+    false
+}
+
+impl verify.Named<Act> for Paper { fn action_name(_m: Self, a: Act) -> str { "$a" } }
+impl verify.Model<Press, Act> for Paper {
+    fn init(m: Self, mut out: Vec<Press>) { out.push(press(m)) }
+    fn actions(m: Self, o: Press, mut out: Vec<Act>) {
+        let all: Vec<Act> = [.Write, .Run(.Good), .Run(.Lost), .Run(.Unsure), .Trip, .Crash, .Outage { keeps: false }, .Outage { keeps: true }]
+        for i: u8 in 0..m.views { for a in [Act.Hear(i), .Ring(i), .MissState(i), .MissNews(i), .Slow(i), .Fail(i)] { all.push(a) } }
+        for a in all { if verify.Model.step(m, o, a) is .Some(_) { out.push(a) } }
+    }
+    fn step(m: Self, o: Press, a: Act) -> Option<Press> {
+        let harmed = Press { harm: o.harm + 1, ..o.clone() }
+        let harm = o.harm < m.harm
+        match a {
+            .Write => {
+                if o.events == m.events || o.mail.len() >= m.room { return .None }
+                let x = Press { events: o.events + 1, ..o.clone() }
+                x.mail.push(.Write(o.events))
+                .Some(x)
+            }
+            .Hear(i) => if o.seer(i).words.len() > 0 { .Some(seer_hear(m, o, i)) } else { .None }
+            .Ring(i) => { let s = o.seer(i); if !s.timer || (m.strict && (o.seer(1 - i).timer || s.words.len() > 0)) { return .None }; s.timer = false; let x = o.clone(); x.put(i, move s); .Some(seer_flow(m, x, i)) }
+            .MissState(i) => if !(m.strict && !alone(o, i, false)) && o.seer(i).stores && !alive(o, i, false) { .Some(seer_reborn(m, o, i)) } else { .None }
+            .MissNews(i) => {
+                let s = o.seer(i)
+                if !s.asks || alive(o, i, true) || m.slur == Slur.NoLimit || (m.strict && !alone(o, i, true)) { return .None }
+                s.asks = false
+                let x = o.clone()
+                x.put(i, move s)
+                .Some(seer_flow(m, x, i))
+            }
+            .Slow(i) => {
+                let s = o.seer(i)
+                for w in s.words { if w is .News { .. } || w is .Later { return .None } }
+                if !harm || !s.asks || !alive(o, i, true) || (m.strict && !alone(o, i, true)) { return .None }
+                s.asks = false
+                let x = harmed
+                x.put(i, move s)
+                if m.slur != Slur.Twice { drop_asks(mut x, i, false) }
+                .Some(seer_flow(m, x, i))
+            }
+            .Fail(i) => if harm && !(m.strict && (!o.seer(i).ready || o.seer(i).words.len() > 0)) { .Some(seer_reborn(m, harmed, i)) } else { .None }
+            .Run(end) => if end == End.Good { press_run(m, o, end) } else if harm { press_run(m, harmed, end) } else { .None }
+            .Trip => if harm && o.open && !(m.strict && o.mail.len() > 0) { .Some(press_down(harmed)) } else { .None }
+            .Crash => if harm { .Some(Press { seen: o.seen.clone(), safe: o.safe.clone(), events: o.events, harm: harmed.harm, ..press(m) }) } else { .None }
+            .Outage { keeps } => { let left = if keeps { o.seen.clone() } else { o.safe.clone() }; if harm { .Some(Press { seen: left.clone(), safe: left, events: o.events, harm: harmed.harm, ..press(m) }) } else { .None } }
+        }
+    }
+    fn check(m: Self, o: Press, mut broken: Vec<verify.FailureId>) {
+        if m.unchecked { return }
+        for w in [o.seen.clone(), o.safe.clone()] {
+            for i: u8 in 0..m.views {
+                let k = w.snap(i)
+                if k.place > w.next() || k.has != w.until(k.place) { flag(mut broken, "a_stored_state_is_not_that_of_its_place") }
+                if w.first > std.num.max(k.place, 1) { flag(mut broken, "something_is_removed_too_early") }
+            }
+            if w.first > std.num.max(w.next() - 1, 1) { flag(mut broken, "the_last_record_is_gone") }
+        }
+        for i: u8 in 0..m.views {
+            let s = o.seer(i)
+            if !s.ready { continue }
+            if s.now.place > o.safe.next() { flag(mut broken, "a_view_has_seen_what_is_not_safe"); continue }
+            if s.now.has != o.safe.until(s.now.place) { flag(mut broken, "a_gap_or_a_repetition") }
+            if !s.asks && !s.timer { flag(mut broken, "nobody_asks") }
+        }
+        if o.open { for (who, live) in o.held { if live && std.num.max(o.seer(who).now.place, 1) != o.seen.next() { flag(mut broken, "news_are_held_back") } } }
+        if o.held.len() > m.views.to_u64() { flag(mut broken, "too_many_questions") }
+    }
+}
+
+/// Whoever is behind catches up.
+@derive(Copy, Eq, Hash, Show) enum Wish { Behind(u8), Even(u8) }
+impl verify.Temporal<Press, Act, Wish, Fair> for Paper {
+    fn holds(_m: Self, w: Wish, o: Press) -> bool { match w { .Behind(i) => std.num.max(o.seer(i).now.place, 1) < o.seen.next(), .Even(i) => std.num.max(o.seer(i).now.place, 1) == o.seen.next() } }
+    fn law(_m: Self, a: Act) -> Option<Fair> {
+        match a { .Hear(i) => .Some(Fair { who: i }), .Ring(i) => .Some(Fair { who: 2 + i }), .MissState(i) => .Some(Fair { who: 4 + i }), .MissNews(i) => .Some(Fair { who: 6 + i }), .Run(.Good) => .Some(Fair { who: 8 }), _ => .None }
+    }
+    fn law_bit(_m: Self, l: Fair) -> u8 { l.who }
+    fn properties(m: Self, mut props: Vec<verify.Property<Wish>>, mut fair: Vec<verify.Fairness<Fair>>) {
+        for i: u8 in 0..m.views { props.push(.LeadsTo { trigger: .Behind(i), response: .Even(i) }) }
+        for i: u8 in 0..9 { fair.push(.Weak(Fair { who: i })) }
+    }
+}
+fn paper(m: Paper) -> verify.Spec<Paper, Press, Act, verify.Exact<Paper, Press>> { verify.spec<Paper, Press, Act>(m) }
+fn prove_log(m: Paper, at_least: u64) needs { std.test.Asserts } {
+    let sp = paper(m)
+    let space = sp.explore(.{ name: "log", max_states: .Some(600_000) })
+    if space.states_len() <= at_least { std.test.fail_msg("only ${space.states_len()}") }
+    sp.liveness(space, .{ name: "log" })
+}
+@timeout(ms: 60000)
+test "log model: one view, and everything can fail" { prove_log(Paper { views: 1, events: 3 }, 30_000) }
+@timeout(ms: 60000)
+test "log model: two views" {
+    // With two events and two failures it is proved as well, but that takes a minute.
+    prove_log(Paper { events: 1 }, 30_000)
+    prove_log(Paper { harm: 1 }, 30_000)
+}
+@timeout(ms: 60000)
+test "log model: a full mailbox" { prove_log(Paper { room: 1, harm: 1 }, 20_000) }
+@timeout(ms: 60000)
+test "log model: a state that is stored rarely" { prove_log(Paper { views: 1, events: 5, harm: 1, store_after: 2 }, 50_000) }
+
+fn slur(name: str, m: Paper) -> verify.BreakVerdict { verify.breaks(name, paper(m).try_explore(.{ name: "slur", max_states: .Some(400_000) }).verdict, .{}) }
+@timeout(ms: 60000)
+test "log model: planted mistakes are caught" {
+    let sp = paper(Paper { views: 1, harm: 1, events: 1, slur: .NoLimit })
+    let seen = sp.try_explore(.{ name: "stall" })
+    verify.assert_all_break([
+        slur("shows what is in the next batch", Paper { views: 1, slur: .Early }),
+        slur("shows a batch that has failed", Paper { views: 1, slur: .Hasty }),
+        slur("lets somebody wait who is behind", Paper { views: 1, slur: .Asleep }),
+        slur("forgets that somebody waits", Paper { views: 1, slur: .Forgets }),
+        slur("removes what only one has read", Paper { slur: .Greedy }),
+        slur("removes in a batch of its own", Paper { views: 1, slur: .Apart }),
+        slur("stores a state with an old place", Paper { views: 1, slur: .OldPlace, events: 6, harm: 0, store_after: 2, bulk: 1 }),
+        slur("listens to an answer that it has given up", Paper { views: 1, slur: .Twice }),
+        verify.breaks("a question without a limit", sp.try_liveness(seen.space, .{ name: "stall" }), .{}),
+    ])
+}

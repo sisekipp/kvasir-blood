@@ -5,7 +5,7 @@
   <img src="docs/assets/banner-light.svg" alt="Kvasir. Actors for the Blood language. One blood, many vessels." width="860">
 </picture>
 
-[Guide](actor/README.md) · [Streams](stream/README.md) · [Persistence](persist/README.md) · [Plan](#the-plan) · [How fast](#how-fast) · [Design](openspec/changes/archive/2026-12-29-actor-core/design.md) · [Working on it](#working-on-it)
+[Guide](actor/README.md) · [Streams](stream/README.md) · [Persistence](persist/README.md) · [Views](persist/README.md#the-events-of-all-actors) · [Plan](#the-plan) · [How fast](#how-fast) · [Design](openspec/changes/archive/2026-12-29-actor-core/design.md) · [Working on it](#working-on-it)
 
 </div>
 
@@ -31,6 +31,8 @@ Blood is good at: ownership, effects and structured concurrency.
   [How](stream/README.md).
 - **State that survives the end of the program.** An answer goes out when everything before it is safe on the disk. You choose where:
   files, SQLite, PostgreSQL or a store of your own. [How](persist/README.md).
+- **Views over all actors.** What is the sum of all accounts? An actor adds up the events of all others, and counts each one exactly
+  once, whatever crashes. [How](persist/README.md#the-events-of-all-actors).
 - **Failures are typed, and you decide what follows.** Stop the actor, go on, or start it again at once or after a delay. Its
   address and its waiting messages stay.
 - **Your actors can be checked in every order.** A test plays a small scene in all orders that are possible, and shows a
@@ -81,7 +83,7 @@ blood run kvasir.examples.account.main
 | **Óðrerir** | | |
 | [`streams`](openspec/changes/archive/2026-12-30-streams/proposal.md) | [Many elements from actor to actor](stream/README.md), at the pace of the slower one | Works |
 | [`persistence`](openspec/changes/archive/2026-12-30-persistence/proposal.md) | [State that survives the end of the program](persist/README.md), in files, SQLite, PostgreSQL or a store of your own | Works |
-| [`projections`](openspec/changes/projections/proposal.md) | Read the events of all actors in one order, and keep sums and lists of them | Planned |
+| [`projections`](openspec/changes/projections/proposal.md) | [Read the events of all actors in one order](persist/README.md#the-events-of-all-actors), and keep sums and lists of them | Works |
 | **Boðn** | Remoting, cluster, sharding | Later |
 
 ## How fast
@@ -110,27 +112,30 @@ of 1 µs for each element is done almost 4 times as fast.
 
 **Persistence.** A thousand actors that each wait until their event is safe store 470,000 events per second in files, 170,000 in
 PostgreSQL and 120,000 in SQLite. A recovery reads between one and four million events per second.
+If a view follows all of them, storing is 5 to 15% slower. The view knows of an event a few microseconds after it is safe.
 
 The designs of [the core](openspec/changes/archive/2026-12-29-actor-core/design.md), of
 [supervision](openspec/changes/archive/2026-12-29-supervision/design.md#9-performance), of
 [asking](openspec/changes/archive/2026-12-29-ask-pattern/design.md#9-performance), of
 [timers](openspec/changes/archive/2026-12-29-timers/design.md#9-performance), of
-[streams](openspec/changes/archive/2026-12-30-streams/design.md#10-performance) and of
-[persistence](openspec/changes/archive/2026-12-30-persistence/design.md#10-performance) have all numbers. [`bench`](bench/main.blood) and
+[streams](openspec/changes/archive/2026-12-30-streams/design.md#10-performance), of
+[persistence](openspec/changes/archive/2026-12-30-persistence/design.md#10-performance) and of
+[views](openspec/changes/projections/design.md#9-performance) have all numbers. [`bench`](bench/main.blood) and
 [`persist_bench`](persist_bench/main.blood) are the programs.
 
 ## How it is tested
 
-Blood's [`verify`](https://github.com/anomalyco/blood/tree/HEAD/pkg/verify) explores every reachable state of seven models,
-up to 819,592 of them: the life cycle, the scheduler, watching, asking, timers, streams and the journal. It checks the code against the first one in 82,085
-steps, and also against those of asking, timers, streams and the journal.
-It also plays 29 small scenes with real actors in every order, to check the promises above.
+Blood's [`verify`](https://github.com/anomalyco/blood/tree/HEAD/pkg/verify) explores every reachable state of eight models,
+up to 819,592 of them: the life cycle, the scheduler, watching, asking, timers, streams, the journal and its log. It checks the code against the first one in 82,085
+steps, and also against those of asking, timers, streams, the journal and its log.
+It also plays 33 small scenes with real actors in every order, to check the promises above.
 Calls from several threads at once have to fit some order. Random trees of actors run on many seeds, on real threads and under
 fuzzing. In the core this found four mistakes that ordinary tests had missed, and one more in asking. The testkit found one in
 restarts, and three more came to light in streams. They are described in the designs.
 
 The stores lose their power on a simulated disk thousands of times, at random operations, and programs with real files, SQLite and
-PostgreSQL are killed in the middle of their work, again and again. Everything they had called safe was there afterwards.
+PostgreSQL are killed in the middle of their work, again and again. Everything they had called safe was there afterwards, and
+a view had counted each event once.
 
 ## What it will not do
 
