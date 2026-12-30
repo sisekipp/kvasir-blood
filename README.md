@@ -73,8 +73,8 @@ blood run kvasir.examples.account.main
 | [`testkit`](openspec/changes/archive/2026-12-29-testkit/proposal.md) | [Tests that run your actors by hand, or in every order](actor/README.md#testing) | Works |
 | [`timers`](openspec/changes/archive/2026-12-29-timers/proposal.md) | [An actor can wake itself up](actor/README.md#timers), once or regularly | Works |
 | **Óðrerir** | | |
-| [`streams`](openspec/changes/streams/proposal.md) | [Many elements from actor to actor](stream/README.md), at the pace of the slower one | Works |
-| `persistence` | State that survives the end of the program | Later |
+| [`streams`](openspec/changes/archive/2026-12-30-streams/proposal.md) | [Many elements from actor to actor](stream/README.md), at the pace of the slower one | Works |
+| [`persistence`](openspec/changes/persistence/proposal.md) | State that survives the end of the program | Planned |
 | **Boðn** | Remoting, cluster, sharding | Later |
 
 ## How fast
@@ -105,7 +105,7 @@ The designs of [the core](openspec/changes/archive/2026-12-29-actor-core/design.
 [supervision](openspec/changes/archive/2026-12-29-supervision/design.md#9-performance), of
 [asking](openspec/changes/archive/2026-12-29-ask-pattern/design.md#9-performance), of
 [timers](openspec/changes/archive/2026-12-29-timers/design.md#9-performance) and of
-[streams](openspec/changes/streams/design.md#10-performance) have all numbers, and [`bench`](bench/main.blood) is the program.
+[streams](openspec/changes/archive/2026-12-30-streams/design.md#10-performance) have all numbers, and [`bench`](bench/main.blood) is the program.
 
 ## How it is tested
 
