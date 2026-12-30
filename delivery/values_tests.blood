@@ -127,3 +127,110 @@ test "arbitrary bytes, for fuzzing" (seed: u64, mut tape: std.Tape) {
     }
     if Receipt.read(b.view_of()) is .Some(r) { let w = std.bytes.Bytes.new(); r.write(mut w); assert w.view_of() == b.view_of() }
 }
+
+/// What `Post` sends to somebody who takes up to `most` messages at once.
+struct Tried { sizes: Vec<u64> = [], waits: Vec<Option<u64>> = [], end: Option<PostError> = .None }
+fn sent_to(most: u64) -> (Tried, Outbox<u32>) {
+    provide { kvasir.actor.RehearsalClock(1_000) } {
+        let o: Outbox<u32> = Outbox.new()
+        let p: Post<u32> = Post.new(1, "anna", .{ parcel: 16 })
+        while move p.step(o) is .Some(s) { o.note(move s) }
+        for i: u32 in 0..20 { o.put(i) }
+        p.safe(o.mark())
+        let t = Tried {}
+        for k: u64 in 1..4 {
+            let sizes: Vec<u64> = []
+            match p.send(k * LONGEST, o, { (move x: Parcel<u32>, _within: std.time.Duration) -> Result<kvasir.actor.AskId, Unsent> => { sizes.push(x.len()); .Err(if x.len() > most { .TooLarge } else { .Later }) } }) {
+                .Ok(w) => t.waits.push(w)
+                .Err(e) => t.end = .Some(e)
+            }
+            for x in sizes { t.sizes.push(x) }
+        }
+        (move t, move o)
+    }
+}
+test "a parcel that is too large is sent in parts, and a message that is too large is named" {
+    let (t, _) = sent_to(3)
+    // Only the first attempt has to find out what fits. The others wait longer each time.
+    assert t.sizes == [16u64, 8, 4, 2, 2, 2] && t.end is .None
+    assert t.waits == [Option<u64>.Some(SHORTEST), .Some(2 * SHORTEST), .Some(4 * SHORTEST)]
+    let (t, o) = sent_to(0)
+    assert t.sizes == [16u64, 8, 4, 2, 1] && t.end == .Some(PostError.TooLarge)
+    // Nothing is lost.
+    assert o.kept() == 20
+}
+
+/// Nothing happens at an end that has nothing to do.
+@budget(max_heap_allocs: 0)
+fn idle(mut p: Post<u32>, o: Outbox<u32>, mut d: Desk<u32, u64>, i: Inbox) -> bool needs { std.sys.Clock } {
+    let sent = p.send(5, o, { (move _x: Parcel<u32>, _w: std.time.Duration) -> Result<kvasir.actor.AskId, Unsent> => .Err(.Later) })
+    p.step(o) is .None && sent == .Ok(.None) && d.next(i) is .None && d.mark(i) == .Ok(.None) && d.next_receipt() is .None
+}
+test "memory: ends that have nothing to do use no heap, and a sender takes about 130 bytes" {
+    provide { kvasir.actor.RehearsalClock(1_000) } {
+        let before = std.perf.heap_bytes()
+        let o: Outbox<u32> = Outbox.new()
+        let p: Post<u32> = Post.new(1, "anna")
+        let d: Desk<u32, u64> = Desk.new()
+        let small = Inbox.new()
+        while move p.step(o) is .Some(s) { o.note(move s) }
+        assert idle(mut p, o, mut d, small)
+        let ends = std.perf.heap_bytes() - before
+        // Nothing on the heap.
+        assert ends == 0
+        assert std.mem.size_of<Post<u32>>() + std.mem.size_of<Outbox<u32>>() <= 384 && std.mem.size_of<Desk<u32, u64>>() + std.mem.size_of<Inbox>() <= 256
+        let all = Inbox.new()
+        let from = std.perf.heap_bytes()
+        for n: u64 in 0..1_000 { all.took(Ticket { from: "shop number $n", term: 1, number: 1, settled: 0 }) }
+        // With everything that the list has given back while it grew.
+        assert std.perf.heap_bytes() - from <= 140_000
+    }
+}
+
+fn one_from(name: str, first: u64, items: Vec<u32>) -> Parcel<u32> { Parcel { from: name.clone(), term: 1, base: 0, settled: 0, first, items: items.clone() } }
+test "a failure counts for one message of one sender" {
+    let i = Inbox.new()
+    let d: Desk<u32, u64> = Desk.new()
+    d.arrived(one_from("bob", 1, [7, 8]), 1)
+    for n: u64 in 0..3 {
+        // It always fails with the 7 of Bob.
+        let l = d.next(i)
+        assert l is .Some(x) && x.msg == 7 && x.failures == n
+        d = d.renewed()
+        while d.next_receipt() is .Some(_) {}
+        d.arrived(one_from("anna", 1 + n, [n.to_u32()]), 2)
+        let l = d.next(i)
+        assert l is .Some(x) && x.ticket.from == "anna" && x.failures == 0
+        if l is .Some(x) { i.took(x.ticket) }
+        d.arrived(one_from("bob", 1, [7, 8]), 1)
+    }
+    if d.next(i) is .Some(x) { assert x.failures == 3; i.refused(x.ticket, "no") }
+    assert d.next(i) is .Some(x) && x.msg == 8 && x.failures == 0
+}
+
+test "a receipt of an older term counts for nothing, and a refusal is reported once" {
+    let ids = questions()
+    provide { kvasir.actor.RehearsalClock(1_000) } {
+        let o: Outbox<u32> = Outbox.new()
+        let p: Post<u32> = Post.new(1, "anna", .{ parcel: 2 })
+        while move p.step(o) is .Some(s) { o.note(move s) }
+        for i: u32 in 0..8 { o.put(i) }
+        p.safe(o.mark())
+        let used: u64 = 0
+        let firsts: Vec<u64> = []
+        for _ in 0..3 {
+            let _ = p.send(5, o, { (move x: Parcel<u32>, _w: std.time.Duration) -> Result<kvasir.actor.AskId, Unsent> => { firsts.push(x.first); used += 1; .Ok(ids[used - 1]) } })
+            if used == 1 {
+                // From a receiver that has mixed something up.
+                assert p.heard(ids[0], Receipt { what: .Done { term: p.term - 1, upto: 2, refused: [] } })
+                assert p.step(o) is .None && o.kept() == 8
+            } else if used == 2 { assert p.heard(ids[1], Receipt { what: .Done { term: p.term, upto: 2, refused: [Refusal { number: 2, why: "no" }] } }) }
+            else {
+                // The receiver names the refusal until the sender has stored it.
+                assert p.heard(ids[2], Receipt { what: .Done { term: p.term, upto: 6, refused: [Refusal { number: 2, why: "no" }] } })
+                assert p.step(o) == .Some(Step { what: .Finished { upto: 6, refused: [Refusal { number: 2, why: "no" }] } })
+            }
+        }
+        assert firsts[0] == 1 && firsts[1] == 1 && firsts[2] == 3
+    }
+}
