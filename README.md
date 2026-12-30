@@ -5,7 +5,7 @@
   <img src="docs/assets/banner-light.svg" alt="Kvasir. Actors for the Blood language. One blood, many vessels." width="860">
 </picture>
 
-[Guide](actor/README.md) · [Plan](#the-plan) · [How fast](#how-fast) · [Design](openspec/changes/archive/2026-12-29-actor-core/design.md) · [Working on it](#working-on-it)
+[Guide](actor/README.md) · [Streams](stream/README.md) · [Plan](#the-plan) · [How fast](#how-fast) · [Design](openspec/changes/archive/2026-12-29-actor-core/design.md) · [Working on it](#working-on-it)
 
 </div>
 
@@ -27,6 +27,8 @@ Blood is good at: ownership, effects and structured concurrency.
 - **Actors can own things.** A connection or an open file can be part of an actor or a message, and Blood's compiler refuses
   a program that forgets to release it.
 - **No actor is left behind.** A system returns when its last actor has stopped, and children always stop before their parent.
+- **Streams at the pace of the slower one.** Millions of elements go from actor to actor without filling a mailbox.
+  [How](stream/README.md).
 - **Failures are typed, and you decide what follows.** Stop the actor, go on, or start it again at once or after a delay. Its
   address and its waiting messages stay.
 - **Your actors can be checked in every order.** A test plays a small scene in all orders that are possible, and shows a
@@ -75,7 +77,7 @@ blood run kvasir.examples.account.main
 | [`testkit`](openspec/changes/archive/2026-12-29-testkit/proposal.md) | [Tests that run your actors by hand, or in every order](actor/README.md#testing) | Works |
 | [`timers`](openspec/changes/archive/2026-12-29-timers/proposal.md) | [An actor can wake itself up](actor/README.md#timers), once or regularly | Works |
 | **Óðrerir** | | |
-| [`streams`](openspec/changes/streams/proposal.md) | Many elements from actor to actor, at the pace of the slower one | Planned |
+| [`streams`](openspec/changes/streams/proposal.md) | [Many elements from actor to actor](stream/README.md), at the pace of the slower one | Works |
 | `persistence` | State that survives the end of the program | Later |
 | **Boðn** | Remoting, cluster, sharding | Later |
 
@@ -99,20 +101,25 @@ second. More workers make that slower, not faster, because all deadlines share o
 **Restarts.** One worker manages 2.7 million restarts per second. When 100,000 delays end at the same moment, all of these actors
 are running again after about 0.2 seconds. Supervision costs nothing measurable as long as nobody fails.
 
+**Streams.** About 130 million elements per second go through a chain of three actors with one worker, and 300 to 370
+million through eight chains with four. A single chain that does almost nothing is slower with more workers. Shared among four consumers, work
+of 1 µs for each element is done almost 4 times as fast.
+
 The designs of [the core](openspec/changes/archive/2026-12-29-actor-core/design.md), of
 [supervision](openspec/changes/archive/2026-12-29-supervision/design.md#9-performance), of
-[asking](openspec/changes/archive/2026-12-29-ask-pattern/design.md#9-performance) and of
-[timers](openspec/changes/archive/2026-12-29-timers/design.md#9-performance) have all numbers, and [`bench`](bench/main.blood) is the program.
+[asking](openspec/changes/archive/2026-12-29-ask-pattern/design.md#9-performance), of
+[timers](openspec/changes/archive/2026-12-29-timers/design.md#9-performance) and of
+[streams](openspec/changes/streams/design.md#10-performance) have all numbers, and [`bench`](bench/main.blood) is the program.
 
 ## How it is tested
 
-Blood's [`verify`](https://github.com/anomalyco/blood/tree/HEAD/pkg/verify) explores every reachable state of five models,
-up to 403,187 of them: the life cycle, the scheduler, watching, asking and timers. It checks the code against the first one in 82,085
-steps, and also against those of asking and timers.
-It also plays twelve small scenes with real actors in every order, to check the promises above.
+Blood's [`verify`](https://github.com/anomalyco/blood/tree/HEAD/pkg/verify) explores every reachable state of six models,
+up to 819,592 of them: the life cycle, the scheduler, watching, asking, timers and streams. It checks the code against the first one in 82,085
+steps, and also against those of asking, timers and streams.
+It also plays 22 small scenes with real actors in every order, to check the promises above.
 Calls from several threads at once have to fit some order. Random trees of actors run on many seeds, on real threads and under
 fuzzing. In the core this found four mistakes that ordinary tests had missed, and one more in asking. The testkit found one in
-restarts. They are described in the designs.
+restarts, and three more came to light in streams. They are described in the designs.
 
 ## What it will not do
 

@@ -1,0 +1,88 @@
+/// Small scenes with real actors, in every order in which they can happen.
+namespace kvasir.stream
+
+@derive(Copy, Eq) enum Sight { Line, Tight, Shared, ConsumerFails, ProducerFails, Breaks, Leaves, Chain, Endless, EndlessShared }
+@derive(Copy) struct Play { of: Sight }
+
+impl kvasir.testkit.Scene<Stations, Station, Msg, u16> for Play {
+    fn app(_s: Self) -> Stations { Stations {} }
+    fn config(s: Self) -> kvasir.actor.Config { // The time since a failure is part of a picture, as long as it counts.
+        kvasir.actor.Config { calm: std.time.millis(1), max_actors: 4, mailbox: kvasir.actor.MailboxSize(match s.of { .Line | .Chain | .Endless | .EndlessShared => 2, _ => 1 }) } }
+    fn begin(s: Self, r: kvasir.actor.Rehearsal<Stations, Station, Msg, u16>) {
+        let made = match s.of {
+            .Shared => Station { outs: [Outlet.new(OUT, 1, 2)], ..maker(3, 1) }
+            .ProducerFails => Station { trap: 1, ..maker(3, 1) }
+            .ConsumerFails => maker(3, 2)
+            .Breaks => Station { trap: 1, how: FATAL, ..maker(5, 1) }
+            .Endless => Station { turn: 2, ..maker(1, 2) }
+            .Leaves => Station { turn: 2, ..maker(1, 1) }
+            .EndlessShared => Station { turn: 2, outs: [Outlet.new(OUT, 1, 2)], ..maker(1, 1) }
+            .Chain => maker(2, 1)
+            _ => maker(3, 1)
+        }
+        let a: kvasir.actor.Ref<Msg> = r.start(made)
+        match s.of {
+            .Chain => { let b: kvasir.actor.Ref<Msg> = r.start(passer(a, 1, 1)); let _: kvasir.actor.Ref<Msg> = r.start(taker([b], 1)) }
+            .Shared => for _ in 0..2 { let _: kvasir.actor.Ref<Msg> = r.start(taker([a], 1)) }
+            .EndlessShared => for _ in 0..2 { let _: kvasir.actor.Ref<Msg> = r.start(Station { silent: true, ..taker([a], 1) }) }
+            .Endless => { let _: kvasir.actor.Ref<Msg> = r.start(Station { silent: true, ..taker([a], 2) }) }
+            .ConsumerFails => { let _: kvasir.actor.Ref<Msg> = r.start(Station { trap: 0, ..taker([a], 2) }) }
+            .Leaves => { let _: kvasir.actor.Ref<Msg> = r.start(Station { enough: 2, ..taker([a], 2) }) }
+            _ => { let _: kvasir.actor.Ref<Msg> = r.start(taker([a], 2)) }
+        }
+    }
+    fn check(s: Self, now: kvasir.actor.Picture<Station, Msg, u16>, mut broken: Vec<str>) {
+        let all = now.states()
+        let got: Vec<u16> = []
+        for x in all {
+            for i in x.ins { if i.waiting() + i.empty.len() + i.out > i.window { broken.push("too much is on its way") } }
+            for i in 1..x.got.len() { if x.got[i] <= x.got[i - 1] && s.of != Sight.Leaves { broken.push("not in order") } }
+            for e in x.got { got.push(e) }
+        }
+        if !now.settled() { return }
+        let want: Vec<u16> = match s.of { .ConsumerFails => [1, 2], .Endless | .EndlessShared => [], .Leaves => [0, 1], .Chain => [0, 1], _ => [0, 1, 2] }
+        got.sort()
+        if s.of == Sight.Breaks {
+            // Whatever was sent before the failure, and nothing else.
+            if got.len() == 0 || got.len() > 2 || got != count(got.len().to_u16()) { broken.push("something else arrived") }
+        } else if got != want { broken.push("not everything arrived") }
+        for x in all {
+            if x.outs.len() > 0 { broken.push("a producer is left") }
+            for f in x.ends_in { if f != (match s.of { .Breaks => Flow.Lost, .Leaves => Flow.Cancelled, _ => Flow.Done }) { broken.push("it does not know the end") } }
+        }
+    }
+}
+fn show(of: Sight) -> kvasir.testkit.Findings<Play, Stations, Station, Msg, u16> needs { std.test.Asserts } {
+    let f = kvasir.testkit.every_order<Play, Stations, Station, Msg, u16>(Play { of }, .{ name: "streams" })
+    f.assert_proved()
+    f
+}
+/// In some situation, one of the actors is like this.
+fn sees(f: kvasir.testkit.Findings<Play, Stations, Station, Msg, u16>, like: (Station) -> bool) -> bool { f.reaches({ now => now.states().any({ x => like(x) }) }) }
+
+test "every order: a producer and a consumer" { assert show(.Line).situations() > 50 }
+test "every order: with mailboxes for one message" {
+    let f = show(.Tight)
+    assert f.situations() > 100 && sees(f, { x => x.outs.any({ o => o.turns.len() > 0 && o.waiting() > 0 }) }) && sees(f, { x => x.ins.any({ i => i.empty.len() > 0 }) })
+}
+@timeout(ms: 60000)
+test "every order: two consumers" { assert show(.Shared).situations() > 10_000 }
+test "every order: the consumer is started again" {
+    let f = show(.ConsumerFails)
+    // Also with an element that waits in its inlet or its mailbox.
+    assert f.situations() > 200 && sees(f, { x => x.trap == ALL && x.ins.any({ i => i.waiting() > 0 }) })
+}
+test "every order: the producer is started again" {
+    let f = show(.ProducerFails)
+    // It fails with an element that it could not send.
+    assert f.situations() > 100 && sees(f, { x => x.trap == ALL && x.next == 2 && x.outs.any({ o => o.waiting() > 0 }) })
+}
+test "every order: a broken stream" {
+    let f = show(.Breaks)
+    // Sometimes the last batch cannot be sent any more.
+    assert f.situations() > 50 && sees(f, { x => x.ends_in == [Flow.Lost] && x.got == [0] }) && sees(f, { x => x.ends_in == [Flow.Lost] && x.got == [0, 1] })
+}
+test "every order: a consumer leaves" { assert show(.Leaves).situations() > 50 }
+test "every order: a chain" { assert show(.Chain).situations() > 1000 }
+test "every order: a stream without an end" { assert show(.Endless).situations() < 50 }
+test "every order: two consumers without an end" { assert show(.EndlessShared).situations() < 500 }

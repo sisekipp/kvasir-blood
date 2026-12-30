@@ -1,0 +1,600 @@
+/// The rules of streams one by one, with real actors in a rehearsal.
+namespace kvasir.stream
+
+struct Stage { r: kvasir.actor.Rehearsal<Stations, Station, Msg, u16> }
+fn stage(mailbox: u64) -> Stage { Stage { r: kvasir.actor.Rehearsal.open<Stations, Station, Msg, u16>(Stations {}, .{ max_actors: 8, mailbox: kvasir.actor.MailboxSize(mailbox) }) } }
+fn Stage.start(g: Stage, move s: Station) -> kvasir.actor.Ref<Msg> { g.r.start(move s) }
+fn Stage.close(move g: Stage) { let Stage { r } = move g; r.close() }
+fn Stage.state(g: Stage, a: kvasir.actor.Ref<Msg>) -> Option<Station> { if g.r.picture().of(a.id()) is .Some(seat) { if seat.state is .Some(s) { return .Some(s.clone()) } }; .None }
+fn Stage.got(g: Stage, a: kvasir.actor.Ref<Msg>) -> Vec<u16> { match g.state(a) { .Some(s) => s.got.clone(), .None => [] } }
+/// How the inlets of this actor are.
+fn Stage.flows(g: Stage, a: kvasir.actor.Ref<Msg>) -> Vec<Flow> { match g.state(a) { .Some(s) => s.ends_in.clone(), .None => [] } }
+fn Stage.lives(g: Stage, a: kvasir.actor.Ref<Msg>) -> bool { g.state(a) is .Some(_) }
+/// How many elements wait in its inlets, and how many in its outlet.
+fn Stage.waits(g: Stage, a: kvasir.actor.Ref<Msg>) -> (u64, u64) {
+    let n: (u64, u64) = (0, 0)
+    if g.state(a) is .Some(s) { for i in s.ins { n.0 += i.waiting() }; for o in s.outs { n.1 += o.waiting() } }
+    n
+}
+/// Tells the actor, and lets everything happen that follows.
+fn Stage.say(g: Stage, a: kvasir.actor.Ref<Msg>, o: Order) { let _ = g.r.me().tell(a, Msg.Do(o)); g.r.settle() }
+/// Only puts it into the mailbox.
+fn Stage.post(g: Stage, a: kvasir.actor.Ref<Msg>, o: Order) -> bool { g.r.me().tell(a, Msg.Do(o)) is .Ok(_) }
+fn Stage.pass(g: Stage, ms: i64) { g.r.advance(std.time.millis(ms)) }
+fn Stage.turn(g: Stage, a: kvasir.actor.Ref<Msg>, n: u64) { for _ in 0..n { let _ = g.r.turn(a.id()) } }
+fn count(n: u16) -> Vec<u16> { let v: Vec<u16> = []; for i: u16 in 0..n { v.push(i) }; v }
+fn slow(move s: Station) -> Station { Station { may: 0, ..s } }
+
+test "stream: the consumer sets the pace" {
+    let g = stage(16)
+    let a = g.start(maker(1000, 4))
+    let b = g.start(slow(taker([a], 2)))
+    g.r.settle()
+    assert g.waits(b) == (8, 0) && g.waits(a) == (0, 0)
+    // Two batches on their way, and one that waits for room. More cannot be added.
+    g.say(a, .Noise)
+    g.say(a, .Noise)
+    assert g.waits(b) == (8, 0) && g.waits(a) == (0, 4)
+    // Three of four do not make room yet.
+    g.say(b, .Take(3))
+    assert g.waits(b) == (5, 0) && g.waits(a) == (0, 4)
+    g.say(b, .Take(1))
+    assert g.waits(b) == (8, 0) && g.waits(a) == (0, 0)
+    assert g.got(b) == count(4)
+    g.close()
+}
+test "stream: without room an element comes back" {
+    let o: Outlet<u16> = Outlet.new(OUT, 2)
+    assert o.room() == 2 && o.push(1) == .Ok(()) && o.push(2) == .Ok(())
+    let before = o.clone()
+    assert o.room() == 0 && o.push(3) == .Err(3) && o == before
+    let p: Outlet<u16> = Outlet.new(OUT, 2)
+    p.end()
+    assert p.room() == 0 && p.push(1) == .Err(1)
+}
+test "stream: a single element does not wait" {
+    let g = stage(16)
+    let a = g.start(Station { ends: false, ..maker(0, 256) })
+    let b = g.start(taker([a], 2))
+    g.r.settle()
+    g.say(a, .Make(1))
+    assert g.got(b) == [0] && g.r.now() == 0
+    g.close()
+}
+test "stream: batches fill up while there is no room" {
+    let g = stage(16)
+    let a = g.start(Station { ends: false, ..maker(0, 256) })
+    let b = g.start(slow(taker([a], 1)))
+    g.r.settle()
+    for _ in 0..5 { g.say(a, .Make(1)) }
+    assert g.waits(b) == (1, 0) && g.waits(a) == (0, 4)
+    g.say(b, .Take(1))
+    assert g.waits(b) == (4, 0) && g.waits(a) == (0, 0)
+    g.close()
+}
+test "stream: complete" {
+    let g = stage(16)
+    let a = g.start(maker(3, 2))
+    let b = g.start(taker([a], 2))
+    g.r.settle()
+    assert g.got(b) == count(3) && g.flows(b) == [Flow.Done] && !g.lives(a)
+    // Nothing follows when the end of the producer is told.
+    g.pass(1000)
+    assert g.flows(b) == [Flow.Done]
+    g.close()
+}
+test "stream: complete only when the last element was taken" {
+    let g = stage(16)
+    let a = g.start(maker(3, 4))
+    let b = g.start(slow(taker([a], 2)))
+    g.r.settle()
+    g.say(b, .Take(2))
+    assert g.flows(b) == [Flow.Open] && !g.lives(a)
+    g.say(b, .Take(1))
+    assert g.flows(b) == [Flow.Done] && g.got(b) == count(3)
+    g.close()
+}
+test "stream: without elements" {
+    let g = stage(16)
+    // The producer has ended the stream before anybody asked, and waits for its consumer.
+    let a = g.start(maker(0, 4))
+    g.r.settle()
+    assert g.lives(a)
+    let b = g.start(taker([a], 2))
+    g.r.settle()
+    assert g.flows(b) == [Flow.Done] && !g.lives(a)
+    g.close()
+}
+test "stream: broken, after everything that was sent" {
+    let g = stage(16)
+    let a = g.start(Station { ends: false, ..maker(2, 1) })
+    let b = g.start(slow(taker([a], 2)))
+    g.turn(b, 1)
+    g.turn(a, 3)
+    // Two batches wait in the mailbox when the producer fails.
+    assert g.post(a, .Fail(FATAL))
+    g.turn(a, 5)
+    assert !g.lives(a)
+    g.r.settle()
+    assert g.flows(b) == [Flow.Open] && g.waits(b) == (2, 0)
+    g.say(b, .Take(5))
+    assert g.got(b) == count(2) && g.flows(b) == [Flow.Lost]
+    g.close()
+}
+test "stream: broken while nothing is going on" {
+    let g = stage(16)
+    let a = g.start(Station { ends: false, ..maker(0, 1) })
+    let b = g.start(taker([a], 2))
+    g.r.settle()
+    assert g.flows(b) == [Flow.Open]
+    g.say(a, .Fail(FATAL))
+    assert g.flows(b) == [Flow.Lost]
+    // It begins when the producer has already ended.
+    let c = g.start(taker([a], 2))
+    g.r.settle()
+    assert g.flows(c) == [Flow.Lost]
+    g.close()
+}
+test "stream: broken with a full mailbox" {
+    let g = stage(1)
+    let a = g.start(Station { ends: false, ..maker(0, 1) })
+    let b = g.start(taker([a], 1))
+    g.r.settle()
+    let _ = g.post(a, .Fail(FATAL))
+    g.turn(a, 3)
+    // The news goes first. Then there is no place for the mark.
+    assert g.post(b, .Noise)
+    g.turn(b, 1)
+    assert g.state(b) is .Some(s) && s.ins[0].mark
+    g.r.settle()
+    assert g.flows(b) == [Flow.Lost]
+    g.close()
+}
+test "stream: the consumer leaves" {
+    let g = stage(16)
+    let a = g.start(Station { turn: 7, ..maker(1, 4) })
+    let b = g.start(Station { enough: 10, ..taker([a], 2) })
+    g.r.settle()
+    assert g.got(b) == [0, 1, 2, 3, 4, 5, 6, 0, 1, 2] && g.flows(b) == [Flow.Cancelled] && !g.lives(a)
+    g.close()
+}
+test "stream: what arrives after leaving is dropped" {
+    let g = stage(16)
+    let a = g.start(maker(100, 1))
+    let b = g.start(slow(taker([a], 2)))
+    g.turn(b, 1)
+    g.turn(a, 1)
+    // The baskets are on their way when it leaves.
+    assert g.post(b, .Leave)
+    g.turn(b, 1)
+    g.r.settle()
+    g.say(b, .Take(50))
+    assert g.got(b).len() == 0 && g.flows(b) == [Flow.Cancelled] && g.waits(b) == (0, 0) && !g.lives(a)
+    g.close()
+}
+test "stream: leaving with a full mailbox" {
+    let g = stage(1)
+    let a = g.start(Station { ends: false, ..maker(0, 1) })
+    let b = g.start(taker([a], 1))
+    g.r.settle()
+    assert g.post(a, .Noise) && g.post(b, .Leave)
+    g.turn(b, 1)
+    g.turn(a, 1)
+    assert g.lives(a)
+    g.pass(1)
+    assert !g.lives(a)
+    g.close()
+}
+test "stream: the consumer has ended" {
+    let g = stage(16)
+    let a = g.start(Station { ends: false, ..maker(0, 1) })
+    let b = g.start(taker([a], 2))
+    g.r.settle()
+    assert g.lives(a)
+    g.say(b, .Fail(FATAL))
+    assert !g.lives(a)
+    g.close()
+}
+test "stream: full mailboxes" {
+    // Strangers take the only place, again and again.
+    for w: u64 in 1..4 { for size: u64 in 1..4 {
+        let g = stage(1)
+        let a = g.start(maker(9, size))
+        let b = g.start(taker([a], w))
+        for _ in 0..200 {
+            let _ = g.post(a, .Noise)
+            let _ = g.post(b, .Noise)
+            for x in g.r.ready() { let _ = g.r.turn(x) }
+            let _ = g.r.tick()
+        }
+        g.pass(100)
+        assert g.got(b) == count(9) && g.flows(b) == [Flow.Done] && !g.lives(a)
+        g.close()
+    } }
+}
+test "stream: a batch that comes back is sent again, with what was added since" {
+    let g = stage(1)
+    let a = g.start(Station { ends: false, ..maker(0, 3) })
+    let b = g.start(taker([a], 1))
+    g.r.settle()
+    assert g.post(b, .Noise) && g.post(a, .Make(1))
+    g.turn(a, 1)
+    assert g.waits(a) == (0, 1) && g.r.picture().waits()
+    assert g.post(a, .Make(1))
+    g.turn(a, 1)
+    assert g.waits(a) == (0, 2)
+    g.r.settle()
+    g.pass(1)
+    assert g.got(b) == count(2) && g.waits(a) == (0, 0)
+    // At rest there is no timer.
+    g.pass(1)
+    assert !g.r.picture().waits()
+    g.close()
+}
+test "stream: at rest nothing happens" {
+    let g = stage(16)
+    let a = g.start(Station { ends: false, ..maker(5, 2) })
+    let b = g.start(taker([a], 2))
+    g.r.settle()
+    let (x, y) = (g.state(a), g.state(b))
+    assert g.r.picture().settled()
+    g.pass(3_600_000)
+    assert g.state(a) == x && g.state(b) == y
+    g.close()
+}
+test "stream: the consumer is started again" {
+    let g = stage(16)
+    let a = g.start(maker(4, 4))
+    let b = g.start(Station { trap: 1, how: 5, ..taker([a], 1) })
+    g.r.settle()
+    // The others have waited in its inlet.
+    assert g.got(b) == [0] && g.waits(b) == (2, 0)
+    g.pass(5)
+    assert g.got(b) == [0, 2, 3] && g.flows(b) == [Flow.Done]
+    g.close()
+}
+test "stream: the consumer is started again with batches in its mailbox" {
+    let g = stage(16)
+    let a = g.start(maker(40, 1))
+    let b = g.start(Station { trap: 3, how: 5, ..taker([a], 3) })
+    g.r.settle()
+    g.pass(5)
+    let want = count(40)
+    want.retain { x => x != 3 }
+    assert g.got(b) == want && g.flows(b) == [Flow.Done]
+    g.close()
+}
+test "stream: the producer is started again" {
+    let g = stage(16)
+    let a = g.start(maker(9, 4))
+    let b = g.start(slow(taker([a], 1)))
+    g.r.settle()
+    g.say(a, .Noise)
+    assert g.waits(a) == (0, 4)
+    g.say(a, .Fail(5))
+    // The basket arrives while it waits for its restart.
+    g.say(b, .Take(100))
+    assert g.got(b) == count(4)
+    g.pass(5)
+    assert g.got(b) == count(9) && g.flows(b) == [Flow.Done]
+    g.close()
+}
+test "stream: a restart does not forget what has to be tried again" {
+    let g = stage(1)
+    let a = g.start(Station { ends: false, ..maker(0, 3) })
+    let b = g.start(taker([a], 1))
+    g.r.settle()
+    assert g.post(b, .Noise) && g.post(a, .Make(1))
+    g.turn(a, 1)
+    // The timer of the producer ends with its state.
+    assert g.post(a, .Fail(0))
+    g.r.settle()
+    g.pass(0)
+    assert g.got(b) == [0]
+    // The same for the consumer: it cannot give its basket back.
+    assert g.post(a, .Make(1))
+    g.turn(a, 1)
+    assert g.post(a, .Noise)
+    g.turn(b, 1)
+    assert g.got(b) == [0, 1] && g.state(b) is .Some(s) && s.ins[0].empty.len() == 1
+    assert g.post(b, .Fail(0))
+    g.r.settle()
+    g.pass(0)
+    g.say(a, .Make(1))
+    assert g.got(b) == count(3)
+    g.close()
+}
+test "stream: after a restart both sides still learn of an end" {
+    let g = stage(16)
+    let a = g.start(Station { ends: false, ..maker(0, 3) })
+    let b = g.start(taker([a], 1))
+    g.r.settle()
+    g.say(b, .Fail(0))
+    g.pass(0)
+    g.say(a, .Fail(FATAL))
+    assert g.flows(b) == [Flow.Lost]
+    let c = g.start(Station { ends: false, ..maker(0, 3) })
+    let d = g.start(taker([c], 1))
+    g.r.settle()
+    g.say(c, .Fail(0))
+    g.pass(0)
+    g.say(d, .Halt)
+    assert !g.lives(c)
+    // The producer ends while the consumer waits for its restart.
+    let e = g.start(Station { ends: false, ..maker(0, 3) })
+    let f = g.start(taker([e], 1))
+    g.r.settle()
+    g.say(f, .Fail(5))
+    g.say(e, .Halt)
+    g.pass(5)
+    assert g.flows(f) == [Flow.Lost]
+    g.close()
+}
+test "stream: a new inlet in the place of the old one" {
+    let g = stage(16)
+    let a = g.start(maker(1000, 2))
+    let b = g.start(Station { anew: true, may: 5, ..taker([a], 3) })
+    g.r.settle()
+    // What waited in the old one is gone. The limit still holds, and the stream goes on.
+    g.say(b, .Fail(0))
+    g.pass(0)
+    for _ in 0..20 { g.say(b, .Take(3)); assert g.waits(b).0 <= 6 }
+    g.say(b, .Take(2000))
+    assert g.flows(b) == [Flow.Done] && g.got(b).len() > 980
+    let v = g.got(b)
+    for i in 1..v.len() { assert v[i - 1] < v[i] }
+    g.close()
+}
+test "stream: a new inlet gets what the old one had asked for, and then the limit holds again" {
+    let g = stage(16)
+    let a = g.start(maker(1000, 2))
+    let b = g.start(Station { anew: true, may: 0, ..taker([a], 3) })
+    g.turn(b, 1)
+    let _ = g.post(b, .Fail(0))
+    g.turn(a, 4)
+    g.r.settle()
+    g.pass(0)
+    assert g.waits(b).0 > 6
+    g.say(b, .Take(12))
+    for _ in 0..20 { g.say(b, .Take(3)); assert g.waits(b).0 <= 6 }
+    g.say(b, .Take(2000))
+    assert g.got(b) == count(1000) && g.flows(b) == [Flow.Done]
+    g.close()
+}
+test "stream: a new inlet is told again that there is no more" {
+    let g = stage(16)
+    let a = g.start(Station { outs: [Outlet.new(OUT, 2, 2)], ..maker(3, 2) })
+    let b = g.start(Station { anew: true, ..taker([a], 2) })
+    g.r.settle()
+    assert g.flows(b) == [Flow.Done] && g.lives(a)
+    g.say(b, .Fail(0))
+    g.pass(0)
+    assert g.flows(b) == [Flow.Done] && g.got(b) == count(3)
+    g.close()
+}
+test "stream: a mailbox needs a place for each end of a stream" {
+    let g = stage(1)
+    let a = g.start(maker(9, 1))
+    let b = g.start(passer(a, 2, 1))
+    let c = g.start(slow(taker([b], 1)))
+    for _ in 0..20 { g.pass(1) }
+    // It takes one out of its inlet, and cannot send the basket back.
+    let _ = g.post(c, .Take(1))
+    g.turn(c, 1)
+    assert g.post(a, .Noise)
+    g.turn(b, 1)
+    assert g.post(b, .Noise)
+    g.turn(b, 1)
+    g.turn(c, 1)
+    // Then it cannot send a batch as well. But there is only one timer, so the actor learns of it.
+    assert g.lives(b) && g.post(c, .Take(1))
+    g.turn(c, 1)
+    assert g.post(c, .Noise)
+    g.turn(b, 1)
+    g.r.settle()
+    assert !g.lives(b)
+    g.close()
+}
+test "stream: a batch belongs to one producer and one inlet" {
+    let g = stage(16)
+    let a = g.start(maker(0, 1))
+    let b = g.start(maker(0, 1))
+    let i: Inlet<u16> = Inlet.new(IN, a.narrow(), 1)
+    assert i.arrived(Batch { from: b.id(), key: IN, cargo: .Items([1]) }).is_err() && i.arrived(Batch { from: a.id(), key: OUT, cargo: .Items([1]) }).is_err()
+    assert i.arrived(Batch { from: a.id(), key: IN, cargo: .Items([1]) }) == .Ok(()) && i.next() == .Some(1)
+    g.close()
+}
+test "stream: a full batch without a basket leaves no room" {
+    let g = stage(16)
+    let who: Consumer<u16> = Consumer { at: g.start(maker(0, 1)).narrow(), key: IN }
+    let o: Outlet<u16> = Outlet.new(OUT, 3)
+    o.pulled(Pull { who, basket: .Some([]), first: true })
+    o.pulled(Pull { who, basket: .Some([]), first: false })
+    for x: u16 in 0..4 { assert o.push(x) == .Ok(()) }
+    // Its consumer ends before it was sent. One full batch waits, and the next one has begun.
+    o.gone(who.at.id())
+    assert o.waiting() == 4 && o.room() == 0 && o.push(9) == .Err(9)
+    // Nobody is left who could take them.
+    o.end()
+    assert o.state() == Flow.Lost
+    g.close()
+}
+test "stream: two consumers share a producer" {
+    let g = stage(16)
+    let a = g.start(Station { outs: [Outlet.new(OUT, 2, 2)], ..maker(100, 2) })
+    let b = g.start(slow(taker([a], 3)))
+    let c = g.start(taker([a], 1))
+    g.r.settle()
+    // The slow one has got what it had room for, and the other one the rest.
+    assert g.waits(b) == (6, 0) && g.got(c).len() == 94 && g.flows(c) == [Flow.Done]
+    g.say(b, .Take(100))
+    assert g.flows(b) == [Flow.Done] && !g.lives(a)
+    let all = g.got(b)
+    for x in g.got(c) { all.push(x) }
+    all.sort()
+    assert all == count(100)
+    g.close()
+}
+test "stream: one event can fill all baskets" {
+    let g = stage(16)
+    let a = g.start(Station { outs: [Outlet.new(OUT, 2, 2)], ends: false, ..maker(0, 2) })
+    let b = g.start(slow(taker([a], 2)))
+    let c = g.start(slow(taker([a], 1)))
+    g.r.settle()
+    g.say(a, .Make(50))
+    // Nobody has to wait for a basket of somebody else.
+    assert g.waits(b) == (4, 0) && g.waits(c) == (2, 0) && g.waits(a) == (0, 0)
+    g.close()
+}
+test "stream: who waits longest is next" {
+    let g = stage(16)
+    let a = g.start(Station { outs: [Outlet.new(OUT, 1, 2)], ends: false, ..maker(0, 1) })
+    let b = g.start(taker([a], 1))
+    g.r.settle()
+    let c = g.start(taker([a], 1))
+    g.r.settle()
+    for _ in 0..4 { g.say(a, .Make(1)) }
+    assert g.got(b) == [0, 2] && g.got(c) == [1, 3]
+    g.close()
+}
+test "stream: a full mailbox does not hold up the others" {
+    let g = stage(1)
+    let a = g.start(Station { outs: [Outlet.new(OUT, 1, 2)], ends: false, ..maker(0, 1) })
+    let b = g.start(taker([a], 1))
+    g.r.settle()
+    let c = g.start(taker([a], 1))
+    g.r.settle()
+    assert g.post(b, .Noise) && g.post(a, .Make(1))
+    g.turn(a, 1)
+    g.r.settle()
+    assert g.got(b).len() == 0 && g.got(c) == [0]
+    g.say(a, .Make(1))
+    assert g.got(b) == [1]
+    g.close()
+}
+test "stream: one of two consumers ends" {
+    let g = stage(16)
+    let a = g.start(Station { outs: [Outlet.new(OUT, 1, 2)], ends: false, ..maker(0, 1) })
+    let b = g.start(taker([a], 2))
+    let c = g.start(taker([a], 1))
+    g.r.settle()
+    // The producer finds out by itself that a batch cannot be delivered, before it is told.
+    assert g.post(b, .Fail(FATAL)) && g.post(a, .Make(1))
+    g.turn(b, 1)
+    g.turn(a, 1)
+    g.r.settle()
+    assert g.lives(a) && !g.lives(b) && g.got(c) == [0]
+    g.say(a, .Make(3))
+    assert g.got(c) == count(4)
+    g.say(a, .Finish)
+    assert g.flows(c) == [Flow.Done] && !g.lives(a)
+    g.close()
+}
+test "stream: a producer waits until it has heard of all consumers" {
+    let g = stage(16)
+    let a = g.start(Station { outs: [Outlet.new(OUT, 4, 2)], ..maker(3, 4) })
+    let b = g.start(taker([a], 1))
+    g.r.settle()
+    assert g.flows(b) == [Flow.Done] && g.lives(a)
+    let c = g.start(taker([a], 1))
+    g.r.settle()
+    assert g.flows(c) == [Flow.Done] && !g.lives(a)
+    g.close()
+}
+test "stream: whoever leaves twice still leaves" {
+    let g = stage(2)
+    let a = g.start(maker(1000, 1))
+    let b = g.start(taker([a], 1))
+    g.r.settle()
+    // The producer cannot be told at once.
+    while g.post(a, .Noise) {}
+    let _ = g.post(b, .Leave)
+    let _ = g.post(b, .Leave)
+    g.turn(b, 2)
+    g.r.settle()
+    g.pass(1)
+    assert !g.lives(a) && g.flows(b) == [Flow.Cancelled]
+    g.close()
+}
+test "stream: a consumer that has ended does not count twice" {
+    let g = stage(16)
+    let a = g.start(Station { outs: [Outlet.new(OUT, 1, 2)], ..maker(1, 1) })
+    let b = g.start(taker([a], 1))
+    g.turn(b, 1)
+    g.turn(a, 2)
+    g.turn(b, 1)
+    // Its second basket waits behind the news that it has ended.
+    let _ = g.post(b, .Halt)
+    g.turn(b, 3)
+    assert !g.lives(b)
+    g.r.settle()
+    assert g.lives(a)
+    let c = g.start(taker([a], 1))
+    g.r.settle()
+    assert g.flows(c) == [Flow.Done] && !g.lives(a)
+    g.close()
+}
+test "stream: a chain" {
+    let g = stage(16)
+    let a = g.start(maker(1000, 4))
+    let b = g.start(passer(a, 2, 4))
+    let c = g.start(slow(taker([b], 2)))
+    g.r.settle()
+    g.say(b, .Noise)
+    g.say(a, .Noise)
+    assert g.waits(c) == (8, 0) && g.waits(b) == (8, 4) && g.waits(a) == (0, 4)
+    g.say(c, .Take(ALL))
+    assert g.got(c) == count(1000) && g.flows(c) == [Flow.Done] && !g.lives(a) && !g.lives(b)
+    g.close()
+}
+test "stream: a chain that breaks, and one that is given up" {
+    let g = stage(16)
+    let a = g.start(Station { ends: false, ..maker(3, 4) })
+    let b = g.start(passer(a, 2, 4))
+    let c = g.start(taker([b], 2))
+    g.r.settle()
+    g.say(a, .Halt)
+    assert g.got(c) == count(3) && g.flows(c) == [Flow.Lost]
+    let d = g.start(Station { turn: 5, ..maker(1, 4) })
+    let e = g.start(passer(d, 2, 4))
+    let f = g.start(Station { enough: 6, ..taker([e], 2) })
+    g.r.settle()
+    assert g.got(f) == [0, 1, 2, 3, 4, 0] && !g.lives(d) && !g.lives(e)
+    g.close()
+}
+test "stream: two sources of the same type" {
+    let g = stage(16)
+    let a = g.start(maker(3, 2))
+    let b = g.start(Station { next: 100, ends: false, ..maker(3, 2) })
+    let c = g.start(taker([a, b], 2))
+    g.r.settle()
+    assert g.flows(c) == [Flow.Done, Flow.Open]
+    g.say(b, .Make(2))
+    let all = g.got(c)
+    all.sort()
+    assert all == [0, 1, 2, 100, 101, 102, 103, 104]
+    g.say(b, .Finish)
+    assert g.flows(c) == [Flow.Done, Flow.Done]
+    g.close()
+}
+test "stream: two inlets for the same producer" {
+    let g = stage(16)
+    let a = g.start(Station { outs: [Outlet.new(OUT, 1, 2)], ..maker(5, 1) })
+    let c = g.start(taker([a, a], 1))
+    g.r.settle()
+    let all = g.got(c)
+    all.sort()
+    assert all == count(5) && g.flows(c) == [Flow.Done, Flow.Done] && !g.lives(a)
+    g.close()
+}
+
+/// `lean` traps if anything is allocated.
+test "stream: under way nothing is allocated" {
+    let g = stage(16)
+    let a = g.start(Station { lean_after: 100, turn: 1000, ..maker(1, 50) })
+    let b = g.start(Station { lean_after: 100, ..passer(a, 2, 50) })
+    let c = g.start(Station { lean_after: 100, silent: true, ..taker([b], 2) })
+    for _ in 0..400 { g.turn(a, 1); g.turn(b, 1); g.turn(c, 1) }
+    for x in [a, b, c] { assert g.state(x) is .Some(s) && s.turns > 150 }
+    g.close()
+}

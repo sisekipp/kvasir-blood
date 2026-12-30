@@ -1,0 +1,94 @@
+/// Streams, with states and messages of their own.
+namespace kvasir.bench
+
+@derive(Copy) struct Grain { n: u64 }
+enum Part { Pull(kvasir.stream.Pull<Grain>), Batch(kvasir.stream.Batch<Grain>) }
+impl kvasir.stream.Element<Part> for Grain {
+    fn pull(move p: kvasir.stream.Pull<Grain>) -> Part { Part.Pull(move p) }
+    fn batch(move b: kvasir.stream.Batch<Grain>) -> Part { Part.Batch(move b) }
+}
+/// So many chains, each with one producer, `stages` in the middle and consumers at the end. `effort`
+/// is the time that a consumer needs for one element, in nanoseconds.
+@derive(Copy) struct Plant { chains: u64, stages: u64, consumers: u64, each: u64, size: u64, effort: u64 }
+const PLANT: Plant = Plant { chains: 1, stages: 1, consumers: 1, each: 1, size: 256, effort: 0 }
+
+enum Machine {
+    Boss { open: u64 },
+    First { next: u64, out: kvasir.stream.Outlet<Grain> },
+    Middle { left: kvasir.stream.Inlet<Grain>, out: kvasir.stream.Outlet<Grain> },
+    Last { left: kvasir.stream.Inlet<Grain>, sum: u64, seen: u64 },
+    None,
+}
+
+fn build(c: kvasir.actor.Context<Machine, Part, u64>, p: Plant) -> u64 {
+    let n: u64 = 0
+    for _ in 0..p.chains {
+        let last = if p.stages == 0 { p.consumers } else { 1 }
+        let from = install(c, .First { next: 0, out: kvasir.stream.Outlet.new<Grain>(1, kvasir.stream.BatchSize(p.size), last) })
+        for k in 0..p.stages {
+            from = install(c, .Middle { left: kvasir.stream.Inlet.new<Grain>(1, from, 2), out: kvasir.stream.Outlet.new<Grain>(2, kvasir.stream.BatchSize(p.size), if k + 1 == p.stages { p.consumers } else { 1 }) })
+        }
+        for _ in 0..p.consumers { let _ = install(c, .Last { left: kvasir.stream.Inlet.new<Grain>(1, from, 2), sum: 0, seen: 0 }) }
+        n += 1 + p.stages + p.consumers
+    }
+    n
+}
+fn install(c: kvasir.actor.Context<Machine, Part, u64>, move m: Machine) -> kvasir.actor.Ref<kvasir.stream.Pull<Grain>> {
+    let r: Result<kvasir.actor.Ref<kvasir.stream.Pull<Grain>>, kvasir.actor.SpawnRefused<Machine>> = c.spawn(move m)
+    match r { .Ok(x) => x, .Err(_) => c.self_ref() }
+}
+
+/// Busy for so long.
+fn toil(ns: u64) { let end = std.perf.now_ns() + ns; while std.perf.now_ns() < end {} }
+
+fn operate(mut m: Machine, move e: kvasir.actor.Event<Part, u64>, c: kvasir.actor.Context<Machine, Part, u64>, p: Plant, total: std.sync.Atomic<u64>) -> Result<kvasir.actor.Next, u64> needs { std.sys.Clock } {
+    let old: Machine = .None
+    std.mem.swap(mut m, mut old)
+    match move old {
+        .Boss { open } => {
+            let left = if e is .Started { build(c, p) } else if e is .ChildEnded { .. } { open - 1 } else { open }
+            if left == 0 { return .Ok(.Stop) }
+            m = .Boss { open: left }
+        }
+        .First { next, out: o } => {
+            let (n, out) = (next, move o)
+            if e is .Message(.Pull(x)) { out.pulled(move x) }
+            while n < p.each && out.room() > 0 { let _ = out.push(Grain { n }); n += 1 }
+            if n == p.each { out.end() }
+            if out.flow(c).is_err() { return .Err(1) }
+            if out.state() != kvasir.stream.Flow.Open { return .Ok(.Stop) }
+            m = .First { next: n, out: move out }
+        }
+        .Middle { left: i, out: o } => {
+            let (left, out) = (move i, move o)
+            match move e { .Message(.Pull(x)) => out.pulled(move x), .Message(.Batch(x)) => { let _ = left.arrived(move x) }, .WatchedEnded { id } => { left.gone(id); out.gone(id) }, _ => {} }
+            while out.room() > 0 { let .Some(x) = left.next() else { break }; let _ = out.push(Grain { n: x.n + 1 }) }
+            if left.state() == kvasir.stream.Flow.Done { out.end() }
+            if left.flow(c).is_err() || out.flow(c).is_err() { return .Err(1) }
+            if out.state() != kvasir.stream.Flow.Open { return .Ok(.Stop) }
+            m = .Middle { left: move left, out: move out }
+        }
+        .Last { left: i, sum, seen } => {
+            let (left, s, n) = (move i, sum, seen)
+            match move e { .Message(.Batch(x)) => { let _ = left.arrived(move x) }, .WatchedEnded { id } => left.gone(id), _ => {} }
+            while left.next() is .Some(x) { s = s.wrapping_add(x.n); n += 1; if p.effort > 0 { toil(p.effort) } }
+            if left.flow(c).is_err() { return .Err(1) }
+            if left.state() != kvasir.stream.Flow.Open { let _ = total.fetch_add(n, .AcqRel); return .Ok(.Stop) }
+            m = .Last { left: move left, sum: s, seen: n }
+        }
+        .None => {}
+    }
+    .Ok(.Continue)
+}
+
+fn measure_streams(name: str, p: Plant, workers: u64) needs { std.sys.Stdio, std.tasks.Tasks, std.sys.Clock } {
+    let total = std.sync.Atomic.new(0u64)
+    let t0 = std.perf.now_ns()
+    let _: kvasir.actor.Outcome<u64> = kvasir.actor.run<Machine, Part, u64>(Machine.Boss { open: 0 }, kvasir.actor.Config { workers: kvasir.actor.Workers(workers), max_actors: 1000 },
+        { (mut m: Machine, move e: kvasir.actor.Event<Part, u64>, c: kvasir.actor.Context<Machine, Part, u64>) -> Result<kvasir.actor.Next, u64> => operate(mut m, move e, c, p, total) },
+        { (move _m: Machine, _x: kvasir.actor.Exit<u64>) -> Result<(), u64> => .Ok(()) },
+        { move _m: Part => () })
+    let ns = std.perf.now_ns() - t0
+    let units = p.chains * p.each
+    std.sys.Stdio.eprintln("$name workers=$workers million/s=${units.to_f64() * 1000.0 / ns.to_f64()} ${if total.load(.Acquire) == units { "complete" } else { "INCOMPLETE" }}")
+}

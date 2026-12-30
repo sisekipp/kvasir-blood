@@ -32,10 +32,10 @@ The concept comes from Apache Pekko: [Pekko Streams](https://pekko.apache.org/do
 
 ### Modified Capabilities
 
-None. `kvasir.actor` stays as it is.
+None. `kvasir.actor` only gets `Ref.narrow`, which makes an address for everything into one for a single kind of message.
 
 ## Impact
 
 - A new package `stream` in the workspace, which uses only what `kvasir.actor` offers to everybody
-- `testkit` and `actor`: unchanged. The tests of the new package use both
+- `testkit`: unchanged. `actor`: one new function, and `Seat.upcoming` names what comes after a restart. The tests of the new package use both
 - A new example, a new guide and new cases in the benchmark

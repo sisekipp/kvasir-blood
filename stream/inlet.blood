@@ -1,0 +1,136 @@
+namespace kvasir.stream
+
+/// The end of a stream that receives. It is part of an actor's state.
+@derive(Eq, Hash, Show)
+pub struct Inlet<T> {
+    priv key: u64,
+    priv from: kvasir.actor.Ref<Pull<T>>,
+    priv window: u64,
+    /// The batch whose turn it is, the next element last, because taking it from there is cheap.
+    priv now: Vec<T>,
+    /// Whether `now` is one of the baskets.
+    priv open: bool,
+    /// The batches that wait, the oldest first.
+    priv full: Vec<Vec<T>>,
+    /// Empty baskets that have to go to the producer.
+    priv empty: Vec<Vec<T>>,
+    /// How many baskets are at the producer or on their way.
+    priv out: u64,
+    priv state: Flow,
+    /// Whether the producer has to be told that this consumer leaves.
+    priv leaves: bool,
+    /// Whether the actor has to send itself the mark behind the last batch.
+    priv mark: bool,
+    priv watched: bool,
+    /// Whether the producer has not heard of this inlet.
+    priv first: bool,
+}
+
+/// Receives the elements of `from`, with up to `window` batches on their way. `key` is the number of
+/// a timer that nothing else in this actor uses.
+pub fn Inlet.new<T: std.Storable>(key: u64, from: kvasir.actor.Ref<Pull<T>>, window: Window) -> Inlet<T> {
+    let empty: Vec<Vec<T>> = []
+    for _ in 0..window { empty.push([]) }
+    Inlet { key, from, window, now: [], open: false, full: [], empty, out: 0, state: .Open, leaves: false, mark: false, watched: false, first: true }
+}
+
+/// The next element, if there is one.
+@inline
+pub fn Inlet.next<T: std.Storable>(mut i: Inlet<T>) -> Option<T> {
+    match move (try i.now.pop()) { .Ok(x) => .Some(move x), .Err(_) => next_batch(mut i) }
+}
+priv fn next_batch<T: std.Storable>(mut i: Inlet<T>) -> Option<T> {
+    give_back(mut i)
+    if i.full.len() == 0 { return .None }
+    let .Ok(b) = try i.full.remove(0) else { return .None }
+    i.now = move b
+    i.now.reverse()
+    i.open = true
+    (try i.now.pop()).ok()
+}
+/// An empty basket goes on its next journey.
+priv fn give_back<T: std.Storable>(mut i: Inlet<T>) {
+    if !i.open || i.now.len() > 0 { return }
+    let b: Vec<T> = []
+    std.mem.swap(mut b, mut i.now)
+    // An inlet that took the place of an older one can get batches that it has not asked for.
+    if i.out + i.full.len() + i.empty.len() < i.window { i.empty.push(move b) }
+    i.open = false
+}
+
+/// How many elements wait here.
+pub fn Inlet.waiting<T>(i: Inlet<T>) -> u64 {
+    let n = i.now.len()
+    for b in i.full { n += b.len() }
+    n
+}
+
+/// `Open` until the last element was taken.
+pub fn Inlet.state<T>(i: Inlet<T>) -> Flow { if i.now.len() > 0 || i.full.len() > 0 { .Open } else { i.state } }
+
+/// Gives up the stream. What waits here and what still arrives is dropped.
+pub fn Inlet.cancel<T>(mut i: Inlet<T>) {
+    if i.state == Flow.Cancelled { return }
+    i.leaves = i.state == Flow.Open
+    i.state = .Cancelled
+    i.now.clear()
+    i.open = false
+    i.full.clear()
+    i.empty.clear()
+    i.mark = false
+}
+
+/// For messages from producers. A batch that belongs to another inlet comes back.
+pub fn Inlet.arrived<T: std.Portable + std.Storable>(mut i: Inlet<T>, move b: Batch<T>) -> Result<(), Batch<T>> {
+    if b.from != i.from.id() || b.key != i.key { return .Err(move b) }
+    let Batch { cargo, .. } = move b
+    if i.state != Flow.Open { return .Ok(()) }
+    match move cargo {
+        .Items(x) => { i.full.push(move x); i.out = i.out.saturating_sub(1) }
+        .End => { i.state = .Done; i.empty.clear(); i.mark = false }
+        .Gone => i.state = .Lost
+    }
+    .Ok(())
+}
+
+/// For `WatchedEnded` and `ChildEnded`. Does nothing if `id` is not the producer of this stream.
+pub fn Inlet.gone<T>(mut i: Inlet<T>, id: kvasir.actor.Id) {
+    if id == i.from.id() && i.state == Flow.Open { i.mark = true }
+}
+
+/// For `renew`: this end goes on in the new state.
+pub fn Inlet.renewed<T>(mut i: Inlet<T>) { i.watched = false }
+
+/// Makes room for more. Call it at the end of every event, also of `Started`. Only fails if the
+/// actor has so many timers that it cannot set one more.
+pub fn Inlet.flow<T: std.Portable + std.Storable + Element<M>, A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(
+    mut i: Inlet<T>, c: kvasir.actor.Context<A, M, F>,
+) -> Result<(), kvasir.actor.TimerRefused> needs { std.sys.Clock } {
+    let me: Consumer<T> = Consumer { at: c.self_ref(), key: i.key }
+    if i.leaves {
+        if c.tell(i.from, Pull<T> { who: me, basket: .None, first: i.first }) is .Err(.Full { .. }) { return try_again(c, i.key) }
+        i.leaves = false
+    }
+    if i.state != Flow.Open { return .Ok(()) }
+    if !i.watched { i.watched = true; c.watch(i.from.id()) }
+    give_back(mut i)
+    let full = false
+    while i.empty.len() > 0 && !full {
+        let .Ok(b) = try i.empty.pop() else { break }
+        match move c.tell(i.from, Pull<T> { who: me, basket: .Some(move b), first: i.first }) {
+            .Ok(_) => { i.out += 1; i.first = false }
+            .Err(.Full { msg }) => {
+                full = true
+                let Pull { basket, .. } = move msg
+                if move basket is .Some(b) { i.empty.push(move b) }
+            }
+            // It may still be busy with its last event and send more, so this says nothing about the
+            // stream. `gone` will.
+            .Err(.Stopped { .. }) => i.empty.clear()
+        }
+    }
+    if i.mark {
+        if c.tell(c.self_ref(), Batch<T> { from: i.from.id(), key: i.key, cargo: .Gone }) is .Err(.Full { .. }) { full = true } else { i.mark = false }
+    }
+    if full { try_again(c, i.key) } else { .Ok(()) }
+}

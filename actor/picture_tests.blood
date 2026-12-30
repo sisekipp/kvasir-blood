@@ -163,6 +163,12 @@ test "picture: why an actor ends, and how often it has failed" {
     let old = both({ r, a => write(r, a[0], [.Fail(10)]); r.settle(); r.advance(std.time.seconds(10)) }, { r, a => write(r, a[0], [.Fail(10)]); r.settle(); r.advance(std.time.seconds(11)) })
     assert old.0 == old.1
 }
+test "picture: what comes after a pause" {
+    let p = look_after({ r, a => write(r, a[0], [.Fail(20), .Note(1)]); r.settle(); let _ = r.tick() })
+    // `Started`, and then the message that waits.
+    let busy = p.busy_ids()
+    assert p.of(busy[0]) is .Some(s) && s.upcoming() == "Started"
+}
 test "picture: deadlines" {
     let p = both({ r, a => write(r, a[0], [.Fail(20)]); r.settle() }, { r, a => write(r, a[0], [.Fail(20)]); r.settle(); r.advance(std.time.millis(1)) })
     assert p.0 != p.1

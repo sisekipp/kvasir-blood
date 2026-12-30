@@ -1,0 +1,6 @@
+// refused: found `kvasir.actor.Ref<kvasir.stream.Pull<u64>>`
+// An actor that sends numbers cannot be the producer of a stream of text.
+namespace kvasir.bench
+
+fn connect(numbers: kvasir.actor.Ref<kvasir.stream.Pull<u64>>) -> kvasir.stream.Inlet<str> { kvasir.stream.Inlet.new(1, numbers, 2) }
+pub fn main() -> u8 { 0 }

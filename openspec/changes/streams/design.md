@@ -8,7 +8,7 @@ Checked with a prototype of about 100 lines against **Blood 0.0.26** on Linux x8
 
 | Question | Result |
 | --- | --- |
-| Does it need changes in `kvasir.actor`? | No |
+| Does it need changes in `kvasir.actor`? | No. Later `Ref.narrow` was added (section 11) |
 | Can a library send its own messages through the message type of the application? | Yes, with one `impl` in the application (decision 6) |
 | How fast? | 130 million elements per second through a chain of three actors with one worker. A message for each element: 3 million |
 | Can it be explored in every order? | Yes. Small scenes have 8 to 227 situations, among them one with a restart and one without an end |
@@ -44,10 +44,10 @@ fn work(mut d: Doubler) {
 
 | `Outlet<T>`, the end that sends | |
 | --- | --- |
-| `Outlet.new(key, size)` | Batches of up to `size` elements |
+| `Outlet.new(key, size, consumers = 1)` | Batches of up to `size` elements for so many consumers |
 | `room()`, `push(x)` | How many can be added now, and adding one. Without room it comes back |
-| `end()`, `finished()` | No more elements. Finished when everything was sent, then the actor can stop |
-| `left()` | True if there were consumers and nobody is left |
+| `end()` | No more elements |
+| `state()` | `.Open`, `.Done` when everything was sent and all consumers know that this was all, or `.Lost` when nobody is left. After the last two, the actor can stop |
 
 | `Inlet<T>`, the end that receives | |
 | --- | --- |
@@ -88,13 +88,13 @@ If the timer is refused because the actor has too many, `flow` returns this, and
 ```blood
 match move e {
     .Message(.Pull(p)) => d.doubled.pulled(move p)
-    .Message(.Batch(b)) => d.numbers.arrived(move b)
+    .Message(.Batch(b)) => { let _ = d.numbers.arrived(move b) }
     .WatchedEnded { id } => { d.numbers.gone(id); d.doubled.gone(id) }
     _ => {}
 }
 work(mut d)
 if d.numbers.flow(c).is_err() || d.doubled.flow(c).is_err() { return .Err(.TooManyTimers) }
-if d.doubled.finished() { return .Ok(.Stop) }
+if d.doubled.state() != .Open { return .Ok(.Stop) }
 ```
 
 Only `flow` sends anything. The other functions change values and need no context, so they can be tested alone. Because everything goes through the same end of the handler, it does not matter which event has made room or brought elements.
@@ -103,9 +103,9 @@ Only `flow` sends anything. The other functions change values and need no contex
 
 ### 5. Ends
 
-The producer sends the end behind its last batch, to every consumer. It needs no basket for that. If a mailbox is full, it is tried again, and `finished()` only says yes when everybody has it.
+The producer sends the end behind its last batch, to every consumer. It needs no basket for that. If a mailbox is full, it is tried again, and `state()` is only `.Done` when everybody has it.
 
-If a producer is gone, its last batches can still be in the consumer's mailbox. The consumer learns of its end early in two ways: from `watch`, whose news goes before messages, and from a basket that comes back as `Stopped`. In both cases the inlet sends a mark to its own actor. The mark arrives behind everything that the producer has sent. If the end is there first, the stream was complete. Otherwise it is broken.
+If a producer is gone, its last batches can still be in the consumer's mailbox. The consumer learns of its end early from `watch`, whose news goes before messages. Then the inlet sends a mark to its own actor. A basket that comes back as `Stopped` says nothing yet: the producer may still be in its last event, and send more. The mark arrives behind everything that the producer has sent. If the end is there first, the stream was complete. Otherwise it is broken.
 
 *The prototype did without this at first.* The benchmark ended with a broken stream in 8 of 12 runs, because the producer had stopped while its last batch was still waiting. The scenes in every order find it at once, and prove the version with the mark.
 
@@ -113,22 +113,27 @@ If a producer is gone, its last batches can still be in the consumer's mailbox. 
 
 ### 6. The message type of the application
 
-Baskets travel as messages of the application. It has a variant for each direction, and says so once for each type of element:
+Baskets travel as messages of the application. It has a variant for each direction, and each type of element says once which ones:
 
 ```blood
-impl kvasir.stream.Carries<u64> for Msg {
-    fn pull(move p: kvasir.stream.Pull<u64>) -> Self { Msg.Pull(move p) }
-    fn batch(move b: kvasir.stream.Batch<u64>) -> Self { Msg.Batch(move b) }
+struct Number { n: u64 }
+impl kvasir.stream.Element<Msg> for Number {
+    fn pull(move p: kvasir.stream.Pull<Number>) -> Msg { Msg.Pull(move p) }
+    fn batch(move b: kvasir.stream.Batch<Number>) -> Msg { Msg.Batch(move b) }
 }
 ```
 
-From this the library derives `Protocol` for both, so an address of a producer is a `Ref<Pull<u64>>`, and only takes baskets of this type.
+From this the library derives `Protocol` for both, so an address of a producer is a `Ref<Pull<Number>>`, and only takes baskets of this type.
+
+The elements have to be types of the application, because Blood only allows an `impl` where the trait or the type is at home. A struct around a number costs nothing. *The first version had it the other way round*, as `impl Carries<u64> for Msg`. But Blood allows only one `impl` of a trait for a type, whatever its arguments are, so an application could only have had streams of one type.
 
 A batch carries the `key` of its inlet. So an actor with several inlets of the same type knows where it belongs. An actor with several outlets needs different types of elements, because a basket only knows the actor. *This can be changed later* by a key in the other direction.
 
 ### 7. Sharing a producer
 
 The outlet keeps the empty baskets in the order in which they came, whoever has sent them. So the next batch goes to the consumer that has waited longest, and a slow one only gets what it has room for. This is how work is shared among several workers, as in Pekko's [`Balance`](https://pekko.apache.org/docs/pekko/current/stream/operators/Balance.html). The order between them is lost.
+
+The producer has to know how many consumers there will be. Otherwise a short stream is over before the last one has begun, and that one would find a producer that has ended without a word. A consumer that ends before its first event stays unknown, and then the producer waits. Their parent has to stop it.
 
 If a consumer has ended, its baskets are thrown away, and a batch that comes back goes to the next one. Batches that were already in its mailbox go to `discard`.
 
@@ -146,7 +151,7 @@ If `renew` throws an end away instead, its baskets are gone, and the stream stan
 
 | Feature | Use |
 | --- | --- |
-| `verify`: `explore`, `liveness` | A model of one producer and two consumers with small mailboxes, restarts, ends and a consumer that leaves. No basket is lost or doubled, elements arrive once and in order, and every stream comes to its end |
+| `verify`: `explore`, `liveness` | A model of one producer and two consumers with small mailboxes, restarts, ends and a consumer that leaves. 819,592 states. No basket is lost or doubled, elements arrive once and in order, and every stream comes to its end |
 | `breaks` | Planted mistakes: a refused batch that is dropped, a basket that is sent twice, an end before the last batch, a producer whose end counts too early, one whose end nobody notices, a restart without a new try, a consumer that has left and still gets batches |
 | `conform` | The code against this model, step by step |
 | `kvasir.testkit` | Real actors in every order: a chain, a shared producer, a restart of either side, a broken stream, one without an end |
@@ -162,24 +167,40 @@ Left out: `linear` types (decision 8). `linearizable`, because each end belongs 
 
 ### 10. Performance
 
-Measured with the prototype on 4 virtual Xeon cores at 2.1 GHz, 2 baskets each. An element is a number, and each actor does one addition with it. In million elements per second:
+On 4 virtual Xeon cores at 2.1 GHz, 2 baskets each, with the finished library. An element is a number, and each actor does one addition with it. In million elements per second:
 
 | Case | 1 worker | 2 | 4 |
 | --- | --- | --- | --- |
-| 1 chain of three actors, batches of 256 | 130 | 63 to 91 | 37 |
-| 8 chains of three actors, batches of 256 | 130 | 250 | 310 to 380 |
-| 8 chains of three actors, batches of 16 | 21 | 30 | 45 |
-| 8 pairs with a message for each element, no stream | 3 | 5 | 8 |
+| 1 chain of three actors, batches of 256 | 131 | 59 | 37 |
+| 8 chains of three actors, batches of 256 | 130 | 184 to 250 | 290 to 366 |
+| 8 chains of three actors, batches of 16 | 17 | 24 to 30 | 37 to 44 |
+| 1 producer and 1 consumer with 1 µs of work | 0.94 | 0.94 | 0.94 |
+| 1 producer and 4 consumers with 1 µs of work | 0.94 | 1.85 | 3.6 to 3.7 |
+| 8 pairs with a message for each element, no stream (prototype) | 3 | 5 | 8 |
 
-A single chain with almost no work is slower with more workers. Its actors then run on different cores, and wake each other for every batch. That is the price of any stage of its own, and it pays off when a stage does more work than the handover costs. More baskets help with four workers (64 with 8 baskets).
+A single chain with almost no work is slower with more workers. Its actors then run on different cores, and wake each other for every batch. That is the price of any stage of its own, and it pays off when a stage does more work than the handover costs. More baskets help with four workers (64 with 8 baskets, in the prototype).
 
-| Target | |
-| --- | --- |
-| One chain, one worker, batches of 256 | At least 100 million/s |
-| 8 chains, 4 workers | At least 2 times one worker |
-| One producer and 4 consumers with 1 µs of work for each element, 4 workers | At least 3 times one consumer with one worker |
-| Allocations for each batch, after the start | None |
-| Actors without streams | No change, because `kvasir.actor` is not touched |
+| Case | Target | Result |
+| --- | --- | --- |
+| One chain, one worker, batches of 256 | At least 100 million/s | 131. The first version had 97, because `room()` calculated too much for each element |
+| 8 chains, 4 workers | At least 2 times one worker | 2.2 to 2.8 times |
+| One producer and 4 consumers with 1 µs of work for each element, 4 workers | At least 3 times one consumer with one worker | 3.8 to 3.9 times |
+| Allocations for each batch, after the start | None | None in the handlers, with a budget of zero |
+| Actors without streams | No change | No difference beyond the noise |
+
+### 11. Found while building
+
+- **A consumer could count twice.** A basket of a consumer that has ended can still be in the producer's mailbox, behind the news of its end. It looked like a new consumer, so a stream for two could be over although the second one had never been heard of. `conform` found it, by comparing the code with the model step by step. Now the first message of each inlet says that it is the first.
+- **Leaving twice was not leaving.** If the producer's mailbox was full, `cancel()` kept in mind to tell it later. A second `cancel()` before that forgot it again, and the producer went on waiting. The random streams found it.
+- **An application could only have streams of one type.** That came to light with the first real example (decision 6).
+- **`Stopped` is not the end of a stream** (decision 5). The model showed it with a producer that sends its last batch after its mailbox has closed.
+- **One batch for each event was not enough.** With several baskets waiting, one of two consumers could get everything. Now `room()` counts all baskets that are there, and `flow` fills all of them.
+- **Each end needs a timer of its own**, and an actor can have as many timers as its mailbox has places. With a mailbox for a single message, an actor in the middle of a chain fails with `TooManyTimers`. The guide names it.
+- **`kvasir.actor` got `Ref.narrow`.** Whoever starts an actor with an address for all of its messages could not connect a stream to it.
+- **51 mistakes were planted in the finished code.** At first the tests missed eight. Five more tests were added. Now 49 are noticed, and the other two do not change what happens: both only affect a mark that nobody looks at after the end.
+- **The code follows the model in every step**, in a version with 9,416 states. Models with four of the planted mistakes are noticed as different.
+
+Each scenario of the specification has a test in `stream/stream_tests.blood`, `stream/order_tests.blood` or `examples/words_tests.blood`.
 
 ## Risks / Trade-offs
 

@@ -1,0 +1,7 @@
+// refused: found a linear type
+// What owns something could be lost with a batch that nobody takes.
+namespace kvasir.bench
+
+linear struct Socket { n: u64 }
+fn send(mut o: kvasir.stream.Outlet<Socket>) { if o.push(Socket { n: 1 }) is .Err(s) { let Socket { .. } = move s } }
+pub fn main() -> u8 { 0 }

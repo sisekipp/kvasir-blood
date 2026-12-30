@@ -47,6 +47,9 @@ impl<P> std.Show for Ref<P> { fn show(r: Self, mut out: str) { r.to.show(mut out
 /// The actor behind `r`, to compare with `Event.ChildEnded` or to pass to `Context.stop`.
 pub fn Ref.id<P: ?Discard>(r: Ref<P>) -> Id { r.to }
 
+/// The same actor, but only for messages of type `P`. Whoever may send everything may send this.
+pub fn Ref.narrow<M: ?Discard, P: ?Discard + Protocol<M>>(r: Ref<M>) -> Ref<P> { Ref { to: r.to } }
+
 /// What an actor does after an event.
 @derive(Copy, Eq, Show)
 pub enum Next { Continue, Stop }
