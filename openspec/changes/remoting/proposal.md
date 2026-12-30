@@ -6,7 +6,8 @@ All actors of Kvasir live in one program. If the work gets too much for one mach
 
 ## What Changes
 
-- A new package, `kvasir.remote`. A **link** connects two programs. It is an ordinary actor, so it is supervised, restarted and tested like any other.
+- A new package, `kvasir.remote`. A **link** connects two programs. It has a connection for control and several lanes for messages, so signs of life never wait behind work, and more cores give more messages.
+- **Messages are written as Protobuf**, from a `.proto` file. Two versions of a program can talk to each other, and other formats are possible.
 - A program **offers** actors under a name. The other one gets an address for this name, and can tell, ask and watch the actor behind it.
 - **A connection that breaks for a moment is not noticed.** The link connects again and sends what has not been confirmed. Each message arrives at most once and in order.
 - **If the other program stays away, everybody is told.** Questions end without an answer, watchers hear of it, and messages that were not confirmed come back. For each of them the link says whether it was never sent, or whether nobody can know.
@@ -23,6 +24,7 @@ The concept comes from Apache Pekko: [Artery Remoting](https://pekko.apache.org/
 - Encryption. Blood calls its own [unaudited and not for production](https://github.com/anomalyco/blood/blob/v0.0.26/pkg/README.md). Decision 7 says what to do meanwhile.
 - Messages that survive the end of both programs. A persistent actor can store them.
 - Talking to programs of Pekko or Akka.
+- gRPC for other systems and languages. That can be a package of its own, with the same `.proto` files.
 
 ## Capabilities
 
@@ -36,6 +38,6 @@ None. Programs without a link do not change.
 
 ## Impact
 
-- A new package `remote` in the workspace. It is the first one of ours that needs the network itself, and only programs that use it have to grant that
+- A new package `remote` in the workspace. It is the first one of ours that needs the network itself, and only programs that use it have to grant that. It uses Blood's `proto`
 - `kvasir.actor` stays as it is, unless the implementation finds something missing
 - An example with two programs, a guide of its own, and a benchmark

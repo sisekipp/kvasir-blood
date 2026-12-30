@@ -29,18 +29,27 @@ Only messages that can be written down SHALL be accepted. A program that tries t
 - **WHEN** a program sends a message that contains the address of a local actor
 - **THEN** the compiler refuses the program
 
+#### Scenario: A newer version
+- **GIVEN** a program whose messages have got one more field
+- **WHEN** it sends such a message to a program that does not know the field yet
+- **THEN** the message is understood without this field
+
 #### Scenario: Not understood
 - **GIVEN** two programs with different versions of a message
 - **WHEN** a message arrives that the receiver cannot read
 - **THEN** it comes back with this reason, and the link goes on
 
 ### Requirement: At most once and in order
-Each message SHALL arrive at most once. The messages that go through one link in one direction SHALL arrive in the order in which the link has accepted them, without a gap, for as long as both programs regard each other as alive.
+Each message SHALL arrive at most once. The messages from one program to one actor of the other SHALL arrive in the order in which the link has accepted them, without a gap, for as long as both programs regard each other as alive. Between messages to different actors there SHALL be no promised order.
 
 #### Scenario: The connection breaks
 - **GIVEN** two programs that send each other messages all the time
 - **WHEN** the connection breaks at any moment and is made again in time
 - **THEN** every message arrives exactly once and in order, and no actor notices anything
+
+#### Scenario: Only one of several connections breaks
+- **WHEN** one of the connections of a link breaks and the others go on
+- **THEN** the messages to each single actor still arrive in order and once
 
 #### Scenario: A part of a message
 - **WHEN** a connection breaks in the middle of a message
@@ -77,6 +86,10 @@ An actor SHALL be able to watch an actor of the other program. It SHALL be told 
 - **WHEN** the watched actor ends, also while the connection is broken
 - **THEN** the watcher is told once, after the connection has been made again
 
+#### Scenario: Busy is not dead
+- **WHEN** very large or very many messages are on their way, and the other program is alive
+- **THEN** it is not regarded as gone because of that
+
 #### Scenario: The cable is pulled
 - **WHEN** nothing is heard from the other program for the time that the application has chosen
 - **THEN** every watcher is told that it is gone
@@ -95,7 +108,7 @@ If one side regards the other as gone, it SHALL stay with that for everything th
 - **THEN** it is regarded as gone and as new, and nothing that was meant for the old one reaches the new one
 
 ### Requirement: Slow receivers
-What waits in memory for the other program SHALL be limited. A program that does not read SHALL NOT hold up local actors, and a link SHALL NOT read faster than it can pass on.
+What waits in memory for the other program SHALL be limited. A program that does not read SHALL NOT hold up local actors, large messages SHALL NOT hold up small ones to other actors, and a link SHALL NOT read faster than it can pass on.
 
 #### Scenario: The other side does not read
 - **WHEN** the other program stops reading, and an actor goes on sending
