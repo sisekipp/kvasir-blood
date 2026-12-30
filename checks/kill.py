@@ -5,7 +5,7 @@ whether everything that it has called safe is there afterwards.
     checks/kill.py [ROUNDS]
 
 With `KVASIR_POSTGRES`, the address of an empty database, it does the same with PostgreSQL."""
-import os, pathlib, random, shutil, subprocess, sys, tempfile, time
+import os, pathlib, random, shutil, sqlite3, subprocess, sys, tempfile, time
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -57,6 +57,9 @@ try:
     subprocess.run(["blood", "build", "kvasir.persist.bench.main", "-o", program], cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
     check(program, "files", f"{where}/files", rounds)
     check(program, "sqlite", f"{where}/bank.db", rounds)
+    # Other programs can read it as well.
+    bank = sqlite3.connect(f"{where}/bank.db")
+    if bank.execute("PRAGMA integrity_check").fetchall() != [("ok",)] or bank.execute("SELECT count(DISTINCT name) FROM kvasir_record").fetchone() != (51,): sys.exit("FAIL sqlite: SQLite itself does not accept the file")
     if url := os.environ.get("KVASIR_POSTGRES"): check(program, "postgres", url, rounds)
     else: print("skip postgres: KVASIR_POSTGRES names no server")
 finally:

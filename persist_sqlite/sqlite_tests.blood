@@ -106,3 +106,40 @@ test "sqlite: a second program is refused, and the first one goes on" {
         provide { Sqlite("db/a.sqlite") } { kvasir.persist.Store.reopen()?; assert kvasir.persist.Store.read("a", 0, 9)?.len() == 2 }
     } }
 }
+
+test "sqlite: a record that somebody has removed is noticed" {
+    provide { std.sim.SimDisk } { provide { std.sys.SimFs } {
+        std.sys.Fs.make_dir_all("db")?
+        provide { Sqlite("db/a.sqlite") } {
+            kvasir.persist.Store.reopen()?
+            kvasir.persist.Store.append([.Put { name: "a", record: kvasir.persist.Record { number: 1, whole: false, body: "1" } }, .Put { name: "a", record: kvasir.persist.Record { number: 2, whole: false, body: "2" } }])?
+        }
+        // It was the last one, so nobody would miss it otherwise.
+        let db = bsqlite.Database.open_rw("db/a.sqlite")?
+        let gone = try db.exec("DELETE FROM kvasir_record WHERE number = 2")
+        bsqlite.Database.close(move db)
+        assert gone.is_ok()
+        provide { Sqlite("db/a.sqlite") } { assert (try kvasir.persist.Store.reopen()) == .Err(.Damaged) }
+    } }
+}
+
+fn size() -> u64 needs { std.sys.Fs } fails { std.sys.IoError } { let n: u64 = 0; for f in files()? { n += std.sys.Fs.stat(f)?.len }; n }
+
+test "sqlite: an actor that never stops does not fill the disk" {
+    provide { std.sim.SimDisk } { provide { std.sys.SimFs } { provide { Sqlite("db/a.sqlite") } {
+        std.sys.Fs.make_dir_all("db")?
+        kvasir.persist.Store.reopen()?
+        let most: u64 = 0
+        let body = "x".repeat(300)
+        // A whole state after every ten events: 3 KB at most are needed.
+        for n in 1..4001u64 {
+            let whole = n % 10 == 0
+            let all: Vec<kvasir.persist.Change> = [.Put { name: "a", record: kvasir.persist.Record { number: n, whole, body: body.clone() } }]
+            if whole { all = [.Drop { name: "a", first: if n == 10 { 1 } else { n - 10 }, last: n - 1 }, all[0].clone()] }
+            kvasir.persist.Store.append(all[0..])?
+            if n % 50 == 0 { most = std.num.max(most, size()?) }
+        }
+        // SQLite puts its log back into the database after 1,000 pages, and 50 MB were written.
+        if most > 5_000_000 { std.test.fail_msg("$most") }
+    } } }
+}
