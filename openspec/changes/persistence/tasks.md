@@ -7,35 +7,36 @@
 - [ ] 1.3 Let rehearsals, pictures and `every_order` know it. Verify with the pairs of `picture_tests`
 - [ ] 1.4 Verify with the benchmark that messages and questions are as fast as before
 
-## 2. The files
+## 2. The journal
 
-- [ ] 2.1 Describe files, cleaning, forgetting and crashes as a `verify` model, and plant the mistakes of decision 9
-- [ ] 2.2 Add `Shelf` with opening, locking, batches and the check for cuts and damage. Verify with `sim_fs_cut_sweep`, and that a second program is refused
-- [ ] 2.3 Add cleaning in slices. Verify with random courses of several lives on the simulated disk, compared with a list, with `ReachTracker` for the rare situations
-- [ ] 2.4 Change random bytes, cut files and remove them. Verify that damage is noticed and named
-- [ ] 2.5 Verify that files of this version stay readable, with a small directory that is part of the repository
+- [ ] 2.1 Describe the journal, a store and two actors as a `verify` model with failures of each, unknown outcomes and crashes, and explore it completely, with `liveness` for "every actor hears an outcome". Plant the mistakes of decision 9
+- [ ] 2.2 Add the service `Store`, the store in memory, and `check_store`. Verify that `check_store` finds stores with planted mistakes: half a batch, a success that comes too early, a removal in a batch of its own
+- [ ] 2.3 Add the journal as an actor. Verify batches, refusals, a failed write, a restart and the first record
+- [ ] 2.4 Add the journal with the data in its state for scenes, and check both against the model with `conform`
 
-## 3. The journal
+## 3. The stores
 
-- [ ] 3.1 Describe the journal and its actors as a `verify` model with failures of both, and explore it completely, with `liveness` for "every actor hears an outcome"
-- [ ] 3.2 Add the journal as an actor, on a `Shelf` and in memory. Verify batches, refusals, a full disk, a failed `fsync` and a restart
-- [ ] 3.3 Check it against the model with `conform`
+- [ ] 3.1 Add files on `kv`. Verify with `check_store` and random courses of several lives on the simulated disk, with `ReachTracker` for the rare situations, a full disk, a second program, changed bytes and a missing file
+- [ ] 3.2 Add SQLite on `bsqlite`. Verify the same way, and that the `sqlite3` tool can read the file
+- [ ] 3.3 Add PostgreSQL on `pg`. Verify with `check_store` against a real server, with connections that break and a second program. Verify that these tests report it when there is no server
+- [ ] 3.4 Verify that a store takes a limited multiple of what is needed, with an actor that never stops
+- [ ] 3.5 Verify that a program that uses files does not need the network
 
 ## 4. Persistent actors
 
 - [ ] 4.1 Add `Remembers` and `Saved` with `save`, `when_saved`, recovery, whole states and `forget`. Verify every scenario of the spec with a journal in memory
 - [ ] 4.2 Explore small scenes in every order, with a failure at any point, and one in which an answer is sent too early, which must be found
-- [ ] 4.3 Run seed sweeps, `--fuzz` for 60 seconds, `--asan`, `--tsan` on real threads and `--release`, and once on a real disk, with a program that is killed in the middle
+- [ ] 4.3 Run seed sweeps, `--fuzz` for 60 seconds, `--asan`, `--tsan` on real threads and `--release`, and once each on a real disk and PostgreSQL, with a program that is killed in the middle
 - [ ] 4.4 Plant mistakes in the finished code, and verify that the tests notice each one
 
 ## 5. Performance
 
-- [ ] 5.1 Add the cases of decision 10 to the benchmark, and compare the results with the targets
-- [ ] 5.2 Measure the memory for each event and for each name
+- [ ] 5.1 Add the cases of decision 10 to the benchmark, for each store, and compare the results with the targets
+- [ ] 5.2 Measure the memory for each name in use
 
 ## 6. Documentation
 
 - [ ] 6.1 Add an example with an account that survives the end of the program, and its tests
-- [ ] 6.2 Write the guide of the package, and add it to the README and its plan. Verify with `checks/docs.py`
+- [ ] 6.2 Write the guide of the packages, with choosing a store and writing one of one's own, and add it to the README and its plan. Verify with `checks/docs.py`
 - [ ] 6.3 Compare the tests with every scenario of the spec, and write the results into the design
 - [ ] 6.4 Verify that `blood check`, `blood lint`, `blood test`, `checks/run.sh` and `checks/docs.py` pass
