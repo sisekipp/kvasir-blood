@@ -80,7 +80,8 @@ blood run kvasir.examples.account.main
 | [`timers`](openspec/changes/archive/2026-12-29-timers/proposal.md) | [An actor can wake itself up](actor/README.md#timers), once or regularly | Works |
 | **Óðrerir** | | |
 | [`streams`](openspec/changes/archive/2026-12-30-streams/proposal.md) | [Many elements from actor to actor](stream/README.md), at the pace of the slower one | Works |
-| [`persistence`](openspec/changes/persistence/proposal.md) | [State that survives the end of the program](persist/README.md), in files, SQLite, PostgreSQL or a store of your own | Works |
+| [`persistence`](openspec/changes/archive/2026-12-30-persistence/proposal.md) | [State that survives the end of the program](persist/README.md), in files, SQLite, PostgreSQL or a store of your own | Works |
+| [`projections`](openspec/changes/projections/proposal.md) | Read the events of all actors in one order, and keep sums and lists of them | Planned |
 | **Boðn** | Remoting, cluster, sharding | Later |
 
 ## How fast
@@ -115,7 +116,7 @@ The designs of [the core](openspec/changes/archive/2026-12-29-actor-core/design.
 [asking](openspec/changes/archive/2026-12-29-ask-pattern/design.md#9-performance), of
 [timers](openspec/changes/archive/2026-12-29-timers/design.md#9-performance), of
 [streams](openspec/changes/archive/2026-12-30-streams/design.md#10-performance) and of
-[persistence](openspec/changes/persistence/design.md#10-performance) have all numbers. [`bench`](bench/main.blood) and
+[persistence](openspec/changes/archive/2026-12-30-persistence/design.md#10-performance) have all numbers. [`bench`](bench/main.blood) and
 [`persist_bench`](persist_bench/main.blood) are the programs.
 
 ## How it is tested
