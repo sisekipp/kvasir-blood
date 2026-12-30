@@ -30,9 +30,9 @@ priv fn name_at(i: u64) -> str {
 }
 priv fn body_at(mut t: std.Tape) -> str {
     let some = ["{\"a\":1}", "", "\\N", "\\.", "a\tb\nc\r\n\\n\\", "'; DROP TABLE x; --", "ü€😀", "null", " ", "\"\""]
-    let k = t.pick(16)
+    let k = t.pick(64)
     if k < some.len() { return some[k].clone() }
-    let size = if k == 15 { 40_000 + t.pick(40_000) } else { t.pick(300) }
+    let size = if k == 63 { 40_000 + t.pick(40_000) } else { t.pick(300) }
     "$k,".repeat(size / 3 + 1)
 }
 
