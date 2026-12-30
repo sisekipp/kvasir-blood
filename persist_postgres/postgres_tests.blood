@@ -1,0 +1,82 @@
+/// PostgreSQL, with the tests that every store has to pass. They need a server, and an empty
+/// database on it: `KVASIR_POSTGRES=postgres://user:password@host/database blood test`.
+/// Without one they are skipped, and the result says so.
+namespace kvasir.persist.postgres
+
+/// A schema of its own for each test, so that they can run at the same time. `None` without a server.
+fn place(name: str) -> Option<str> needs { std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.test.Asserts } {
+    let .Some(url) = std.sys.Env.var("KVASIR_POSTGRES") else { std.test.skip("KVASIR_POSTGRES names no server"); return .None }
+    let schema = "kvasir_test_$name"
+    order(url, "DROP SCHEMA IF EXISTS $schema CASCADE; CREATE SCHEMA $schema")
+    let next = if url.contains("?") { "&" } else { "?" }
+    .Some("$url${next}options=-c%20search_path%3D$schema")
+}
+/// Something that somebody else does in the database. Answers the first value.
+fn order(url: str, what: str) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.test.Asserts } {
+    let .Ok(c) = try pg.Config.from_url(url) else { std.test.fail_msg("KVASIR_POSTGRES is no address"); return "" }
+    match move try pg.connect(c) {
+        .Err(e) => { std.test.fail_msg("no connection: $e"); "" }
+        .Ok(x) => {
+            let db = move x
+            let r = try db.simple_query(what)
+            pg.Conn.close(move db)
+            match r { .Ok(all) => cell(all, 0, 0) ?? "", .Err(e) => { std.test.fail_msg("$what: $e"); "" } }
+        }
+    }
+}
+
+test "postgres: keeps every promise" {
+    provide { std.sys.Host } {
+    let .Some(url) = place("promises") else { return }
+    let wrong = provide { Postgres(url) } { kvasir.persist.check_store(1) }
+    if wrong is .Some(x) { std.test.fail_msg(x) }
+    }
+}
+
+test "postgres: several lives, and a connection that is cut off" {
+    provide { std.sys.Host } {
+    let .Some(url) = place("lives") else { return }
+    let tape = std.tape.fresh(3)
+    let t = kvasir.persist.Trial.new()
+    for l in 0..12 {
+        let wrong = provide { Postgres(url) } {
+            let first = t.life(mut tape, 10)
+            // The server ends the connection. The store notices it, and works again when it is opened.
+            let _ = order(url, "SELECT count(pg_terminate_backend(pid)) FROM pg_locks WHERE locktype = 'advisory' AND classid = 1802924915 AND objid = hashtext('kvasir_test_lives')::oid AND pid <> pg_backend_pid()")
+            if (try kvasir.persist.Store.append([.Put { name: "a", record: kvasir.persist.Record { number: 99_999, whole: false, body: "" } }])).is_ok() { std.test.fail_msg("life $l: stored without a connection") }
+            assert (try kvasir.persist.Store.read("a", 0, 1)) == .Err(.Failed)
+            if first is .None { t.life(mut tape, 10) } else { first }
+        }
+        if wrong is .Some(x) { std.test.fail_msg("life $l: $x") }
+    }
+    if t.batches < 50 { std.test.fail_msg("${t.batches}") }
+    }
+}
+
+test "postgres: a second program is refused, and the first one goes on" {
+    provide { std.sys.Host } {
+    let .Some(url) = place("second") else { return }
+    provide { Postgres(url) } {
+        kvasir.persist.Store.reopen()?
+        kvasir.persist.Store.append([.Put { name: "a", record: kvasir.persist.Record { number: 1, whole: false, body: "1" } }])?
+        provide { Postgres(url) } { assert (try kvasir.persist.Store.reopen()) == .Err(.Locked) }
+        kvasir.persist.Store.append([.Put { name: "a", record: kvasir.persist.Record { number: 2, whole: false, body: "2" } }])?
+        assert kvasir.persist.Store.read("a", 0, 9)?.len() == 2
+    }
+    }
+}
+
+test "postgres: a batch that fails in the middle leaves nothing" {
+    provide { std.sys.Host } {
+    let .Some(url) = place("middle") else { return }
+    provide { Postgres(url) } {
+        kvasir.persist.Store.reopen()?
+        let one: kvasir.persist.Change = .Put { name: "a", record: kvasir.persist.Record { number: 1, whole: false, body: "1" } }
+        kvasir.persist.Store.append([one.clone()])?
+        // The last record is there already.
+        assert (try kvasir.persist.Store.append([.Drop { name: "a", first: 1, last: 1 }, one.clone(), .Put { name: "b", record: kvasir.persist.Record { number: 1, whole: true, body: "" } }, one])) == .Err(.Failed)
+        kvasir.persist.Store.reopen()?
+        assert kvasir.persist.Store.read("a", 0, 9)?.len() == 1 && kvasir.persist.Store.read("b", 0, 9)?.len() == 0
+    }
+    }
+}
