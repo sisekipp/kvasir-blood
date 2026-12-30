@@ -81,7 +81,7 @@ A question has a time limit. If nothing happens for so long, the reader simply a
 
 The journal reads the history in the same actor that stores. So a view that catches up takes time from the writers, one record at a time. Decision 9 has a target for it.
 
-*Alternative: a [stream](../../../stream/README.md) from the journal.* It has the same pace, but the journal would have to hold an `Outlet` for each reader, all with the same content, and a stream breaks when one end fails. A question that is asked again is simpler. A reader can be the producer of a stream, and the guide shows how.
+*Alternative: a [stream](../../../../stream/README.md) from the journal.* It has the same pace, but the journal would have to hold an `Outlet` for each reader, all with the same content, and a stream breaks when one end fails. A question that is asked again is simpler. A reader can be the producer of a stream, and the guide shows how.
 
 *Alternative: the reader uses the store itself.* Then writers would be undisturbed. But a store may only be used by one at a time, and a reader could see a batch before it is safe.
 
