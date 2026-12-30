@@ -1,0 +1,115 @@
+/// Bells, which something outside of the actors rings, and questions that turn out to be impossible.
+namespace kvasir.actor
+
+/// Something from outside: rings timer `key` of the actor behind `r`.
+fn bell_of_ref(r: Ref<Do>, key: u64) -> Bell { Bell { to: r.id(), key } }
+
+test "bells: told once, however often it rings, and with a full mailbox" {
+    let l = lab_new()
+    let r = rehearse(l, .{ max_actors: 4, mailbox: 2 })
+    let a = join_in(r, l, node(1))
+    r.settle()
+    assert sent(r, a, .Note(1)) && sent(r, a, .Note(2)) && !sent(r, a, .Note(3))
+    for _ in 0..3 { r.sys.ring(bell_of_ref(a, 7)) }
+    r.settle()
+    assert rings_in(l, 1, 7) == [0u64] && seen(l, .Note(1, 1)) && seen(l, .Note(1, 2))
+    // Afterwards it is something new.
+    r.sys.ring(bell_of_ref(a, 7))
+    r.settle()
+    assert rings_in(l, 1, 7) == [0u64, 0]
+    r.close()
+    let _ = lab_close(move l)
+}
+
+test "bells: a timer rings now instead of later, and a repeated one stays on its grid" {
+    let l = lab_new()
+    let r = rehearse(l, .{ max_actors: 4 })
+    let a = join_in(r, l, node(1))
+    assert sent(r, a, once(1, 10)) && sent(r, a, again(2, 10))
+    r.advance(std.time.millis(4))
+    r.sys.ring(bell_of_ref(a, 1))
+    r.sys.ring(bell_of_ref(a, 2))
+    r.advance(std.time.millis(20))
+    assert rings_in(l, 1, 1) == [4u64]
+    assert rings_in(l, 1, 2) == [4u64, 10, 20]
+    // Cancelled before the handler was told.
+    assert sent(r, a, .Cancel(2))
+    r.settle()
+    let _ = r.turn(a.id())
+    r.close()
+    let _ = lab_close(move l)
+}
+
+test "bells: nothing after the end, and nothing for whoever has the place then" {
+    let l = lab_new()
+    let r = rehearse(l, .{ max_actors: 2 })
+    let a = join_in(r, l, node(1))
+    let old = bell_of_ref(a, 7)
+    r.settle()
+    let _ = r.me().stop(a.id())
+    r.settle()
+    r.sys.ring(old)
+    let _ = r.next()
+    let b = join_in(r, l, node(2))
+    r.settle()
+    assert b.id() != a.id()
+    r.sys.ring(old)
+    r.sys.ring(Bell { to: Id { slot: 9, gen: 1 }, key: 7 })
+    r.settle()
+    assert rings_in(l, 1, 7).len() == 0 && rings_in(l, 2, 7).len() == 0
+    r.sys.ring(bell_of_ref(b, 7))
+    r.settle()
+    assert rings_in(l, 2, 7).len() == 1
+    r.close()
+    let _ = lab_close(move l)
+}
+
+test "asking: a question that turns out to be impossible has no outcome and leaves nothing behind" {
+    let l = lab_new()
+    let r = rehearse(l, .{ max_actors: 4, mailbox: 1 })
+    let a = join_in(r, l, node(1))
+    r.settle()
+    provide { RehearsalClock(0) } {
+        for _ in 0..3 {
+            let got = r.me().ask_if(a, std.time.millis(5), { move _r: Reply<Do> => Option<Do>.None })
+            assert got is .Ok(.None)
+        }
+        assert r.me().ask_if(a, std.time.millis(5), { move _r: Reply<Do> => Option<Do>.Some(Do.Note(1)) }) is .Ok(.Some(_))
+    }
+    r.advance(std.time.millis(10))
+    let n: u64 = 0
+    while move r.next() is .Some(e) { if e is .Answered { .. } || e is .Unanswered { .. } { n += 1 } }
+    assert n == 1
+    r.close()
+    let _ = lab_close(move l)
+}
+
+/// Every ring is followed by a look of the handler that sees what was new.
+test "bells: rung from another thread, nothing is overlooked" {
+    let written: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    let read: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    let where: Mutex<Option<Bell>> = Mutex.new(.None)
+    let out = provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        run_beside<u8, u64, u8>(0, .{ workers: 2, max_actors: 2 },
+            { (mut _a: u8, move e: Event<u64, u8>, c: Context<u8, u64, u8>) -> Result<Next, u8> => {
+                if e is .Started { where.with { mut w => w = .Some(c.bell(3)) } }
+                if e is .Timer { key: 3 } {
+                    let n = written.load(.Acquire)
+                    read.store(n, .Release)
+                    if n == 20_000 { return .Ok(.Stop) }
+                }
+                .Ok(.Continue)
+            } },
+            { (move _a: u8, _x: Exit<u8>) -> Result<(), u8> => .Ok(()) },
+            { move _m: u64 => () },
+            { sys: System<u8, u64, u8> => {
+                let bell = where.with { mut w => w }
+                while bell is .None { let _ = try std.tasks.sleep(std.time.millis(1)); bell = where.with { mut w => w } }
+                if bell is .Some(b) { for n: u64 in 1..20_001 { written.store(n, .Release); sys.ring(b) } }
+                while sys.is_running() { let _ = try std.tasks.sleep(std.time.millis(1)) }
+            } })
+    }
+    assert out.exit == Exit<u8>.Stopped
+    let _ = where.into_inner()
+    assert read.load(.Acquire) == 20_000
+}

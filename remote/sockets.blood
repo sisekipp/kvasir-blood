@@ -1,0 +1,301 @@
+/// The real network: TCP, and one thread that waits for it. The thread knows nothing about messages.
+/// It connects, listens, hands over connections, and rings when a link has something to do. Reading
+/// and writing are done by the links themselves.
+namespace kvasir.remote
+
+/// What the links and the thread share. `Switch` is the only one, and the application only provides it.
+pub shareable service Exchange {
+    fn dial(to: std.sys.SocketAddr, label: str, bell: kvasir.actor.Bell) -> u64
+    /// Waits at a door. The listening socket is a new one, or `None` if there is one already.
+    fn enter(at: std.sys.SocketAddr, label: str, bell: kvasir.actor.Bell, fd: Option<i32>) -> u64
+    fn is_open(at: std.sys.SocketAddr) -> bool
+    fn arrived(door: u64) -> Option<u64>
+    /// The socket of a line. `Err` if it is broken, and `None` if it is not connected yet.
+    fn socket(line: u64) -> Result<Option<i32>, ()>
+    fn leave(line: u64)
+    fn close(door: u64)
+    /// For the thread: what it has to do, and what has become of it.
+    fn orders() -> Vec<Order>
+    fn connected(line: u64, fd: Option<i32>) -> Option<kvasir.actor.Bell>
+    fn place(at: std.sys.SocketAddr, label: str, fd: i32) -> Option<(u64, kvasir.actor.Bell)>
+    fn bell_of(line: u64) -> Option<kvasir.actor.Bell>
+    fn attend(move w: Option<std.sys.Waker>)
+}
+@derive(Eq, Hash, Show)
+pub enum Order {
+    Dial { line: u64, to: std.sys.SocketAddr, label: str },
+    Listen { at: std.sys.SocketAddr, fd: i32 },
+    /// The socket of a line that nobody uses any more.
+    Drop { line: u64, fd: Option<i32> },
+}
+
+linear struct Desk { next: u64, lines: std.Map<u64, Plug>, doors: std.Map<u64, Door>, ears: Vec<std.sys.SocketAddr>, orders: Vec<Order>, waker: Option<std.sys.Waker> }
+@derive(Copy) struct Plug { bell: kvasir.actor.Bell, fd: Option<i32>, broken: bool }
+struct Door { at: std.sys.SocketAddr, label: str, bell: kvasir.actor.Bell, came: Option<u64> }
+
+fn desk_new() -> std.sync.Mutex<Desk> { std.sync.Mutex.new(Desk { next: 1, lines: std.Map.new(), doors: std.Map.new(), ears: [], orders: [], waker: .None }) }
+fn desk_drop(move m: std.sync.Mutex<Desk>) { let Desk { waker, .. } = m.into_inner(); let_go(move waker) }
+fn let_go(move w: Option<std.sys.Waker>) { match move w { .Some(x) => std.sys.Waker.release(move x), .None => {} } }
+fn Desk.order(mut d: Desk, o: Order) { d.orders.push(o.clone()); match d.waker { .Some(w) => w.wake(), .None => {} } }
+fn Desk.number(mut d: Desk) -> u64 { d.next += 1; d.next }
+
+/// Provide it together with `Sockets`, around everything that uses links.
+pub layer Switch: Exchange {
+    let desk: std.sync.Mutex<Desk> = desk_new()
+    defer desk_drop(move desk)
+    fn dial(to: std.sys.SocketAddr, label: str, bell: kvasir.actor.Bell) -> u64 {
+        desk.with { mut d =>
+            let line = d.number()
+            let _ = d.lines.replace(line, Plug { bell, fd: .None, broken: false })
+            d.order(.Dial { line, to, label: label.clone() })
+            line
+        }
+    }
+    fn enter(at: std.sys.SocketAddr, label: str, bell: kvasir.actor.Bell, fd: Option<i32>) -> u64 {
+        desk.with { mut d =>
+            if fd is .Some(f) { d.ears.push(at); d.order(.Listen { at, fd: f }) }
+            let door = d.number()
+            let _ = d.doors.replace(door, Door { at, label: label.clone(), bell, came: .None })
+            door
+        }
+    }
+    fn is_open(at: std.sys.SocketAddr) -> bool { desk.with { mut d => d.ears.contains(at) } }
+    fn arrived(door: u64) -> Option<u64> { desk.with { mut d => if d.doors.lookup(door) is .Some(x) { let y = x.clone(); y.came = .None; let _ = d.doors.replace(door, move y); x.came } else { .None } } }
+    fn socket(line: u64) -> Result<Option<i32>, ()> { desk.with { mut d => if d.lines.lookup(line) is .Some(p) { if p.broken { Result<Option<i32>, ()>.Err(()) } else { .Ok(p.fd) } } else { .Err(()) } } }
+    fn leave(line: u64) { desk.with { mut d => if d.lines.remove(line) is .Some(p) { d.order(.Drop { line, fd: p.fd }) } } }
+    fn close(door: u64) { desk.with { mut d => if d.doors.remove(door) is .Some(x) { if x.came is .Some(line) { if d.lines.remove(line) is .Some(p) { d.order(.Drop { line, fd: p.fd }) } } } } }
+    fn orders() -> Vec<Order> { desk.with { mut d => std.mem.take(mut d.orders) } }
+    fn connected(line: u64, fd: Option<i32>) -> Option<kvasir.actor.Bell> {
+        desk.with { mut d =>
+            if d.lines.lookup(line) is .Some(p) { let _ = d.lines.replace(line, Plug { bell: p.bell, fd, broken: fd is .None }); Option<kvasir.actor.Bell>.Some(p.bell) } else { .None }
+        }
+    }
+    fn place(at: std.sys.SocketAddr, label: str, fd: i32) -> Option<(u64, kvasir.actor.Bell)> {
+        desk.with { mut d =>
+            let out: Option<(u64, kvasir.actor.Bell)> = .None
+            for k in d.doors.keys() {
+                let .Some(x) = d.doors.lookup(k) else { continue }
+                if x.at != at || x.label != label { continue }
+                // Only the newest one counts.
+                if x.came is .Some(old) { if d.lines.remove(old) is .Some(p) { d.orders.push(.Drop { line: old, fd: p.fd }) } }
+                let line = d.number()
+                let _ = d.lines.replace(line, Plug { bell: x.bell, fd: .Some(fd), broken: false })
+                let _ = d.doors.replace(k, Door { came: .Some(line), ..x.clone() })
+                out = .Some((line, x.bell))
+                break
+            }
+            out
+        }
+    }
+    fn bell_of(line: u64) -> Option<kvasir.actor.Bell> { desk.with { mut d => if d.lines.lookup(line) is .Some(p) { Option<kvasir.actor.Bell>.Some(p.bell) } else { .None } } }
+    fn attend(move w: Option<std.sys.Waker>) {
+        let one = move w
+        desk.with { mut d => std.mem.swap(mut d.waker, mut one) }
+        let_go(move one)
+    }
+}
+
+/// The network of this machine.
+pub layer Sockets: Cable needs { Exchange, std.sys.Net, std.sys.Random } {
+    fn number() -> u64 {
+        // Without random numbers nobody can be let in safely.
+        let .Ok(b) = try std.sys.Random.bytes(8) else { return no_dice() }
+        std.bytes.load_u64_le(b.view_of(), 0)
+    }
+    fn call(to: std.sys.SocketAddr, label: str, bell: kvasir.actor.Bell) -> u64 { Exchange.dial(to, label, bell) }
+    fn wait(at: std.sys.SocketAddr, label: str, bell: kvasir.actor.Bell) -> Option<u64> {
+        if Exchange.is_open(at) { return .Some(Exchange.enter(at, label, bell, .None)) }
+        match move try std.sys.Net.listen(at, std.sys.ListenOptions {}) {
+            .Ok(fd) => {
+                if (try std.sys.Net.set_nonblocking(fd, true)).is_err() { std.sys.Net.close_quiet(move fd); return .None }
+                .Some(Exchange.enter(at, label, bell, .Some(std.os.into_raw(move fd))))
+            }
+            .Err(_) => .None
+        }
+    }
+    fn arrived(door: u64) -> Option<u64> { Exchange.arrived(door) }
+    fn send(line: u64, bytes: std.bytes.Bytes, from: u64) -> Option<u64> {
+        let raw = match Exchange.socket(line) { .Ok(.Some(r)) => r, .Ok(.None) => { return .Some(0) }, .Err(_) => { return .None } }
+        let fd = std.os.from_raw(raw)
+        let r = try std.sys.Net.send_from(fd, bytes, from)
+        let _ = std.os.into_raw(move fd)
+        match r { .Ok(n) => .Some(n), .Err(e) => if e.kind is .WouldBlock { .Some(0) } else { .None } }
+    }
+    fn receive(line: u64, mut into: std.bytes.Bytes, most: u64) -> Option<u64> {
+        let raw = match Exchange.socket(line) { .Ok(.Some(r)) => r, .Ok(.None) => { return .Some(0) }, .Err(_) => { return .None } }
+        let fd = std.os.from_raw(raw)
+        let r = try std.sys.Net.recv_upto(fd, mut into, most)
+        let _ = std.os.into_raw(move fd)
+        // Zero bytes are the end of the connection.
+        match r { .Ok(n) => if n == 0 { .None } else { .Some(n) }, .Err(e) => if e.kind is .WouldBlock { .Some(0) } else { .None } }
+    }
+    fn hang_up(line: u64) { Exchange.leave(line) }
+    fn close(door: u64) { Exchange.close(door) }
+}
+fn no_dice() -> u64
+requires false
+{ 0 }
+
+/// The thread that waits for the network.
+struct Porter {
+    dialing: Vec<Dialing>,
+    guests: Vec<Guest>,
+    ears: Vec<Ear>,
+    /// The sockets that the poller knows, so that all of them can be closed at the end.
+    open: Vec<i32>,
+    next: u64,
+}
+@derive(Copy) struct Ear { token: u64, at: std.sys.SocketAddr, fd: i32 }
+struct Dialing { line: u64, fd: i32, label: str }
+/// Somebody who has not said yet to whom it wants to talk.
+struct Guest { token: u64, fd: i32, at: std.sys.SocketAddr, said: std.bytes.Bytes, since: u64 }
+/// So many strangers at the same time. When there are more, the oldest has to go.
+const GUESTS: u64 = 64
+/// The numbers of sockets that are not lines.
+const PRIVATE: u64 = 0x4000_0000_0000_0000u64
+/// How long the thread waits at most, in nanoseconds. It only matters for the end of the program and
+/// for strangers who say nothing.
+const NAP: u64 = 200_000_000
+
+fn porter_new() -> Porter { Porter { dialing: [], guests: [], ears: [], open: [], next: PRIVATE } }
+
+/// Waits for the network until the actors have ended. Call it in the last closure of `run_supervised` or
+/// `run_beside`, in a thread of its own if the program has more to do there.
+pub fn serve<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(
+    sys: kvasir.actor.System<A, M, F>,
+) needs { Exchange, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer close_poller(mut poller)
+    Exchange.attend(.Some(poller.waker(std.sys.WAKE_TOKEN)?))
+    defer Exchange.attend(.None)
+    let p = porter_new()
+    let bells: Vec<kvasir.actor.Bell> = []
+    while sys.is_running() {
+        p.turn(mut poller, NAP, mut bells)
+        for b in bells { sys.ring(b) }
+        bells.clear()
+    }
+    p.end(mut poller)
+}
+fn close_poller(mut p: std.sys.Poller) needs { std.sys.Poll } { let _ = try std.sys.Poll.close(mut p) }
+
+fn both() -> std.sys.Interest { std.sys.Interest.of(.Readable).with(.Writable).with(.Edge) }
+
+/// Does what the links want, waits for the network, and says who has to be rung.
+fn Porter.turn(mut p: Porter, mut poller: std.sys.Poller, nap: u64, mut bells: Vec<kvasir.actor.Bell>) needs { Exchange, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    p.obey(mut poller, mut bells)
+    let news: Vec<std.sys.PollEvent> = []
+    if (try std.sys.Poll.wait(mut poller, mut news, .Some(if bells.len() > 0 { 0 } else { nap }))).is_err() { return }
+    let now = std.sys.Clock.now()
+    for e in news {
+        let t = e.token.raw
+        if e.token == std.sys.WAKE_TOKEN { continue }
+        if t >= PRIVATE { p.greet(mut poller, t, now, mut bells); continue }
+        if p.dials(t) is .Some(i) { p.finish(mut poller, i, mut bells); continue }
+        if Exchange.bell_of(t) is .Some(b) { if !bells.contains(b) { bells.push(b) } }
+    }
+    // From the end, because the last one takes the place of one that goes.
+    let k = p.guests.len()
+    while k > 0 { k -= 1; if now - p.guests[k].since >= POLITE { p.send_away(mut poller, k) } }
+}
+fn Porter.obey(mut p: Porter, mut poller: std.sys.Poller, mut bells: Vec<kvasir.actor.Bell>) needs { Exchange, std.sys.Net, std.sys.Poll } {
+    for o in Exchange.orders() {
+        match o {
+            .Dial { line, to, label } => match move try std.sys.Net.connect_start(to) {
+                .Ok(.Connected { fd }) => { p.dialing.push(Dialing { line, fd: std.os.into_raw(move fd), label: label.clone() }); let i = p.dialing.len() - 1; let ok = p.know(mut poller, p.dialing[i].fd, line, both()); if ok { p.finish(mut poller, i, mut bells) } else { p.fail_dial(mut poller, i, mut bells) } }
+                .Ok(.InProgress { fd }) => { p.dialing.push(Dialing { line, fd: std.os.into_raw(move fd), label: label.clone() }); let i = p.dialing.len() - 1; if !p.know(mut poller, p.dialing[i].fd, line, both()) { p.fail_dial(mut poller, i, mut bells) } }
+                .Err(_) => if Exchange.connected(line, .None) is .Some(b) { bells.push(b) }
+            }
+            .Listen { at, fd } => { p.next += 1; p.ears.push(Ear { token: p.next, at, fd }); let _ = p.know(mut poller, fd, p.next, std.sys.Interest.of(.Readable)) }
+            .Drop { line, fd } => {
+                if fd is .Some(f) { p.forget(mut poller, f) }
+                if p.dials(line) is .Some(i) { p.forget(mut poller, p.dialing[i].fd); let _ = try p.dialing.swap_remove(i) }
+            }
+        }
+    }
+}
+fn Porter.know(mut p: Porter, mut poller: std.sys.Poller, fd: i32, token: u64, i: std.sys.Interest) -> bool needs { std.sys.Poll } {
+    p.open.push(fd)
+    (try std.sys.Poll.register(mut poller, fd, std.sys.Token { raw: token }, i)).is_ok()
+}
+/// Closes a socket. Nobody else does that, so that its number cannot mean something else meanwhile.
+fn Porter.forget(mut p: Porter, mut poller: std.sys.Poller, fd: i32) needs { std.sys.Net, std.sys.Poll } {
+    let _ = try std.sys.Poll.deregister(mut poller, fd)
+    p.open.retain { x => x != fd }
+    std.sys.Net.close_quiet(std.os.from_raw(fd))
+}
+fn Porter.dials(p: Porter, line: u64) -> Option<u64> { for i in 0..p.dialing.len() { if p.dialing[i].line == line { return .Some(i) } }; .None }
+/// A connection that was begun is there, or not.
+fn Porter.finish(mut p: Porter, mut poller: std.sys.Poller, i: u64, mut bells: Vec<kvasir.actor.Bell>) needs { Exchange, std.sys.Net, std.sys.Poll } {
+    let fd = std.os.from_raw(p.dialing[i].fd)
+    let done = try std.sys.Net.connect_finish(fd)
+    // It has to say first to whom it wants to talk.
+    let w = std.bytes.Bytes.with_capacity(256)
+    w.push_byte(p.dialing[i].label.len().to_u8())
+    w.push_str(p.dialing[i].label)
+    let said: u64 = 0
+    if done.is_ok() { for _ in 0..1000 { if said < w.len() { if (try std.sys.Net.send_from(fd, w, said)) is .Ok(n) { said += n } } else { break } } }
+    let raw = std.os.into_raw(move fd)
+    if said < w.len() { return p.fail_dial(mut poller, i, mut bells) }
+    let line = p.dialing[i].line
+    let _ = try p.dialing.swap_remove(i)
+    if Exchange.connected(line, .Some(raw)) is .Some(b) { bells.push(b) } else { p.forget(mut poller, raw) }
+}
+fn Porter.fail_dial(mut p: Porter, mut poller: std.sys.Poller, i: u64, mut bells: Vec<kvasir.actor.Bell>) needs { Exchange, std.sys.Net, std.sys.Poll } {
+    if Exchange.connected(p.dialing[i].line, .None) is .Some(b) { bells.push(b) }
+    p.forget(mut poller, p.dialing[i].fd)
+    let _ = try p.dialing.swap_remove(i)
+}
+/// Somebody new, or somebody who says to whom it wants to talk.
+fn Porter.greet(mut p: Porter, mut poller: std.sys.Poller, token: u64, now: u64, mut bells: Vec<kvasir.actor.Bell>) needs { Exchange, std.sys.Net, std.sys.Poll } {
+    for e in p.ears {
+        if e.token != token { continue }
+        // The rest has its turn next time.
+        for _ in 0..GUESTS {
+            let ear = std.os.from_raw(e.fd)
+            let got = try std.sys.Net.accept_nonblocking(ear)
+            let _ = std.os.into_raw(move ear)
+            match move got {
+                .Ok(fd) => {
+                    if p.guests.len() == GUESTS { let k: u64 = 0; for i in 1..GUESTS { if p.guests[i].since < p.guests[k].since { k = i } }; p.send_away(mut poller, k) }
+                    let _ = try std.sys.Net.set_nonblocking(fd, true)
+                    let raw = std.os.into_raw(move fd)
+                    p.next += 1
+                    p.guests.push(Guest { token: p.next, fd: raw, at: e.at, said: std.bytes.Bytes.new(), since: now })
+                    if !p.know(mut poller, raw, p.next, std.sys.Interest.of(.Readable)) { p.send_away(mut poller, p.guests.len() - 1) }
+                }
+                .Err(_) => { return }
+            }
+        }
+        return
+    }
+    for i in 0..p.guests.len() { if p.guests[i].token == token { return p.listen_to(mut poller, i, mut bells) } }
+}
+fn Porter.send_away(mut p: Porter, mut poller: std.sys.Poller, i: u64) needs { std.sys.Net, std.sys.Poll } { p.forget(mut poller, p.guests[i].fd); let _ = try p.guests.swap_remove(i) }
+/// Reads exactly the label. What comes behind it is for the link.
+fn Porter.listen_to(mut p: Porter, mut poller: std.sys.Poller, i: u64, mut bells: Vec<kvasir.actor.Bell>) needs { Exchange, std.sys.Net, std.sys.Poll } {
+    let raw = p.guests[i].fd
+    loop {
+        let have = p.guests[i].said.len()
+        let want = if have == 0 { 1 } else { p.guests[i].said.byte(0).to_u64() + 1 - have }
+        if want == 0 { break }
+        let fd = std.os.from_raw(raw)
+        let got = try std.sys.Net.recv_upto(fd, mut p.guests[i].said, want)
+        let _ = std.os.into_raw(move fd)
+        match got { .Ok(n) => if n == 0 { return p.send_away(mut poller, i) }, .Err(e) => { return if e.kind is .WouldBlock { () } else { p.send_away(mut poller, i) } } }
+    }
+    let name = (try std.text.from_utf8_slice(p.guests[i].said.view_range(1, p.guests[i].said.len()))).ok()
+    let to: Option<(u64, kvasir.actor.Bell)> = if name is .Some(s) { Exchange.place(p.guests[i].at, s, raw) } else { .None }
+    // Perhaps the link is only about to come. The other side tries again.
+    let .Some(x) = to else { return p.send_away(mut poller, i) }
+    let (line, bell) = x
+    let _ = try p.guests.swap_remove(i)
+    let _ = try std.sys.Poll.modify(mut poller, raw, std.sys.Token { raw: line }, both())
+    bells.push(bell)
+}
+/// The actors have ended: does what they still wanted, and closes everything.
+fn Porter.end(mut p: Porter, mut poller: std.sys.Poller) needs { Exchange, std.sys.Net, std.sys.Poll } {
+    let none: Vec<kvasir.actor.Bell> = []
+    p.obey(mut poller, mut none)
+    for fd in p.open.clone() { p.forget(mut poller, fd) }
+}

@@ -1,0 +1,11 @@
+// refused: found a linear type
+// A copy arrives over there, so whatever has one owner cannot be sent.
+namespace kvasir.remote.bench
+
+linear struct Ticket { n: u64 }
+impl kvasir.remote.Wire for Ticket {
+    fn write(p: Self, mut out: std.bytes.Bytes) { out.push_u64_le(p.n) }
+    fn read(_b: [u8]) -> Option<Self> { .None }
+}
+fn send<M: std.Portable + std.Storable + kvasir.remote.Carries>(c: kvasir.actor.Context<u64, M, u64>, to: kvasir.remote.Far<Ticket, Ticket, M>) -> bool { to.tell(c, Ticket { n: 1 }).is_ok() }
+pub fn main() -> u8 { 0 }

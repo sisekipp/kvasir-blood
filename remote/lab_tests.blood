@@ -1,0 +1,129 @@
+/// Two programs in one rehearsal, connected by a hub: a bank on one side, and the test on the other.
+namespace kvasir.remote
+
+@derive(Eq, Hash, Show) struct AsJson<T> { it: T }
+impl<T: std.Json + std.Storable> Wire for AsJson<T> {
+    fn write(p: Self, mut out: std.bytes.Bytes) { write_json(p.it, mut out) }
+    fn read(b: [u8]) -> Option<Self> { let it: Option<T> = read_json(b); match move it { .Some(x) => .Some(AsJson<T> { it: move x }), .None => .None } }
+}
+
+@derive(Eq, Hash, Show, std.Json) enum Deal { PaidIn { cents: u64 }, HowMuch, Late, Quit, Fail, Big { text: str } }
+
+@derive(Eq, Hash, Show) enum Tm {
+    Remote(Word<Tm>), Bank(Mail<AsJson<Deal>, AsJson<u64>>), Sum(AsJson<u64>),
+    /// For a link: fail, and begin again with or without the state.
+    Trip { fresh: bool },
+}
+impl kvasir.actor.Protocol<Tm> for Tm { fn wrap(move m: Self) -> Tm { move m } }
+impl kvasir.actor.Protocol<Tm> for Mail<AsJson<Deal>, AsJson<u64>> { fn wrap(move m: Self) -> Tm { .Bank(move m) } }
+impl kvasir.actor.Protocol<Tm> for AsJson<u64> { fn wrap(move m: Self) -> Tm { .Sum(move m) } }
+impl Carries for Tm {
+    fn carry(move w: Word<Self>) -> Self { .Remote(move w) }
+    fn open(move m: Self) -> Option<Word<Self>> { match move m { .Remote(w) => .Some(move w), _ => .None } }
+    fn read(name: str, body: [u8], reply: Option<kvasir.actor.Reply<Raw>>) -> Option<Self> {
+        if name != "bank" && name != "other" { return .None }
+        let m: Option<Mail<AsJson<Deal>, AsJson<u64>>> = mail(body, reply)
+        match move m { .Some(x) => .Some(.Bank(move x)), .None => .None }
+    }
+}
+@derive(Eq, Hash, Show) struct Bank { got: Vec<u64> = [], kept: Vec<Answer<AsJson<u64>>> = [], fails: u64 = 0 }
+@derive(Eq, Hash, Show) enum Ta { Hub(Hub<Tm>), Bank(Bank), Link { side: u8, link: Link<Tm>, notes: Vec<Notice>, fresh: Option<Link<Tm>> }, Caller(Caller) }
+/// An actor of the shop that does one thing, and counts what it hears.
+@derive(Copy, Eq, Hash, Show) enum Errand { Ask { ms: i64 }, Watch, Cut { hub: kvasir.actor.Ref<Word<Tm>>, lane: Option<u64> } }
+@derive(Eq, Hash, Show) struct Caller { wish: Errand, to: Far<AsJson<Deal>, AsJson<u64>, Tm>, heard: Vec<i64> = [] }
+@derive(Copy, Eq, Hash, Show) enum Tf { Trouble(Trouble), Asked }
+
+fn bank_step(mut b: Bank, move e: kvasir.actor.Event<Tm, Tf>, c: kvasir.actor.Context<Ta, Tm, Tf>) -> Result<kvasir.actor.Next, Tf> {
+    if move e is .Message(.Bank(m)) {
+        match m.msg.it {
+            .PaidIn { cents } => b.got.push(cents)
+            .HowMuch => { let sum: u64 = 0; for x in b.got { sum += x }; if m.reply is .Some(r) { let _ = r.give(c, AsJson<u64> { it: sum }) } }
+            .Late => if m.reply is .Some(r) { b.kept.push(r.clone()) }
+            .Quit => return .Ok(.Stop)
+            .Fail => return .Err(.Asked)
+            .Big { text } => b.got.push(text.len())
+        }
+    }
+    .Ok(.Continue)
+}
+fn caller_step(mut g: Caller, move e: kvasir.actor.Event<Tm, Tf>, c: kvasir.actor.Context<Ta, Tm, Tf>) needs { std.sys.Clock } {
+    match move e {
+        .Started => match g.wish {
+            .Ask { ms } => { let _ = g.to.tell(c, AsJson<Deal> { it: .PaidIn { cents: 5 } }); if g.to.ask(c, std.time.millis(ms), AsJson<Deal> { it: .HowMuch }).is_err() { g.heard.push(-9) } }
+            .Watch => if g.to.watch(c) is .None { g.heard.push(-9) }
+            .Cut { hub, lane } => { let _ = c.tell(hub, cut(lane)) }
+        }
+        .Answered { msg: .Remote(w), .. } => {
+            let a: Option<AsJson<u64>> = w.answer()
+            g.heard.push(if a is .Some(x) { x.it.to_i64() } else if w.ended() is .Some(x) { if x == Ended.Actor { -2 } else { -3 } } else { -8 })
+        }
+        .Unanswered { .. } => g.heard.push(-1)
+        _ => {}
+    }
+}
+fn step(mut a: Ta, move e: kvasir.actor.Event<Tm, Tf>, c: kvasir.actor.Context<Ta, Tm, Tf>) -> Result<kvasir.actor.Next, Tf> needs { Cable, std.sys.Clock } {
+    if e is .Message(.Trip { fresh }) { if a is .Link { side, link, notes, fresh: old } { a = .Link { side, link: link.clone(), notes: notes.clone(), fresh: if fresh { old.clone() } else { .None } } }; return .Err(.Asked) }
+    match a {
+        .Hub(x) => { let h = x.clone(); h.handle(move e, c); a = .Hub(move h); .Ok(.Continue) }
+        .Caller(x) => { let g = x.clone(); caller_step(mut g, move e, c); a = .Caller(move g); .Ok(.Continue) }
+        .Bank(x) => { let b = x.clone(); let r = bank_step(mut b, move e, c); a = .Bank(move b); r }
+        .Link { side, link, notes, fresh } => {
+            let (l, n, f, s) = (link.clone(), notes.clone(), fresh.clone(), side)
+            // The state at the beginning, for a restart that forgets everything.
+            if f is .None { f = .Some(l.clone()) }
+            let r = l.handle(move e, c)
+            while l.next() is .Some(x) { n.push(x) }
+            a = .Link { side: s, link: move l, notes: move n, fresh: move f }
+            match r { .Ok(x) => .Ok(x), .Err(t) => .Err(.Trouble(t)) }
+        }
+    }
+}
+@derive(Copy) struct Labs {}
+impl kvasir.actor.App<Ta, Tm, Tf> for Labs {
+    fn handle(_t: Self, now: u64, mut a: Ta, move e: kvasir.actor.Event<Tm, Tf>, c: kvasir.actor.Context<Ta, Tm, Tf>) -> Result<kvasir.actor.Next, Tf> { provide { kvasir.actor.RehearsalClock(now), NoCable } { step(mut a, move e, c) } }
+    fn decide(_t: Self, _a: Ta, _f: Tf, _p: kvasir.actor.Past) -> kvasir.actor.Directive { .Restart { after: std.time.Duration { ns: 0 } } }
+    fn renew(_t: Self, move a: Ta) -> Ta {
+        match move a {
+            .Link { side, link, notes, fresh } => .Link { side, link: if fresh is .Some(f) { f.clone() } else { link.renewed() }, notes, fresh: .None }
+            .Bank(b) => .Bank(Bank { fails: b.fails + 1, ..b })
+            .Hub(h) => .Hub(move h)
+            .Caller(g) => .Caller(move g)
+        }
+    }
+    fn finish(_t: Self, move _a: Ta, _x: kvasir.actor.Exit<Tf>) -> Result<(), Tf> { .Ok(()) }
+    fn discard(_t: Self, move _m: Tm) {}
+}
+
+/// Side 1 calls, and side 2 waits and has the bank.
+struct Two { hub: kvasir.actor.Ref<Word<Tm>>, shop: kvasir.actor.Context<Ta, Tm, Tf>, town: kvasir.actor.Context<Ta, Tm, Tf>, near: Peer<Tm>, back: Peer<Tm>, bank: kvasir.actor.Ref<Tm> }
+fn setup(me: str, peer: str) -> Setup { Setup { me: me.clone(), peer: peer.clone(), key: Key.new("0123456789abcdef"), lanes: 2 } }
+fn far_of(p: Peer<Tm>, name: str) -> Far<AsJson<Deal>, AsJson<u64>, Tm> { p.far(name) }
+fn begin_side(c: kvasir.actor.Context<Ta, Tm, Tf>, side: u8, s: Setup, hub: kvasir.actor.Ref<Word<Tm>>, offers: Vec<Offer<Tm>>) -> Peer<Tm> {
+    let got = plug(c, s, hub, side == 1, offers, { move l: Link<Tm> => Ta.Link { side, link: move l, notes: [], fresh: .None } })
+    // Without its link, nothing arrives in the test.
+    match move got { .Ok(p) => p, .Err(_) => Peer<Tm> { link: hub, lanes: [], longest: 0, largest: 0 } }
+}
+fn stage(config: kvasir.actor.Config) -> kvasir.actor.Rehearsal<Labs, Ta, Tm, Tf> { kvasir.actor.Rehearsal.open<Labs, Ta, Tm, Tf>(Labs {}, config) }
+fn two_with(r: kvasir.actor.Rehearsal<Labs, Ta, Tm, Tf>, near: Setup, back: Setup) -> Two from { r } {
+    let hub: kvasir.actor.Ref<Word<Tm>> = r.start(Ta.Hub(Hub.new()))
+    let bank: kvasir.actor.Ref<Tm> = r.start(Ta.Bank(Bank {}))
+    let (shop, town) = (r.part(), r.part())
+    let b = begin_side(town, 2, back, hub, [offer("bank", bank)])
+    let n = begin_side(shop, 1, near, hub, [])
+    Two { hub, shop, town, near: n, back: b, bank }
+}
+fn two(r: kvasir.actor.Rehearsal<Labs, Ta, Tm, Tf>) -> Two from { r } { two_with(r, setup("shop", "town"), setup("town", "shop")) }
+fn room() -> kvasir.actor.Config { .{ max_actors: 16 } }
+
+fn pay(t: Two, cents: u64) -> bool { far_of(t.near, "bank").tell(t.shop, AsJson<Deal> { it: .PaidIn { cents } }).is_ok() }
+fn bank_of(r: kvasir.actor.Rehearsal<Labs, Ta, Tm, Tf>) -> Bank { for s in r.picture().states() { if s is .Bank(b) { return b.clone() } }; Bank {} }
+/// What the links of this side have told the application.
+fn notes_of(r: kvasir.actor.Rehearsal<Labs, Ta, Tm, Tf>, side: u8) -> Vec<Notice> {
+    let out: Vec<Notice> = []
+    for s in r.picture().states() { if s is .Link { side: k, notes, .. } { if k == side { for n in notes { out.push(n.clone()) } } } }
+    out
+}
+fn backs_of(r: kvasir.actor.Rehearsal<Labs, Ta, Tm, Tf>) -> Vec<Back> { let out: Vec<Back> = []; for n in notes_of(r, 1) { if n is .Back(b) { out.push(b.clone()) } }; out }
+fn upto(n: u64) -> Vec<u64> { let out: Vec<u64> = []; for i in 1..n + 1 { out.push(i) }; out }
+/// The next event for the shop that is an outcome of a question.
+fn outcome(r: kvasir.actor.Rehearsal<Labs, Ta, Tm, Tf>, t: Two) -> Option<kvasir.actor.Event<Tm, Tf>> { while move r.next_of(t.shop) is .Some(e) { if e is .Answered { .. } || e is .Unanswered { .. } { return .Some(move e) } }; .None }

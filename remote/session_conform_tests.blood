@@ -1,0 +1,336 @@
+/// Ties the code to the model of `session_model_tests.blood`: the real controls and lanes do every step
+/// of it, with real greetings and frames, and both must agree on the state afterwards.
+namespace kvasir.remote
+
+/// What the test knows about a lane besides the two actors: what is on the way, and what was seen.
+struct Road_ {
+    near: Lane<Tm>, far: Lane<Tm>,
+    down: std.bytes.Bytes = std.bytes.Bytes.new(), up: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// The messages of this session: where each one ends in the stream, on both sides.
+    ends: Vec<u64> = [], heard_to: Vec<u64> = [],
+    seen: Way = Way {},
+}
+struct Talks {
+    r: view kvasir.actor.Rehearsal<Labs, Ta, Tm, Tf>,
+    c: kvasir.actor.Context<Ta, Tm, Tf>, bank: kvasir.actor.Context<Ta, Tm, Tf>, m: Treaty,
+    x: Control<Tm>, y: Control<Tm>, ways: Vec<Road_>, cord: Cord = Cord {}, cuts: u8 = 0, quits: u8 = 0, started: bool = false,
+}
+fn end_of(calls: bool, n: u64, program: u64, c: kvasir.actor.Context<Ta, Tm, Tf>) -> Control<Tm> {
+    let all: Vec<Attendant<Tm>> = []
+    for _ in 0..n { all.push(Attendant<Tm> {}) }
+    let s = if calls { setup("shop", "town") } else { setup("town", "shop") }
+    Control<Tm> { setup: s.clone(), line: line_new(s, Road<Tm>.Hub { to: c.self_ref() }, calls, 0), lanes: move all, state: State { mine: Life { program, count: 1 }, phase: .Unmet } }
+}
+fn lane_end(calls: bool, i: u64, c: kvasir.actor.Context<Ta, Tm, Tf>, bank: kvasir.actor.Context<Ta, Tm, Tf>) -> Lane<Tm> {
+    let s = if calls { setup("shop", "town") } else { setup("town", "shop") }
+    let to: kvasir.actor.Ref<Tm> = bank.self_ref()
+    Lane<Tm> { lane: i + 1, setup: s.clone(), longest: 1000, room: 100_000, link: c.self_ref(), line: line_new(s, Road<Tm>.Hub { to: c.self_ref() }, calls, i + 1), offers: offers_of(if calls { [] } else { [offer("bank", to)] }), numbers: table_new(), theirs: table_new(), asks: table_new() }
+}
+fn Talks.begin(mut t: Talks) {
+    let n = t.m.lanes.to_u64()
+    t.x = end_of(true, n, 1, t.c)
+    t.y = end_of(false, n, 1, t.c)
+    t.ways.clear()
+    for i in 0..n { t.ways.push(Road_ { near: lane_end(true, i, t.c, t.bank), far: lane_end(false, i, t.c, t.bank) }) }
+    t.cord = Cord {}
+    t.cuts = 0
+    t.quits = 0
+    t.started = false
+}
+
+fn life_no(l: Life) -> u8 { (l.program * 8).to_u8() + l.count.to_u8() }
+fn view_no(s: State) -> View { match s.phase { .Unmet => View { life: life_no(s.mine) }, .Open(p) => View { life: life_no(s.mine), stage: OPEN, peer: life_no(p) }, .Halting => View { life: life_no(s.mine), stage: HALTING }, .Over | .Closed => View { life: life_no(s.mine), stage: OVER } } }
+fn lane_view(s: Option<State>) -> View { if s is .Some(x) { view_no(x) } else { View {} } }
+fn count_to(ends: Vec<u64>, at: u64) -> u8 { let n: u8 = 0; for e in ends { if e <= at { n += 1 } }; n }
+
+/// One greeting from one pipe to the other.
+fn over(mut from: Pipe, mut to: Pipe) { to.inn.data.push_bytes(from.w.view()); from.w.drop(from.w.len()) }
+
+/// The state of the code, as the model sees it.
+fn Talks.look(t: Talks) -> Pact {
+    let p = Pact { x: view_no(t.x.state), y: view_no(t.y.state), cuts: t.cuts, quits: t.quits, started: t.started }
+    if t.x.next is .Some(l) { p.xnext = life_no(l) }
+    if t.y.next is .Some(l) { p.ynext = life_no(l) }
+    p.cord = Cord { x: t.x.line.now is .Some(_), y: t.y.line.now is .Some(_) || t.y.line.guest is .Some(_), ..t.cord }
+    for i in 0..t.ways.len() {
+        let n = t.ways[i].near.track
+        let f = t.ways[i].far.track
+        let w = t.ways[i].seen
+        w.near = lane_view(t.ways[i].near.state)
+        w.far = lane_view(t.ways[i].far.state)
+        w.end = t.ways[i].ends.len().to_u8()
+        w.from = count_to(t.ways[i].ends, n.from)
+        w.sent = count_to(t.ways[i].ends, n.sent)
+        w.most = count_to(t.ways[i].ends, n.most)
+        w.x = t.ways[i].near.line.now is .Some(_)
+        w.y = t.ways[i].far.line.now is .Some(_)
+        w.open = n.open && w.x
+        w.got = count_to(t.ways[i].heard_to, f.got)
+        w.told = if f.told == NOTHING { NO } else { count_to(t.ways[i].heard_to, f.told) }
+        p.way[i] = w
+    }
+    p
+}
+
+/// Puts what a lane writes on its way, and answers how many messages that were.
+fn sort_out(b: std.bytes.Bytes, mut stream: std.bytes.Bytes, mut acks: std.bytes.Bytes) -> u8 {
+    let at: u64 = 0
+    let n: u8 = 0
+    while frame_len(b.view_of(), at) > 0 {
+        let len = frame_len(b.view_of(), at)
+        let one = b.view_range(at, at + len)
+        if one[4] < ACK { stream.push_bytes(one); if one[4] == TELL { n += 1 } } else { acks.push_bytes(one) }
+        at += len
+    }
+    n
+}
+fn body_of(id: u8) -> Vec<u8> { let b = std.bytes.Bytes.new(); Wire.write(AsJson<Deal> { it: .PaidIn { cents: id.to_u64() } }, mut b); b.into_vec() }
+
+fn Road_.do_it(mut w: Road_, a: Move, m: Treaty, i: u8, xs: State, ys: State, c: kvasir.actor.Context<Ta, Tm, Tf>, r: kvasir.actor.Rehearsal<Labs, Ta, Tm, Tf>, bank: kvasir.actor.Context<Ta, Tm, Tf>) -> bool needs { Cable, std.sys.Clock } {
+    let ok = true
+    match a {
+        .Post(_) => {
+            let id = w.seen.base + w.ends.len().to_u8() + 1
+            if id > (if i == 0 { m.posts } else { 1 }) { return false }
+            w.near.post(if is_odd(m, i, id) { "nobody" } else { "bank" }, body_of(id), .None)
+            if w.near.track.end() > (if w.ends.len() > 0 { w.ends[w.ends.len() - 1] } else { 0 }) { w.ends.push(w.near.track.end()); w.seen = decide_on(w.seen, id, WAITS) } else { w.seen.base += 1 }
+        }
+        .Join(_) => {
+            if w.near.line.now is .Some(_) || !(w.near.phase() is .Open(_)) || !(w.far.phase() is .Open(_)) { return false }
+            let (ns, fs) = (w.near.side(), w.far.side())
+            let (l, k) = (w.near.line.clone(), w.far.line.clone())
+            l.greet(7, ns, 0)
+            let .Some(p0) = l.now else { return false }
+            let p = p0.clone()
+            let q = pipe_new(8, 0)
+            over(mut p, mut q)
+            if !(k.listen(mut q, fs) is .Nothing) || q.broken { return false }
+            over(mut q, mut p)
+            if !(l.listen(mut p, ns) is .Proved { .. }) { return false }
+            over(mut p, mut q)
+            let .Proved { got: .Some(n), .. } = k.listen(mut q, fs) else { return false }
+            w.near.line.now = .Some(move p)
+            w.far.line.now = .Some(move q)
+            w.near.track.attach(false)
+            w.far.track.attach(true)
+            ok = w.far.track.resumed(n)
+            w.down.clear()
+            w.up.clear()
+            w.seen = Way { first: w.seen.base, at: 0, to: 0, resume: NO, back: NO, ack: NO, said: false, ..w.seen }
+        }
+        .Write(_) => {
+            if w.near.line.now is .None || !w.near.track.open || w.near.track.sent == w.near.track.end() { return false }
+            let b = std.bytes.Bytes.new()
+            w.near.track.fill(mut b)
+            if w.far.line.now is .Some(_) {
+                let acks = std.bytes.Bytes.new()
+                w.seen.to += sort_out(b, mut w.down, mut acks)
+                // Confirmations of the sender may arrive at any time.
+                if acks.len() > 0 { ok = w.far.take(ACK, acks.view_range(HEAD, frame_len(acks.view_of(), 0)), c) }
+            }
+        }
+        .Listen(_) => {
+            if w.far.line.now is .None || w.down.len() == 0 { return false }
+            loop {
+                let n = frame_len(w.down.view_of(), 0)
+                if n == 0 { return false }
+                let kind = w.down.byte(4)
+                let body = w.down.view_range(HEAD, n).to_vec()
+                w.down.consume(n)
+                let before = w.far.track.end()
+                if !w.far.take(kind, body.view_of(), c) { return false }
+                w.far.track.got += n
+                if kind != TELL { continue }
+                w.heard_to.push(w.far.track.got)
+                w.seen.at += 1
+                if w.far.track.end() > before { w.seen.odd = w.seen.first + w.seen.at }
+                break
+            }
+            while move r.next_of(bank) is .Some(e) { if move e is .Message(.Bank(d)) { if d.msg.it is .PaidIn { cents } { w.seen.heard[cents - 1] += 1 } } }
+        }
+        .Say(_) => {
+            if w.far.line.now is .None || w.up.len() > 0 { return false }
+            let b = std.bytes.Bytes.new()
+            w.far.track.fill(mut b)
+            if b.len() == 0 { return false }
+            let at: u64 = 0
+            let there = w.near.line.now is .Some(_)
+            while at < b.len() {
+                let n = frame_len(b.view_of(), at)
+                let kind = b.byte(at + 4)
+                if kind == BACK { w.seen.said = true; if there { w.seen.back = w.seen.odd } }
+                else if there { let k = count_to(w.heard_to, std.bytes.load_u64_le(b.view_of(), at + HEAD)); if at == 0 && !w.near.track.open { w.seen.resume = k } else { w.seen.ack = k } }
+                at += n
+            }
+            if there { w.up.push_bytes(b.view_of()) }
+        }
+        .Hear(_) => {
+            if w.near.line.now is .None || w.up.len() == 0 { return false }
+            let n = frame_len(w.up.view_of(), 0)
+            let kind = w.up.byte(4)
+            let body = w.up.view_range(HEAD, n).to_vec()
+            w.up.consume(n)
+            if !w.near.take(kind, body.view_of(), c) { return false }
+            if kind < ACK { w.near.track.got += n; w.seen.back = NO }
+            else if w.seen.resume != NO { w.seen.resume = NO; let k: u8 = if w.far.line.now is .Some(_) { count_to(w.ends, w.near.track.sent) } else { 0 }; w.seen.at = k; w.seen.to = k }
+            else { w.seen.ack = NO }
+        }
+        .Cut(_) => { if w.near.line.now is .None || w.far.line.now is .None { return false }; w.far.line.drop_now(); w.down.clear(); w.up.clear(); w.seen = Way { at: 0, to: 0, resume: NO, back: NO, ack: NO, ..w.seen } }
+        .Lose(_) => { if w.near.line.now is .None || w.far.line.now is .None { return false }; w.near.line.drop_now(); w.up.clear(); w.seen = Way { resume: NO, back: NO, ack: NO, ..w.seen } }
+        .Miss(_) => { if w.near.line.now is .None || w.far.line.now is .Some(_) || w.up.len() > 0 { return false }; w.near.line.drop_now() }
+        .Tell { near, .. } => {
+            let old = if near { w.near.state } else { w.far.state }
+            let s = if near { xs } else { ys }
+            if old == .Some(s) { return false }
+            if near {
+                let was = w.near.track.end()
+                w.near.change(s, c)
+                if w.near.line.now is .None { w.up.clear(); w.seen = Way { resume: NO, back: NO, ack: NO, ..w.seen } }
+                if w.near.track.end() < was { w.seen.base += w.ends.len().to_u8(); w.ends.clear() }
+            } else {
+                w.far.change(s, c)
+                if w.far.line.now is .None { w.down.clear(); w.seen.at = 0; w.seen.to = 0 }
+                if w.far.track.got == 0 { w.heard_to.clear() }
+                if w.far.track.end() == 0 { w.seen.odd = NO; w.seen.said = false }
+            }
+        }
+        _ => { return false }
+    }
+    // What the application is told, and what follows from the numbers.
+    while w.near.news.next() is .Some(x) {
+        if x is .Back(b) {
+            let got: Option<AsJson<Deal>> = b.read()
+            let .Some(d) = got else { return false }
+            let .PaidIn { cents } = d.it else { return false }
+            let id = cents.to_u8()
+            let was = fate_of(w.seen, id)
+            // A second outcome is wrong whatever it is.
+            if was > WAITS { return false }
+            w.seen = decide_on(w.seen, id, match b.why { .NotSent => NOT_SENT, .Unknown => UNKNOWN, _ => REFUSED })
+        }
+    }
+    for k in 0..w.ends.len() { let id = w.seen.base + k.to_u8() + 1; if w.ends[k] <= w.near.track.from && fate_of(w.seen, id) == WAITS { w.seen = decide_on(w.seen, id, CONFIRMED) } }
+    ok
+}
+
+fn Talks.do_it(mut t: Talks, a: Move) -> bool needs { Cable, std.sys.Clock } {
+    match a {
+        .Post(i) | .Write(i) | .Hear(i) | .Say(i) | .Listen(i) | .Join(i) | .Cut(i) | .Miss(i) | .Lose(i) | .Tell { lane: i, .. } => {
+            let k = i.to_u64()
+            if a is .Cut(_) | .Lose(_) { if t.cuts == t.m.cuts { return false }; t.cuts += 1 }
+            if !t.ways[k].do_it(a, t.m, i, t.x.state, t.y.state, t.c, t.r, t.bank) { return false }
+            let who = Option<kvasir.actor.Id>.Some(t.c.id())
+            if a is .Tell { near, .. } { if near { t.x.lanes[k] = Attendant<Tm> { who, seen: t.ways[k].near.state } } else { t.y.lanes[k] = Attendant<Tm> { who, seen: t.ways[k].far.state } } }
+            true
+        }
+        .Settle { near } => if near { t.x.settle(0) } else { t.y.settle(0) }
+        .Quit { near } => {
+            if t.quits == t.m.quits { return false }
+            let old = if near { t.x.state } else { t.y.state }
+            t.quits += 1
+            if near { t.x.part_with(.Silent, .None) } else { t.y.part_with(.Silent, .None) }
+            old != if near { t.x.state } else { t.y.state }
+        }
+        .Dial => {
+            if t.x.line.now is .Some(_) || !t.x.greets() || !t.y.greets() { return false }
+            let (xs, ys) = (t.x.side(), t.y.side())
+            t.x.line.greet(7, xs, 0)
+            let .Some(p0) = t.x.line.now else { return false }
+            let p = p0.clone()
+            let q = pipe_new(8, 0)
+            over(mut p, mut q)
+            if !(t.y.line.listen(mut q, ys) is .Nothing) || q.broken { return false }
+            over(mut q, mut p)
+            t.x.line.now = .Some(move p)
+            t.y.line.drop_all()
+            t.y.line.guest = .Some(move q)
+            t.cord = Cord { step: 1, a: life_no(t.x.state.mine), b: life_no(t.y.state.mine) }
+            true
+        }
+        .Meet => {
+            if t.cord.step != 1 || !t.x.greets() { return false }
+            let .Some(p0) = t.x.line.now else { return false }
+            let p = p0.clone()
+            let .Proved { theirs, .. } = t.x.line.listen(mut p, t.x.side()) else { return false }
+            if t.y.line.guest is .Some(q0) { let q = q0.clone(); over(mut p, mut q); t.y.line.guest = .Some(move q) }
+            t.x.line.now = .Some(move p)
+            t.cord.step = 2
+            t.x.meet(theirs, 0)
+            true
+        }
+        .Prove => {
+            if t.cord.step != 2 || !t.y.greets() { return false }
+            let .Some(q0) = t.y.line.guest else { return false }
+            let q = q0.clone()
+            let .Proved { theirs, .. } = t.y.line.listen(mut q, t.y.side()) else { return false }
+            t.y.line.guest = .None
+            t.y.line.now = .Some(move q)
+            t.cord.step = 3
+            t.y.meet(theirs, 0)
+            true
+        }
+        .CutCord => { if t.cord.step == 0 || t.cuts == t.m.cuts { return false }; t.cuts += 1; t.x.line.drop_all(); t.y.line.drop_all(); t.cord = Cord {}; true }
+        .MissCord => { if t.x.line.now is .None || t.y.line.now is .Some(_) || t.y.line.guest is .Some(_) || t.cord.step == 1 { return false }; t.x.line.drop_all(); t.cord = Cord {}; true }
+        .Restart => {
+            if !t.m.restarts || t.started || t.y.state.phase is .Unmet { return false }
+            t.started = true
+            t.y = end_of(false, t.m.lanes.to_u64(), 2, t.c)
+            for i in 0..t.ways.len() {
+                t.ways[i].far = lane_end(false, i, t.c, t.bank)
+                t.ways[i].down.clear()
+                t.ways[i].heard_to.clear()
+                t.ways[i].seen = Way { at: 0, to: 0, odd: NO, said: false, ..t.ways[i].seen }
+            }
+            true
+        }
+        .Ghost(_) => false
+    }
+}
+
+impl verify.Sut<Pact, Move> for Talks {
+    fn reset(mut o: Self) { o.begin() }
+    fn apply(mut o: Self, a: Move) fails { verify.Refused } { let ok = provide { NoCable, kvasir.actor.RehearsalClock(0) } { o.do_it(a) }; if !ok { fail verify.Refused {} } }
+    fn observe(o: Self) -> Pact { o.look() }
+}
+fn talks(r: view kvasir.actor.Rehearsal<Labs, Ta, Tm, Tf>, m: Treaty) -> Talks {
+    let (c, bank) = (r.part(), r.part())
+    let t = Talks { r, c, bank, m, x: end_of(true, 1, 1, c), y: end_of(false, 1, 1, c), ways: [] }
+    t.begin()
+    t
+}
+
+fn follows(m: Treaty) needs { std.test.Asserts } {
+    let sp = treaty(m)
+    let space = sp.explore(.{ name: "talks", max_states: .Some(1_000_000) })
+    let r = stage(room())
+    let t = talks(r, m)
+    sp.conform(space, mut t, .{ name: "talks" })
+    r.close()
+}
+@timeout(ms: 90000)
+test "session: the code follows the model, with two messages and a cut" { follows(Treaty { quits: 0 }) }
+@timeout(ms: 90000)
+test "session: the code follows the model, with two messages and a verdict" { follows(Treaty { cuts: 0 }) }
+@timeout(ms: 90000)
+test "session: the code follows the model, with a program that is started again" { follows(Treaty { posts: 1, cuts: 0, quits: 0, restarts: true }) }
+@timeout(ms: 90000)
+test "session: the code follows the model, with two lanes" { follows(Treaty { lanes: 2, posts: 1, cuts: 0, quits: 0 }) }
+@timeout(ms: 90000)
+test "session: the code follows the model, with a cut and a verdict" { follows(Treaty { posts: 1 }) }
+
+fn differs(name: str, s: Slip) -> verify.BreakVerdict {
+    let m = Treaty { cuts: 0, slip: s }
+    let sp = treaty(m)
+    let space = sp.try_explore(.{ name: "differs", max_states: .Some(1_000_000) }).space
+    let r = stage(room())
+    let t = talks(r, m)
+    let out = verify.breaks(name, sp.try_conform(space, mut t, .{ name: "differs" }), .{})
+    r.close()
+    out
+}
+test "session: a model that differs from the code is noticed" {
+    verify.assert_all_break([
+        differs("a new session begins before all lanes know of the end", .GreetsAtOnce),
+        differs("only one side knows of a verdict", .OnlyOneKnows),
+    ])
+}

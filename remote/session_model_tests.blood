@@ -1,0 +1,329 @@
+/// A session as a model: one program sends, and the other one receives. There are a control and one or
+/// two lanes on each side, every connection can break at any time, each side can regard the other one
+/// as gone, and the receiving program can be started again. The question is whether every message has
+/// exactly one outcome that is true.
+namespace kvasir.remote
+
+/// What a control has decided, or what a lane knows of it. A life is the number of the program times 8,
+/// plus how many sessions it has given up.
+@derive(Copy, Eq, Hash, Show)
+struct View { life: u8 = 0, stage: u8 = 0, peer: u8 = 0 }
+/// The stages of a view. A lane begins without knowing anything, with the life 0.
+const UNMET: u8 = 0
+const OPEN: u8 = 1
+const HALTING: u8 = 2
+const OVER: u8 = 3
+
+/// What the sender knows of a message.
+const WAITS: u8 = 1
+const CONFIRMED: u8 = 2
+const NOT_SENT: u8 = 3
+const UNKNOWN: u8 = 4
+const REFUSED: u8 = 5
+/// No number.
+const NO: u8 = 15
+
+/// One lane: the sender's side, the connection, and the receiver's side.
+@derive(Copy, Eq, Hash, Show)
+struct Way {
+    near: View = View {}, far: View = View {},
+    /// How many messages there were before this session, and the numbers of this one.
+    base: u8 = 0, end: u8 = 0, from: u8 = 0, sent: u8 = 0, most: u8 = 0, open: bool = false,
+    fate: [u8; 2] = [0, 0],
+    /// Whether each side regards the connection as good, and the messages in it, `at` to `to`. They
+    /// belong to the session that began with message `first`.
+    x: bool = false, y: bool = false, first: u8 = 0, at: u8 = 0, to: u8 = 0,
+    /// On the way back, in this order: where to go on, a refusal, and a confirmation.
+    resume: u8 = NO, back: u8 = NO, ack: u8 = NO,
+    got: u8 = 0, told: u8 = NO,
+    /// A message of this session that was refused, and whether this connection has said so.
+    odd: u8 = NO, said: bool = false,
+    /// How often each message was heard.
+    heard: [u8; 2] = [0, 0],
+    /// Only for a mistake: what is left in the connection before this one.
+    old_at: u8 = 0, old_to: u8 = 0,
+}
+/// The control connection. 1: the receiver's greeting is on its way, 2: the sender's proof is, 3: done.
+@derive(Copy, Eq, Hash, Show)
+struct Cord { step: u8 = 0, x: bool = false, y: bool = false, a: u8 = 0, b: u8 = 0 }
+@derive(Copy, Eq, Hash, Show)
+struct Pact {
+    x: View = View { life: 9 }, y: View = View { life: 9 },
+    /// Who has begun a new session already.
+    xnext: u8 = 0, ynext: u8 = 0,
+    cord: Cord = Cord {},
+    way: [Way; 2] = [Way {}, Way {}],
+    cuts: u8 = 0, quits: u8 = 0, started: bool = false,
+    fault: u8 = 0,
+}
+/// `near` is the side of the sender.
+@derive(Copy, Eq, Hash, Show)
+enum Move {
+    Post(u8), Write(u8), Hear(u8), Say(u8), Listen(u8), Join(u8), Cut(u8), Miss(u8), Lose(u8),
+    Tell { near: bool, lane: u8 }, Settle { near: bool }, Quit { near: bool },
+    Dial, Meet, Prove, CutCord, MissCord, Restart, Ghost(u8),
+}
+@derive(Copy, Eq) enum Slip { None, ConfirmsEarly, SendsAllAgain, OldOneWins, NumbersGoOn, OnlyOneKnows, JoinsWhatIsOver, ForgetsRefusal, ConfirmsBeforeRefusal, SaysNotSent,
+    /// Not a mistake here, but the code does something else.
+    GreetsAtOnce }
+@derive(Copy) struct Treaty { lanes: u8 = 1, posts: u8 = 2, cuts: u8 = 1, quits: u8 = 1, restarts: bool = false, slip: Slip = Slip.None }
+
+/// Which message nobody over there takes: the last one of the first lane, if there are two.
+fn is_odd(m: Treaty, i: u8, id: u8) -> bool { m.posts == 2 && i == 0 && id == 2 }
+fn faulty(p: Pact, f: u8) -> Pact { if p.fault == 0 { Pact { fault: f, ..p } } else { p } }
+fn decide_on(w: Way, id: u8, f: u8) -> Way { let v = w; v.fate[(id - 1).to_u64()] = f; v }
+fn fate_of(w: Way, id: u8) -> u8 { w.fate[(id - 1).to_u64()] }
+fn posted(w: Way) -> u8 { w.base + w.end }
+
+/// `Lane.hand_back` at the sender.
+fn hands_back(m: Treaty, w: Way) -> (Way, bool) {
+    let v = w
+    let twice = false
+    for k in w.from..w.end {
+        let id = w.base + k + 1
+        if fate_of(v, id) != WAITS { if m.slip == Slip.ForgetsRefusal { twice = true }; continue }
+        v = decide_on(v, id, if k >= w.most || m.slip == Slip.SaysNotSent { NOT_SENT } else { UNKNOWN })
+    }
+    (Way { base: posted(w), end: 0, from: 0, sent: 0, most: 0, open: false, x: false, resume: NO, back: NO, ack: NO, ..v }, twice)
+}
+/// `Lane.change`: whether the lane goes on with its session.
+fn goes_on(o: View, s: View) -> bool {
+    if o.life == 0 { return s.stage == UNMET || s.stage == OPEN }
+    o == s || o.stage == OVER || (o.life == s.life && o.stage == UNMET && s.stage == OPEN)
+}
+fn settled_side(m: Treaty, p: Pact, near: bool) -> bool {
+    for i: u8 in 0..m.lanes { let w = p.way[i.to_u64()]; if near { if w.near.life != 0 && w.near != p.x { return false } } else if w.far.life != 0 && w.far != p.y { return false } }
+    true
+}
+/// `Control.part_with`.
+fn gives_up(p: Pact, near: bool, next: u8) -> Pact {
+    let v = if near { p.x } else { p.y }
+    let s = View { stage: HALTING, life: if next == 0 { v.life + 1 } else { v.life }, peer: 0 }
+    let c = if next != 0 { p.cord } else if near { Cord { x: false, ..p.cord } } else { Cord { y: false, ..p.cord } }
+    if near { Pact { x: s, xnext: next, cord: c, ..p } } else { Pact { y: s, ynext: next, cord: c, ..p } }
+}
+/// `Control.meet`.
+fn meets(m: Treaty, p: Pact, near: bool, theirs: u8) -> Pact {
+    let v = if near { p.x } else { p.y }
+    if v.stage == OPEN {
+        if v.peer == theirs { return p }
+        if v.peer / 8 == theirs / 8 && theirs < v.peer { return if near { Pact { cord: Cord { x: false, ..p.cord }, ..p } } else { Pact { cord: Cord { y: false, ..p.cord }, ..p } } }
+        if m.slip == Slip.OnlyOneKnows { return p }
+        return gives_up(p, near, theirs)
+    }
+    let s = View { stage: OPEN, peer: theirs, ..v }
+    if near { Pact { x: s, ..p } } else { Pact { y: s, ..p } }
+}
+/// Whether a control works on its connection.
+fn greets(m: Treaty, p: Pact, near: bool) -> bool { let s = (if near { p.x } else { p.y }).stage; s == UNMET || s == OPEN || (s == OVER && (m.slip == Slip.GreetsAtOnce || settled_side(m, p, near))) }
+
+fn way_step(m: Treaty, p: Pact, a: Move, i: u8) -> Option<Pact> {
+    let w = p.way[i.to_u64()]
+    let q = p
+    let v = w
+    match a {
+        .Post(_) => {
+            if posted(w) == (if i == 0 { m.posts } else { 1 }) { return .None }
+            let id = posted(w) + 1
+            if w.near.stage == OVER { v = decide_on(Way { base: w.base + 1, ..w }, id, NOT_SENT) }
+            else { v = decide_on(Way { end: w.end + 1, ..w }, id, WAITS) }
+        }
+        .Join(_) => {
+            let fits = w.near.stage == OPEN && w.far.stage == OPEN && w.near.peer == w.far.life && w.far.peer == w.near.life
+            let late = m.slip == Slip.JoinsWhatIsOver && w.near.stage == OPEN && w.far.stage == OPEN
+            if w.x || !(fits || late) { return .None }
+            v = Way { x: true, y: true, open: false, first: w.base, at: 0, to: 0, resume: NO, back: NO, ack: NO, told: NO, said: false, ..w }
+            if m.slip == Slip.OldOneWins && w.y { v.old_at = w.at; v.old_to = w.to }
+        }
+        .Write(_) => {
+            if !w.x || !w.open || w.sent == w.end { return .None }
+            v = Way { sent: w.end, most: std.num.max(w.most, w.end), ..w }
+            if w.y { v.to = w.end }
+        }
+        .Listen(_) | .Ghost(_) => {
+            let ghost = a is .Ghost(_)
+            if !w.y || (if ghost { w.old_at >= w.old_to || w.told == NO } else { w.at >= w.to }) { return .None }
+            let id = w.first + (if ghost { w.old_at } else { w.at }) + 1
+            if ghost { v.old_at += 1 } else { v.at += 1 }
+            v.got += 1
+            if w.far != p.y && p.y.stage == OVER { q = faulty(q, 1) }
+            if is_odd(m, i, id) { v.odd = id } else {
+                let k = (id - 1).to_u64()
+                if w.heard[k] > 0 || (k == 0 && w.heard[1] > 0) { q = faulty(q, 2) }
+                v.heard[k] = 1
+                if fate_of(w, id) == NOT_SENT { q = faulty(q, 3) }
+            }
+        }
+        // The receiver's side writes: where to go on, a refusal, and a confirmation.
+        .Say(_) => {
+            let more = w.odd != NO && !w.said && fate_of(w, w.odd) != REFUSED
+            if !w.y || w.resume != NO || w.back != NO || w.ack != NO || (w.told == w.got && !more) { return .None }
+            v = Way { resume: if w.told == NO { w.got } else { NO }, back: if more { w.odd } else { NO }, ack: w.got, told: w.got, said: w.said || more, ..w }
+            if m.slip == Slip.ConfirmsEarly && w.at < w.to { v.ack = w.to }
+            if m.slip == Slip.ConfirmsBeforeRefusal && more { v.resume = NO; v.back = NO; v.said = false; if w.told == NO { v.resume = w.got } }
+            if !w.x { v.resume = NO; v.back = NO; v.ack = NO }
+        }
+        .Hear(_) => {
+            if !w.x { return .None }
+            if w.resume != NO {
+                if w.resume < w.from || w.resume > w.end || w.resume > w.most { q = faulty(q, 4) }
+                let to = if m.slip == Slip.SendsAllAgain { w.from } else { w.resume }
+                v = Way { resume: NO, open: true, sent: to, at: if w.y { to } else { 0 }, to: if w.y { to } else { 0 }, ..w }
+            } else if w.back != NO {
+                v = decide_on(Way { back: NO, ..w }, w.back, REFUSED)
+                if fate_of(w, w.back) != WAITS { q = faulty(q, 5) }
+            } else if w.ack != NO {
+                if w.ack < w.from || w.ack > w.sent { q = faulty(q, 4) }
+                v = Way { ack: NO, from: w.ack, ..w }
+                for k in w.from..w.ack {
+                    let id = w.base + k + 1
+                    if fate_of(v, id) == WAITS { v = decide_on(v, id, CONFIRMED); if w.heard[(id - 1).to_u64()] == 0 { q = faulty(q, 6) } }
+                }
+            } else { return .None }
+        }
+        // Everything on the way is lost, and the sender's side notices later.
+        .Cut(_) => {
+            if !w.x || !w.y || p.cuts == m.cuts { return .None }
+            q.cuts += 1
+            v = Way { y: false, at: 0, to: 0, resume: NO, back: NO, ack: NO, ..w }
+        }
+        // The other side does not know yet, and still reads what has arrived.
+        .Lose(_) => {
+            if !w.x || !w.y || p.cuts == m.cuts { return .None }
+            q.cuts += 1
+            v = Way { x: false, open: false, resume: NO, back: NO, ack: NO, ..w }
+        }
+        .Miss(_) => { if !w.x || w.y || w.resume != NO || w.back != NO || w.ack != NO { return .None }; v = Way { x: false, open: false, ..w } }
+        .Tell { near, .. } => {
+            let (o, s) = if near { (w.near, p.x) } else { (w.far, p.y) }
+            if o == s { return .None }
+            if near { v.near = s } else { v.far = s }
+            if s.stage == HALTING || !goes_on(o, s) { if near { v = Way { x: false, open: false, resume: NO, back: NO, ack: NO, ..v } } else { v = Way { y: false, at: 0, to: 0, ..v } } }
+            if s.stage != HALTING && !goes_on(o, s) {
+                if near { let (r, twice) = hands_back(m, v); v = r; if twice { q = faulty(q, 5) } }
+                else if m.slip == Slip.NumbersGoOn { v = Way { told: NO, odd: NO, said: false, ..v } }
+                else { v = Way { got: 0, told: NO, odd: NO, said: false, ..v } }
+                for id: u8 in 1..3 { if fate_of(v, id) == NOT_SENT && v.heard[(id - 1).to_u64()] > 0 { q = faulty(q, 3) } }
+            }
+        }
+        _ => { return .None }
+    }
+    q.way[i.to_u64()] = v
+    .Some(q)
+}
+
+fn number_of_fault(f: u8) -> str { match f { 1 => "heard_after_the_end", 2 => "heard_twice_or_out_of_order", 3 => "heard_but_not_sent", 4 => "a_number_that_cannot_be", 5 => "two_outcomes", _ => "confirmed_but_not_heard" } }
+
+impl verify.Named<Move> for Treaty {
+    fn action_name(_m: Self, a: Move) -> str { match a {
+        .Post(i) => "send a message in lane $i", .Write(i) => "lane $i writes", .Hear(i) => "lane $i hears an answer", .Say(i) => "the other lane $i answers", .Listen(i) => "the other lane $i reads",
+        .Join(i) => "connect lane $i", .Cut(i) => "cut lane $i", .Miss(i) => "lane $i notices the cut", .Lose(i) => "only lane $i loses the connection", .Ghost(i) => "the other lane $i reads the old connection",
+        .Tell { near, lane } => "lane $lane hears of its control: $near", .Settle { near } => "all lanes know: $near", .Quit { near } => "give up: $near",
+        .Dial => "the receiver greets", .Meet => "the sender meets it", .Prove => "the receiver meets the sender", .CutCord => "cut the control", .MissCord => "the control notices the end", .Restart => "start the receiver again",
+    } }
+}
+impl verify.Model<Pact, Move> for Treaty {
+    fn init(_m: Self, mut out: Vec<Pact>) { out.push(Pact {}) }
+    fn actions(m: Self, p: Pact, mut out: Vec<Move>) {
+        for i: u8 in 0..m.lanes { for a in [Move.Post(i), Move.Write(i), Move.Hear(i), Move.Say(i), Move.Listen(i), Move.Join(i), Move.Cut(i), Move.Miss(i), Move.Lose(i), Move.Tell { near: true, lane: i }, Move.Tell { near: false, lane: i }, Move.Ghost(i)] { if verify.Model.step(m, p, a) is .Some(_) { out.push(a) } } }
+        for a in [Move.Settle { near: true }, Move.Settle { near: false }, Move.Quit { near: true }, Move.Quit { near: false }, Move.Dial, Move.Meet, Move.Prove, Move.CutCord, Move.MissCord, Move.Restart] { if verify.Model.step(m, p, a) is .Some(_) { out.push(a) } }
+    }
+    fn step(m: Self, p: Pact, a: Move) -> Option<Pact> {
+        match a {
+            .Post(i) | .Write(i) | .Hear(i) | .Say(i) | .Listen(i) | .Join(i) | .Cut(i) | .Miss(i) | .Lose(i) | .Ghost(i) => way_step(m, p, a, i)
+            .Tell { lane, .. } => way_step(m, p, a, lane)
+            .Settle { near } => {
+                if !settled_side(m, p, near) { return .None }
+                let (v, next) = if near { (p.x, p.xnext) } else { (p.y, p.ynext) }
+                let s = if v.stage == HALTING { View { stage: OVER, ..v } } else if v.stage == OVER && next != 0 { View { stage: OPEN, peer: next, ..v } } else { return .None }
+                let n = if v.stage == OVER { 0 } else { next }
+                .Some(if near { Pact { x: s, xnext: n, ..p } } else { Pact { y: s, ynext: n, ..p } })
+            }
+            .Quit { near } => {
+                let v = if near { p.x } else { p.y }
+                if p.quits == m.quits || (v.stage != OPEN && v.stage != UNMET) { return .None }
+                .Some(Pact { quits: p.quits + 1, ..gives_up(p, near, 0) })
+            }
+            .Dial => if !p.cord.x && greets(m, p, true) && greets(m, p, false) { .Some(Pact { cord: Cord { step: 1, x: true, y: true, a: p.x.life, b: p.y.life }, ..p }) } else { .None }
+            .Meet => if p.cord.step == 1 && p.cord.x && greets(m, p, true) { .Some(meets(m, Pact { cord: Cord { step: 2, ..p.cord }, ..p }, true, p.cord.b)) } else { .None }
+            .Prove => if p.cord.step == 2 && p.cord.y && greets(m, p, false) { .Some(meets(m, Pact { cord: Cord { step: 3, ..p.cord }, ..p }, false, p.cord.a)) } else { .None }
+            .CutCord => if p.cord.step != 0 && p.cuts < m.cuts { .Some(Pact { cord: Cord {}, cuts: p.cuts + 1, ..p }) } else { .None }
+            .MissCord => if p.cord.x && !p.cord.y && p.cord.step != 1 { .Some(Pact { cord: Cord {}, ..p }) } else { .None }
+            .Restart => {
+                if !m.restarts || p.started || p.y.stage == UNMET { return .None }
+                let q = Pact { y: View { life: 17 }, ynext: 0, started: true, cord: Cord { y: false, ..p.cord }, ..p }
+                for i: u64 in 0..2 { q.way[i] = Way { far: View {}, y: false, at: 0, to: 0, got: 0, told: NO, odd: NO, said: false, ..p.way[i] } }
+                .Some(q)
+            }
+        }
+    }
+    fn check(_m: Self, p: Pact, mut broken: Vec<verify.FailureId>) { if p.fault != 0 { broken.push(verify.FailureId.invariant("session", .Custom(number_of_fault(p.fault)))) } }
+}
+
+@derive(Copy, Eq, Hash) enum Wish { Waits(u8), Decided(u8) }
+@derive(Copy, Eq) struct Law { bit: u8 }
+impl verify.Temporal<Pact, Move, Wish, Law> for Treaty {
+    fn holds(_m: Self, h: Wish, p: Pact) -> bool {
+        let (i, waits) = match h { .Waits(i) => (i, true), .Decided(i) => (i, false) }
+        let any = false
+        for f in p.way[i.to_u64()].fate { if f == WAITS { any = true } }
+        any == waits
+    }
+    /// The network works again some time, and the actors get their turns.
+    fn law(_m: Self, a: Move) -> Option<Law> {
+        match a {
+            .Write(i) => .Some(Law { bit: i }), .Hear(i) => .Some(Law { bit: 2 + i }), .Say(i) => .Some(Law { bit: 4 + i }), .Listen(i) => .Some(Law { bit: 6 + i }),
+            .Join(i) => .Some(Law { bit: 8 + i }), .Miss(i) => .Some(Law { bit: 10 + i }), .Tell { near, lane } => .Some(Law { bit: 12 + lane + if near { 2 } else { 0 } }),
+            .Settle { near } => .Some(Law { bit: if near { 16 } else { 17 } }), .Dial => .Some(Law { bit: 18 }), .Meet => .Some(Law { bit: 19 }), .Prove => .Some(Law { bit: 20 }), .MissCord => .Some(Law { bit: 21 }),
+            _ => .None,
+        }
+    }
+    fn law_bit(_m: Self, l: Law) -> u8 { l.bit }
+    fn properties(m: Self, mut props: Vec<verify.Property<Wish>>, mut fair: Vec<verify.Fairness<Law>>) {
+        for i: u8 in 0..m.lanes { props.push(.LeadsTo { trigger: .Waits(i), response: .Decided(i) }) }
+        for i: u8 in 0..22 { fair.push(.Weak(Law { bit: i })) }
+    }
+}
+fn treaty(m: Treaty) -> verify.Spec<Treaty, Pact, Move, verify.Exact<Treaty, Pact>> { verify.spec<Treaty, Pact, Move>(m) }
+
+/// One lane with everything that can go wrong, and two lanes with less.
+fn whole() -> Treaty { Treaty { cuts: 2, quits: 1, restarts: true } }
+fn wide() -> Treaty { Treaty { lanes: 2, posts: 1, cuts: 1, quits: 1 } }
+
+@timeout(ms: 60000)
+test "session: every message has one outcome, and it is true" {
+    let sp = treaty(whole())
+    let space = sp.explore(.{ name: "session", max_states: .Some(1_000_000) })
+    assert space.states_len() > 100_000
+    sp.liveness(space, .{ name: "session" })
+}
+@timeout(ms: 60000)
+test "session: two lanes" {
+    let sp = treaty(wide())
+    let space = sp.explore(.{ name: "lanes", max_states: .Some(1_000_000) })
+    assert space.states_len() > 100_000
+    sp.liveness(space, .{ name: "lanes" })
+}
+
+fn slips(name: str, s: Slip) -> verify.BreakVerdict { verify.breaks(name, treaty(Treaty { slip: s, ..whole() }).try_explore(.{ name: "slip", max_states: .Some(1_000_000) }).verdict, .{}) }
+
+fn waits_forever(name: str, s: Slip) -> verify.BreakVerdict {
+    let sp = treaty(Treaty { slip: s, ..whole() })
+    let seen = sp.try_explore(.{ name: "stall", max_states: .Some(1_000_000) })
+    verify.breaks(name, sp.try_liveness(seen.space, .{ name: "stall" }), .{})
+}
+
+@timeout(ms: 60000)
+test "session: planted mistakes are caught" {
+    verify.assert_all_break([
+        slips("confirmed before it is delivered", .ConfirmsEarly),
+        slips("a repetition that is not skipped", .SendsAllAgain),
+        slips("an old connection that goes on", .OldOneWins),
+        slips("numbers that go on in a new session", .NumbersGoOn),
+        slips("a lane that joins a session that is over", .JoinsWhatIsOver),
+        slips("a refusal that is forgotten when the session ends", .ForgetsRefusal),
+        slips("a confirmation that overtakes a refusal", .ConfirmsBeforeRefusal),
+        slips("sent, and called not sent", .SaysNotSent),
+        waits_forever("a verdict that only one side knows", .OnlyOneKnows),
+    ])
+}

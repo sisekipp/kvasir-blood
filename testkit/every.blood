@@ -9,8 +9,12 @@ pub trait Scene<T, A, M, F> {
     fn app(scene: Self) -> T from {};
     /// Few places and small mailboxes keep the number of situations low.
     fn config(scene: Self) -> kvasir.actor.Config from {};
-    /// Starts the first actors and sends the first messages. It must not give them turns.
+    /// Starts the first actors and sends the first messages. If it gives them turns, this part happens
+    /// in one order only.
     fn begin(scene: Self, r: kvasir.actor.Rehearsal<T, A, M, F>);
+    /// Whether the next deadline can come now. Actors that set a timer again and again need a limit,
+    /// or there is no end to the situations.
+    fn time_passes(_scene: Self, _now: kvasir.actor.Picture<A, M, F>) -> bool { true }
     /// Adds to `broken` what is wrong with this situation. `now.settled()` says whether it is an end.
     fn check(scene: Self, now: kvasir.actor.Picture<A, M, F>, mut broken: Vec<str>);
 }
@@ -34,9 +38,9 @@ priv struct Every<S, T> { scene: S }
 
 impl<S: Scene<T, A, M, F> + std.Clone, T: kvasir.actor.App<A, M, F>, A: std.Portable + std.Storable + std.Clone, M: std.Portable + std.Storable + std.Clone, F: std.Portable + std.Storable + std.Clone> verify.Model<Moment<A, M, F>, Step> for Every<S, T> {
     fn init(e: Self, mut out: Vec<Moment<A, M, F>>) { if after<S, T, A, M, F>(e.scene, []) is .Some(m) { out.push(m.clone()) } }
-    fn actions(_e: Self, m: Moment<A, M, F>, mut out: Vec<Step>) {
+    fn actions(e: Self, m: Moment<A, M, F>, mut out: Vec<Step>) {
         for id in m.now.busy_ids() { out.push(.Turn(id)) }
-        if m.now.waits() { out.push(.Time) }
+        if m.now.waits() && e.scene.time_passes(m.now) { out.push(.Time) }
     }
     fn step(e: Self, m: Moment<A, M, F>, next: Step) -> Option<Moment<A, M, F>> {
         let steps = m.steps.clone()

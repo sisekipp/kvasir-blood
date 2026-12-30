@@ -1,0 +1,270 @@
+/// The end of a session, and who may begin one.
+namespace kvasir.remote
+
+test "remote: only one side has given up, and the other one hears of it" {
+    let r = stage(room())
+    let t = two_with(r, Setup { patience: std.time.seconds(10), ..setup("shop", "town") }, Setup { patience: std.time.seconds(60), ..setup("town", "shop") })
+    assert pay(t, 1)
+    assert watch_at(r, t, "bank") is .Some(_)
+    // The shop's side of the bank: an actor over there that watches the shop has the same rights.
+    r.settle()
+    say(r, t, down())
+    r.settle()
+    assert pay(t, 2)
+    r.advance(std.time.seconds(12))
+    assert parted(r, 1) == [Parted.Silent] && parted(r, 2).len() == 0
+    say(r, t, up())
+    r.advance(std.time.seconds(3))
+    assert parted(r, 2) == [Parted.Forgotten] && met(r, 1) == 2 && met(r, 2) == 2
+    // What was meant for the old session does not come any more.
+    assert bank_of(r).got == [1u64] && whys(r) == [Why.NotSent] && ends(r, t) == [Ended.Program]
+    assert pay(t, 3)
+    r.settle()
+    assert bank_of(r).got == [1u64, 3]
+    r.close()
+}
+
+test "remote: sent and not confirmed is unknown" {
+    let r = stage(room())
+    let t = two(r)
+    r.settle()
+    // The other side gets no turns, so nobody confirms.
+    assert pay(t, 1)
+    let mine: Vec<kvasir.actor.Id> = []
+    for i: u64 in 0..4 { mine.push(link_at(t.near, i).id()) }
+    for _ in 0..50 { for id in r.ready() { if mine.contains(id) { let _ = r.turn(id) } } }
+    say(r, t, down())
+    for _ in 0..50 { for id in r.ready() { if mine.contains(id) || id == t.hub.id() { let _ = r.turn(id) } } }
+    assert pay(t, 2)
+    r.advance(std.time.seconds(31))
+    assert whys(r) == [Why.Unknown, Why.NotSent]
+    // Here it has arrived, and the other side could not say so any more.
+    assert bank_of(r).got == [1u64]
+    r.close()
+}
+
+test "remote: a program that was started again is a new one" {
+    let r = stage(room())
+    let t = two(r)
+    assert pay(t, 1) && watch_at(r, t, "bank") is .Some(_)
+    r.advance(std.time.seconds(2))
+    // All links of the other side forget everything, as in a new process.
+    say(r, t, down())
+    r.settle()
+    assert pay(t, 2)
+    for i: u64 in 0..4 { let _ = r.me().tell(link_at(t.back, i), Tm.Trip { fresh: true }) }
+    r.settle()
+    say(r, t, up())
+    r.advance(std.time.seconds(2))
+    assert parted(r, 1) == [Parted.Restarted] && ends(r, t) == [Ended.Program]
+    assert whys(r) == [Why.NotSent] && bank_of(r).got == [1u64]
+    assert pay(t, 3)
+    r.settle()
+    assert bank_of(r).got == [1u64, 3]
+    r.close()
+}
+
+test "remote: links that are started again with their state go on" (seed: u64, mut tape: std.Tape) {
+    let r = stage(room())
+    let t = two(r)
+    let next: u64 = 1
+    assert watch_at(r, t, "bank") is .Some(_)
+    for _ in 0..30 {
+        match tape.pick(4) {
+            0 => { let _ = r.me().tell(link_at(if tape.pick(2) == 0 { t.near } else { t.back }, tape.pick(4)), Tm.Trip { fresh: false }) }
+            1 => r.advance(std.time.millis(tape.pick(300).to_i64()))
+            2 => for _ in 0..tape.pick(40) { let all = r.ready(); if all.len() > 0 { let _ = r.turn(all[tape.pick(all.len())]) } }
+            _ => for _ in 0..tape.pick(5) { assert pay(t, next); next += 1 }
+        }
+    }
+    r.advance(std.time.seconds(10))
+    assert bank_of(r).got == upto(next - 1) && backs_of(r).len() == 0
+    assert parted(r, 1).len() == 0 && parted(r, 2).len() == 0
+    assert ask_at(r, t, .HowMuch, 1_000) is .Some(_)
+    let _ = r.me().stop(t.bank.id())
+    r.advance(std.time.seconds(1))
+    let n: u64 = 0
+    while move outcome(r, t) is .Some(e) { n += 1; let _ = move e }
+    // The answer and the end.
+    assert n == 2
+    r.close()
+}
+
+test "remote: a question is answered with nothing if the lane over there was started again" {
+    let r = stage(room())
+    let t = two(r)
+    assert ask_at(r, t, .Late, 5_000) is .Some(_)
+    r.settle()
+    for i: u64 in 0..4 { let _ = r.me().tell(link_at(t.back, i), Tm.Trip { fresh: false }) }
+    r.settle()
+    let kept = bank_of(r).kept
+    assert kept.len() == 1 && !kept[0].give(t.town, AsJson<u64> { it: 1 })
+    r.advance(std.time.seconds(5))
+    assert sums(r, t) == [-1i64]
+    r.close()
+}
+
+test "remote: another key, another number of lanes" {
+    let other = Setup { key: Key.new("another key of the same length"), ..setup("shop", "town") }
+    let more = Setup { lanes: 3, ..setup("shop", "town") }
+    for (bad, why) in [(other, Refusal.Key), (more, Refusal.Lanes)] {
+        let r = stage(.{ max_actors: 20 })
+        let t = two_with(r, bad, setup("town", "shop"))
+        assert pay(t, 1)
+        r.advance(std.time.seconds(20))
+        assert notes_of(r, 1) == [Notice.Refused(why)] && notes_of(r, 2) == [Notice.Refused(why)]
+        assert bank_of(r).got.len() == 0
+        r.advance(std.time.seconds(20))
+        assert whys(r) == [Why.NotSent] && parted(r, 1) == [Parted.Silent]
+        r.close()
+    }
+}
+
+test "remote: a goodbye is heard at once" {
+    let r = stage(room())
+    let t = two(r)
+    assert pay(t, 1) && watch_at(r, t, "bank") is .Some(_)
+    r.settle()
+    assert t.back.close(t.town)
+    r.settle()
+    assert parted(r, 1) == [Parted.Goodbye] && ends(r, t) == [Ended.Program]
+    // The links of the other side have ended.
+    let n: u64 = 0
+    for s in r.picture().states() { if s is .Link { side: 2, .. } { n += 1 } }
+    assert n == 0
+    assert pay(t, 2)
+    r.settle()
+    assert whys(r) == [Why.NotSent]
+    // This side can still end, without anybody who answers.
+    assert t.near.close(t.shop)
+    r.settle()
+    assert !pay(t, 3)
+    r.close()
+}
+
+test "remote: a system ends without a connection" {
+    let r = stage(room())
+    let t = two(r)
+    say(r, t, down())
+    assert pay(t, 1)
+    r.settle()
+    r.close()
+}
+
+test "remote: a side that does not read holds up nobody, and memory is limited" {
+    let r = stage(.{ max_actors: 16, mailbox: 16 })
+    let t = two_with(r, Setup { room: 4_000, longest: 1_000, largest: 1_000, ..setup("shop", "town") }, setup("town", "shop"))
+    r.settle()
+    let theirs: Vec<kvasir.actor.Id> = []
+    for i: u64 in 0..4 { theirs.push(link_at(t.back, i).id()) }
+    // Until the mailbox of the lane is full as well.
+    let sent: u64 = 0
+    let refused = false
+    for _ in 0..2_000 {
+        if pay(t, sent + 1) { sent += 1 } else { refused = true; break }
+        // Everybody else has all the time that it needs.
+        for _ in 0..100 {
+            let more = false
+            for id in r.ready() { if !theirs.contains(id) { more = r.turn(id) || more } }
+            if !more { break }
+        }
+    }
+    assert refused && sent < 300
+    // Nothing was lost, and it goes on when the other side reads.
+    r.settle()
+    assert bank_of(r).got == upto(sent) || bank_of(r).got.len() + backs_of(r).len() == sent
+    assert pay(t, sent + 1)
+    r.settle()
+    r.close()
+}
+
+test "remote: large messages hold up neither small ones nor signs of life" {
+    let r = stage(room())
+    let quick = Setup { patience: std.time.seconds(4), silence: std.time.seconds(2), pulse: std.time.millis(500), ..setup("shop", "town") }
+    let t = two_with(r, quick.clone(), Setup { me: "town", peer: "shop", ..quick })
+    r.settle()
+    // The lane for large messages of the other side gets no turn: it is still busy with one of them.
+    let busy = link_at(t.back, 3).id()
+    let large: Far<AsJson<Deal>, AsJson<u64>, Tm> = t.near.far_large("bank")
+    for _ in 0..5 { assert large.tell(t.shop, AsJson<Deal> { it: .Big { text: "x".repeat(200_000) } }).is_ok() }
+    for i in upto(100) {
+        assert pay(t, i)
+        for _ in 0..500 {
+            let next: Option<kvasir.actor.Id> = .None
+            for id in r.ready() { if id != busy { next = .Some(id); break } }
+            if next is .Some(id) { let _ = r.turn(id) } else { break }
+        }
+        // It is there before any time has passed.
+        assert bank_of(r).got.len() == i
+    }
+    // Much longer than the patience, and nobody is regarded as gone.
+    for _ in 0..100 {
+        let _ = r.tick()
+        for _ in 0..500 {
+            let next: Option<kvasir.actor.Id> = .None
+            for id in r.ready() { if id != busy { next = .Some(id); break } }
+            if next is .Some(id) { let _ = r.turn(id) } else { break }
+        }
+    }
+    assert r.now() > 10_000_000_000 && parted(r, 1).len() == 0 && parted(r, 2).len() == 0
+    r.settle()
+    assert bank_of(r).got.len() == 105 && backs_of(r).len() == 0
+    r.close()
+}
+
+test "remote: both flood each other, and nobody stands still" {
+    let r = stage(.{ max_actors: 20, mailbox: 16 })
+    let small = Setup { room: 2_000, longest: 1_000, largest: 1_000, ..setup("shop", "town") }
+    let hub: kvasir.actor.Ref<Word<Tm>> = r.start(Ta.Hub(Hub.new()))
+    let (b1, b2): (kvasir.actor.Ref<Tm>, kvasir.actor.Ref<Tm>) = (r.start(Ta.Bank(Bank {})), r.start(Ta.Bank(Bank {})))
+    let (shop, town) = (r.part(), r.part())
+    let n = begin_side(shop, 1, small, hub, [offer("bank", b1)])
+    let b = begin_side(town, 2, Setup { me: "town", peer: "shop", ..small }, hub, [offer("bank", b2)])
+    let (x, y): (u64, u64) = (0, 0)
+    for _ in 0..3_000 {
+        if far_of(n, "bank").tell(shop, AsJson<Deal> { it: .PaidIn { cents: 1 } }).is_ok() { x += 1 }
+        if far_of(b, "bank").tell(town, AsJson<Deal> { it: .PaidIn { cents: 1 } }).is_ok() { y += 1 }
+        let all = r.ready()
+        if all.len() > 0 { let _ = r.turn(all[0]) }
+    }
+    r.advance(std.time.seconds(3))
+    let got: u64 = 0
+    for s in r.picture().states() { if s is .Bank(k) { got += k.got.len() } }
+    let back: u64 = 0
+    for k: u8 in 1..3 { for m in notes_of(r, k) { if m is .Back(_) { back += 1 } } }
+    assert x > 100 && y > 100 && got + back == x + y
+    r.close()
+}
+
+test "remote: answers and ends that were meant for a program before its restart do not reach the new one" {
+    let r = stage(room())
+    // With one lane, everything has the same numbers again after the restart.
+    let t = two_with(r, Setup { lanes: 1, ..setup("shop", "town") }, Setup { lanes: 1, ..setup("town", "shop") })
+    let other: kvasir.actor.Ref<Tm> = r.start(Ta.Bank(Bank {}))
+    assert t.back.offer(t.town, offer("other", other))
+    r.settle()
+    assert ask_at(r, t, .Late, 60_000) is .Some(_) && watch_at(r, t, "bank") is .Some(_)
+    r.advance(std.time.millis(100))
+    say(r, t, down())
+    r.settle()
+    for i: u64 in 0..3 { let _ = r.me().tell(link_at(t.near, i), Tm.Trip { fresh: true }) }
+    r.settle()
+    say(r, t, up())
+    r.advance(std.time.seconds(3))
+    assert parted(r, 2) == [Parted.Restarted]
+    assert sums(r, t).len() == 0
+    assert ask_at(r, t, .Late, 60_000) is .Some(_) && watch_at(r, t, "other") is .Some(_)
+    r.settle()
+    let kept = bank_of(r).kept
+    assert kept.len() == 2
+    let _ = kept[0].give(t.town, AsJson<u64> { it: 99 })
+    r.settle()
+    assert kept[1].give(t.town, AsJson<u64> { it: 7 })
+    let _ = r.me().stop(t.bank.id())
+    r.settle()
+    assert sums(r, t) == [7i64]
+    let _ = r.me().stop(other.id())
+    r.settle()
+    assert ends(r, t) == [Ended.Actor]
+    r.close()
+}

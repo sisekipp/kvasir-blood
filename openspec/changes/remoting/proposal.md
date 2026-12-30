@@ -21,7 +21,7 @@ The concept comes from Apache Pekko: [Artery Remoting](https://pekko.apache.org/
 - Groups of machines that find each other, elect somebody or agree on who is alive. That is the cluster, the next change, and it will use links.
 - Spreading actors over machines by their name, and moving them.
 - Starting actors on another machine. An actor there can be asked to do that.
-- Encryption. Blood calls its own [unaudited and not for production](https://github.com/anomalyco/blood/blob/v0.0.26/pkg/README.md). Decision 7 says what to do meanwhile.
+- Encryption. Blood calls its own [unaudited and not for production](https://github.com/anomalyco/blood/blob/v0.0.26/pkg/README.md). Decision 8 says what to do meanwhile.
 - Messages that survive the end of both programs. A persistent actor can store them.
 - Talking to programs of Pekko or Akka.
 - gRPC for other systems and languages. That can be a package of its own, with the same `.proto` files.
@@ -39,5 +39,6 @@ None. Programs without a link do not change.
 ## Impact
 
 - A new package `remote` in the workspace. It is the first one of ours that needs the network itself, and only programs that use it have to grant that. It uses Blood's `proto`
-- `kvasir.actor` stays as it is, unless the implementation finds something missing
+- `kvasir.actor` gets four small additions that a link needs, see decision 12 of the design. `kvasir.testkit` can say until when time passes in a scene
+- `kvasir.remote.gen` makes the types for a `.proto` file
 - An example with two programs, a guide of its own, and a benchmark

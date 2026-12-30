@@ -1,0 +1,21 @@
+// What two links say to each other before they trust each other. `remote_gen` makes `greeting.blood`
+// from it.
+syntax = "proto3";
+package kvasir.remote.greeting;
+
+message Greeting {
+  uint32 version = 1;
+  // A new random number each time.
+  bytes nonce = 2;
+  // Which start of which program this is, and which of its sessions.
+  fixed64 program = 3;
+  uint32 count = 4;
+  uint32 lanes = 5;
+  // For a lane: the session of the other side that it belongs to.
+  fixed64 to_program = 6;
+  uint32 to_count = 7;
+  // HMAC-SHA256 over everything that was said before.
+  bytes proof = 8;
+  // How much of the stream of the other side has been dealt with.
+  uint64 got = 9;
+}

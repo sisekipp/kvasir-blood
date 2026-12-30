@@ -237,27 +237,57 @@ priv fn slot_forget<A: ?Discard, M: ?Discard + std.Portable + std.Storable, F: s
 pub fn Context.ask<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable, P: ?Discard + std.Portable + std.Storable + Protocol<M>, R: ?Discard + std.Portable + std.Storable + Protocol<M>>(
     c: Context<A, M, F>, to: Ref<P>, within: std.time.Duration, question: (move Reply<R>) -> P,
 ) -> Result<AskId, AskRefused<P>> needs { std.sys.Clock } {
-    let sys = c.sys
-    let mine = c.me.slot.to_u64()
-    let due = std.sys.Clock.now().saturating_add(ns_of(within))
-    let most: u64 = sys.config.mailbox
-    let id: u64 = 0
-    let at: u32 = 0
-    let v = sys.slots.view_linear()
-    let entered = v[mine].with { mut s => slot_enter(mut s, due, most) }
-    match entered {
-        .Busy => { return .Err(.Busy { msg: question(Reply<R> { to: c.me, number: 0, place: 0 }) }) }
-        .Stops => {}
-        .At { number, place, arm } => {
-            id = number
-            at = place
-            if arm { set_alarm(sys, Alarm { due, slot: c.me.slot, gen: c.me.gen }) }
+    match open_question(c, within) {
+        .None => .Err(.Busy { msg: question(Reply<R> { to: c.me, number: 0, place: 0 }) })
+        .Some(q) => send_question(c, to, q, question(Reply<R> { to: c.me, number: q.number, place: q.place }))
+    }
+}
+
+/// Like `ask`, for a question that may turn out to be impossible while it is built. If `question`
+/// answers `None`, nothing was asked, and there is no outcome.
+pub fn Context.ask_if<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable, P: ?Discard + std.Portable + std.Storable + Protocol<M>, R: ?Discard + std.Portable + std.Storable + Protocol<M>>(
+    c: Context<A, M, F>, to: Ref<P>, within: std.time.Duration, question: (move Reply<R>) -> Option<P>,
+) -> Result<Option<AskId>, AskRefused<P>> needs { std.sys.Clock } {
+    match open_question(c, within) {
+        .None => match move question(Reply<R> { to: c.me, number: 0, place: 0 }) { .Some(msg) => .Err(.Busy { msg: move msg }), .None => .Ok(.None) }
+        .Some(q) => match move question(Reply<R> { to: c.me, number: q.number, place: q.place }) {
+            .Some(msg) => match move send_question(c, to, q, move msg) { .Ok(id) => .Ok(.Some(id)), .Err(e) => .Err(move e) }
+            .None => { withdraw(c, q); .Ok(.None) }
         }
     }
-    match move deliver(sys, c.worker, to, question(Reply<R> { to: c.me, number: id, place: at })) {
-        .Ok(_) => .Ok(AskId { number: id })
+}
+
+@derive(Copy) priv struct Opened { number: u64, place: u32 }
+/// Notes a question before it is sent. `None` if the asker has too many. The number is 0 if it is
+/// stopping, because then it will not hear of anything.
+@inline
+priv fn open_question<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(c: Context<A, M, F>, within: std.time.Duration) -> Option<Opened> needs { std.sys.Clock } {
+    let sys = c.sys
+    let due = std.sys.Clock.now().saturating_add(ns_of(within))
+    let most: u64 = sys.config.mailbox
+    let v = sys.slots.view_linear()
+    patient(v[c.me.slot.to_u64()])
+    match v[c.me.slot.to_u64()].with({ mut s => slot_enter(mut s, due, most) }) {
+        .Busy => .None
+        .Stops => .Some(Opened { number: 0, place: 0 })
+        .At { number, place, arm } => {
+            if arm { set_alarm(sys, Alarm { due, slot: c.me.slot, gen: c.me.gen }) }
+            .Some(Opened { number, place })
+        }
+    }
+}
+priv fn withdraw<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(c: Context<A, M, F>, q: Opened) {
+    let v = c.sys.slots.view_linear()
+    v[c.me.slot.to_u64()].with { mut s => slot_withdraw(mut s, q.number, q.place) }
+}
+@inline
+priv fn send_question<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable, P: ?Discard + std.Portable + std.Storable + Protocol<M>>(
+    c: Context<A, M, F>, to: Ref<P>, q: Opened, move msg: P,
+) -> Result<AskId, AskRefused<P>> {
+    match move deliver(c.sys, c.worker, to, move msg) {
+        .Ok(_) => .Ok(AskId { number: q.number })
         .Err(e) => {
-            v[mine].with { mut s => slot_withdraw(mut s, id, at) }
+            withdraw(c, q)
             match move e { .Full { msg } => .Err(.Full { msg: move msg }), .Stopped { msg } => .Err(.Stopped { msg: move msg }) }
         }
     }
@@ -283,6 +313,7 @@ priv fn answer_to<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.P
         sys.callers.with { mut c => callers_tell(mut c, number, mut held) }
     } else if to.slot.to_u64() < sys.config.max_actors {
         let v = sys.slots.view_linear()
+        patient(v[to.slot.to_u64()])
         if v[to.slot.to_u64()].with({ mut s => slot_answered(mut s, to.gen, number, place, mut held) }) { push_actor(sys.ready, at, to.slot) }
     }
     match move held { .None => .Ok(()), .Some(m) => .Err(Late { answer: move m }) }

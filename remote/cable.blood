@@ -1,0 +1,33 @@
+/// The way to the network, as a service: `Sockets` is the real one, and a test can take another.
+namespace kvasir.remote
+
+/// What a link needs of the network. It names connections by numbers, and never waits: a bell rings
+/// when there may be something new.
+pub shareable service Cable {
+    /// A random number.
+    fn number() -> u64
+    /// Begins to connect.
+    fn call(to: std.sys.SocketAddr, label: str, bell: kvasir.actor.Bell) -> u64
+    /// Waits for connections that begin with this label. `None` if nobody can listen there.
+    fn wait(at: std.sys.SocketAddr, label: str, bell: kvasir.actor.Bell) -> Option<u64>
+    /// The newest connection that has come in for `wait`.
+    fn arrived(door: u64) -> Option<u64>
+    /// Writes what there is room for, from the byte `from` on. `None` if the connection is broken.
+    fn send(line: u64, bytes: std.bytes.Bytes, from: u64) -> Option<u64>
+    /// Reads up to `most` bytes, and 0 if there are none now. `None` if the connection is broken.
+    fn receive(line: u64, mut into: std.bytes.Bytes, most: u64) -> Option<u64>
+    fn hang_up(line: u64)
+    fn close(door: u64)
+}
+
+/// For programs and tests that only use a `Hub`.
+pub layer NoCable: Cable {
+    fn number() -> u64 { 0 }
+    fn call(_to: std.sys.SocketAddr, _label: str, _bell: kvasir.actor.Bell) -> u64 { 0 }
+    fn wait(_at: std.sys.SocketAddr, _label: str, _bell: kvasir.actor.Bell) -> Option<u64> { .None }
+    fn arrived(_door: u64) -> Option<u64> { .None }
+    fn send(_line: u64, _bytes: std.bytes.Bytes, _from: u64) -> Option<u64> { .None }
+    fn receive(_line: u64, mut _into: std.bytes.Bytes, _most: u64) -> Option<u64> { .None }
+    fn hang_up(_line: u64) {}
+    fn close(_door: u64) {}
+}

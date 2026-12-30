@@ -38,7 +38,7 @@ fn nap_set(sys: System<u64, u64, u64>, mut n: Nap, k: u8, after: u8, every: u8) 
     let due = n.time + after
     let r = slots[1].with { mut s => slot_set(mut s, k.to_u64(), due.to_u64(), every.to_u64(), 4) }
     let .Ok(arm) = r else { return false }
-    n = with_bell_of(Nap { acts: n.acts - 1, arm: if arm { due } else { 0 }, ..n }, k, Bell { from: due })
+    n = with_bell_of(Nap { acts: n.acts - 1, arm: if arm { due } else { 0 }, ..n }, k, Chime { from: due })
     true
 }
 fn nap_step(sys: System<u64, u64, u64>, mut n: Nap, a: Nudge) -> bool {
@@ -47,7 +47,7 @@ fn nap_step(sys: System<u64, u64, u64>, mut n: Nap, a: Nudge) -> bool {
         .Set(after) => { return nap_set(sys, mut n, 0, after, 0) }
         .Repeat => { return nap_set(sys, mut n, 1, 1, 1) }
         .Cancel(k) => {
-            n = with_bell_of(Nap { acts: n.acts - 1, ..n }, k, Bell {})
+            n = with_bell_of(Nap { acts: n.acts - 1, ..n }, k, Chime {})
             return slots[1].with { mut s => slot_unset(mut s, k.to_u64()) }
         }
         .Arm => { nap_alarm(sys, n.arm); n.arm = 0 }
@@ -60,7 +60,7 @@ fn nap_step(sys: System<u64, u64, u64>, mut n: Nap, a: Nudge) -> bool {
             let after = nap_look(sys, n)
             for k: u8 in 0..2 {
                 let (x, y) = (bell_of(before, k), bell_of(after, k))
-                if y.due != x.due { n = with_bell_of(n, k, Bell { last: if y.every == 0 { x.due } else { y.due - y.every }, ..bell_of(n, k) }) }
+                if y.due != x.due { n = with_bell_of(n, k, Chime { last: if y.every == 0 { x.due } else { y.due - y.every }, ..bell_of(n, k) }) }
             }
         }
         .Rearm => { nap_alarm(sys, n.rearm); n.rearm = 0 }
@@ -75,7 +75,7 @@ fn nap_step(sys: System<u64, u64, u64>, mut n: Nap, a: Nudge) -> bool {
                 .Rang(k) => {
                     let b = bell_of(old, k)
                     let wrong = !b.set || b.last > n.time || b.last < b.from || b.last <= b.told
-                    n = with_bell_of(Nap { wrong: n.wrong || wrong, ..n }, k, if b.every == 0 { Bell {} } else { Bell { told: b.last, ..b } })
+                    n = with_bell_of(Nap { wrong: n.wrong || wrong, ..n }, k, if b.every == 0 { Chime {} } else { Chime { told: b.last, ..b } })
                 }
                 .Mail => {}
                 _ => { return false }
@@ -87,9 +87,9 @@ fn nap_step(sys: System<u64, u64, u64>, mut n: Nap, a: Nudge) -> bool {
             let started = false
             for _ in 0..3 { if !started && nap_turn(sys, false) == Nudged.Start { started = true } }
             if !started { return false }
-            n = Nap { renewed: true, acts: 2, b0: Bell {}, b1: Bell {}, ..n }
+            n = Nap { renewed: true, acts: 2, b0: Chime {}, b1: Chime {}, ..n }
         }
-        .End => { let _ = nap_turn(sys, true); n = Nap { over: true, acts: 0, b0: Bell {}, b1: Bell {}, ..n } }
+        .End => { let _ = nap_turn(sys, true); n = Nap { over: true, acts: 0, b0: Chime {}, b1: Chime {}, ..n } }
         .Tick => n.time += 1
     }
     true
@@ -97,14 +97,14 @@ fn nap_step(sys: System<u64, u64, u64>, mut n: Nap, a: Nudge) -> bool {
 
 /// What the actor's place says, on top of what is remembered here.
 fn nap_look(sys: System<u64, u64, u64>, known: Nap) -> Nap {
-    let n = Nap { b0: Bell { last: known.b0.last, told: known.b0.told, from: known.b0.from }, b1: Bell { last: known.b1.last, told: known.b1.told, from: known.b1.from },
+    let n = Nap { b0: Chime { last: known.b0.last, told: known.b0.told, from: known.b0.from }, b1: Chime { last: known.b1.last, told: known.b1.told, from: known.b1.from },
         first: 0, yields: false, mail: 0, armed: 0, bells: 0, ..known }
     let slots = sys.slots.view_linear()
     slots[1].with { mut s => if s.gen == ASKER.gen && s.phase == Phase.Running {
         n.mail = s.mail.len.to_u8()
         if has_asks(s) { with_asks(mut s) { mut k =>
             for key: u8 in 0..2 { if k.timers.set.lookup(key.to_u64()) is .Some(t) {
-                n = with_bell_of(n, key, Bell { set: true, due: if t.due == NEVER { 0 } else { t.due.to_u8() }, every: t.every.to_u8(), rung: t.rung, ..bell_of(n, key) })
+                n = with_bell_of(n, key, Chime { set: true, due: if t.due == NEVER { 0 } else { t.due.to_u8() }, every: t.every.to_u8(), rung: t.rung, ..bell_of(n, key) })
             } }
             if k.timers.rung.front() is .Some(x) { n.first = x.to_u8() }
             n.yields = k.timers.yields

@@ -5,7 +5,7 @@
 namespace kvasir.actor
 
 @derive(Copy, Eq, Hash)
-struct Bell {
+struct Chime {
     set: bool = false,
     /// When it rings next, 0 if not again, and its interval, 0 if it rings once.
     due: u8 = 0, every: u8 = 0,
@@ -18,7 +18,7 @@ struct Bell {
 @derive(Copy, Eq, Hash)
 struct Nap {
     /// Timer 0 rings once, timer 1 again and again.
-    b0: Bell = Bell {}, b1: Bell = Bell {},
+    b0: Chime = Chime {}, b1: Chime = Chime {},
     time: u8 = 0,
     /// Which one has rung first, if both have.
     first: u8 = 0,
@@ -43,8 +43,8 @@ enum Nudge { Set(u8), Repeat, Cancel(u8), Arm, Ring(u8), Rearm, Purge(u8), Send,
     /// The last moment, and how many messages there are.
     dusk: u8 = 3, letters: u8 = 2 }
 
-fn bell_of(n: Nap, k: u8) -> Bell { if k == 0 { n.b0 } else { n.b1 } }
-fn with_bell_of(n: Nap, k: u8, b: Bell) -> Nap { if k == 0 { Nap { b0: b, ..n } } else { Nap { b1: b, ..n } } }
+fn bell_of(n: Nap, k: u8) -> Chime { if k == 0 { n.b0 } else { n.b1 } }
+fn with_bell_of(n: Nap, k: u8, b: Chime) -> Nap { if k == 0 { Nap { b0: b, ..n } } else { Nap { b1: b, ..n } } }
 fn entries(n: Nap, due: u8) -> u32 { (n.bells >> (due.to_u32() * 4)) & 15 }
 /// The scheduler throws out what is there more than once. Here this happens at the third time.
 fn more_entries(n: Nap, due: u8) -> Nap { if entries(n, due) == 2 { n } else { Nap { bells: n.bells + (1u32 << (due.to_u32() * 4)), ..n } } }
@@ -56,7 +56,7 @@ fn tidy_nap(n: Nap) -> Nap { if n.b0.rung && n.b1.rung { n } else { Nap { first:
 fn put_bell(m: Sleeper, n: Nap, k: u8, after: u8, every: u8) -> Nap {
     let old = bell_of(n, k)
     let due = n.time + after
-    let b = if m.snag == Snag.OldTime && old.set && old.due != 0 { Bell { every, from: due, ..old } } else { Bell { set: true, due, every, from: due } }
+    let b = if m.snag == Snag.OldTime && old.set && old.due != 0 { Chime { every, from: due, ..old } } else { Chime { set: true, due, every, from: due } }
     let x = tidy_nap(with_bell_of(Nap { acts: n.acts - 1, ..n }, k, b))
     if x.armed == 0 || (due < x.armed && m.snag != Snag.IgnoresEarlier) { Nap { armed: due, arm: due, ..x } } else { x }
 }
@@ -67,14 +67,14 @@ fn ring_bell(m: Sleeper, n: Nap, k: u8) -> Nap {
     let last = b.due + steps * b.every
     let next: u8 = if b.every == 0 { 0 } else if m.snag == Snag.ToldTwice { b.due + 1 } else if m.snag == Snag.Drifts { n.time + b.every + 1 } else { last + b.every }
     let other = bell_of(n, 1 - k)
-    with_bell_of(if other.rung { Nap { first: if b.rung { n.first } else { 1 - k }, ..n } } else { n }, k, Bell { due: next, rung: true, last, ..b })
+    with_bell_of(if other.rung { Nap { first: if b.rung { n.first } else { 1 - k }, ..n } } else { n }, k, Chime { due: next, rung: true, last, ..b })
 }
 /// The handler is told of timer `k`.
 fn tell_bell(n: Nap, k: u8) -> Nap {
     let b = bell_of(n, k)
     // Something new, whose time has come, of a timer that is set.
     let wrong = !b.set || b.last > n.time || b.last < b.from || b.last <= b.told
-    let x = with_bell_of(Nap { wrong: n.wrong || wrong, yields: true, ..n }, k, if b.every == 0 { Bell {} } else { Bell { rung: false, told: b.last, ..b } })
+    let x = with_bell_of(Nap { wrong: n.wrong || wrong, yields: true, ..n }, k, if b.every == 0 { Chime {} } else { Chime { rung: false, told: b.last, ..b } })
     tidy_nap(x)
 }
 
@@ -99,8 +99,8 @@ impl verify.Model<Nap, Nudge> for Sleeper {
                 if !inside || !bell_of(n, k).set { return .None }
                 let b = bell_of(n, k)
                 let x = Nap { acts: n.acts - 1, ..n }
-                if m.snag == Snag.CancelledRings && b.rung { return .Some(with_bell_of(x, k, Bell { rung: true, last: b.last })) }
-                .Some(tidy_nap(with_bell_of(x, k, Bell {})))
+                if m.snag == Snag.CancelledRings && b.rung { return .Some(with_bell_of(x, k, Chime { rung: true, last: b.last })) }
+                .Some(tidy_nap(with_bell_of(x, k, Chime {})))
             }
             .Arm => if n.arm != 0 { .Some(Nap { arm: 0, ..more_entries(n, n.arm) }) } else { .None }
             .Ring(due) => {
@@ -128,10 +128,10 @@ impl verify.Model<Nap, Nudge> for Sleeper {
             .Renew => {
                 if n.arm != 0 || n.renewed || n.over { return .None }
                 let x = Nap { renewed: true, acts: 2, ..n }
-                if m.snag == Snag.KeepsOnRenew { return .Some(Nap { b0: Bell { told: m.dusk, ..n.b0 }, b1: Bell { told: m.dusk, ..n.b1 }, ..x }) }
-                .Some(Nap { b0: Bell {}, b1: Bell {}, armed: 0, first: 0, yields: false, ..x })
+                if m.snag == Snag.KeepsOnRenew { return .Some(Nap { b0: Chime { told: m.dusk, ..n.b0 }, b1: Chime { told: m.dusk, ..n.b1 }, ..x }) }
+                .Some(Nap { b0: Chime {}, b1: Chime {}, armed: 0, first: 0, yields: false, ..x })
             }
-            .End => if n.arm != 0 || n.over { .None } else { .Some(Nap { b0: Bell {}, b1: Bell {}, armed: 0, first: 0, yields: false, mail: 0, acts: 0, over: true, ..n }) }
+            .End => if n.arm != 0 || n.over { .None } else { .Some(Nap { b0: Chime {}, b1: Chime {}, armed: 0, first: 0, yields: false, mail: 0, acts: 0, over: true, ..n }) }
             .Tick => if n.time < m.dusk { .Some(Nap { time: n.time + 1, ..n }) } else { .None }
         }
     }

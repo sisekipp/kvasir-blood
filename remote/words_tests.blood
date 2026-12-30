@@ -1,0 +1,257 @@
+/// The greeting and the frames, with everything that somebody else can write into a connection.
+namespace kvasir.remote
+
+/// Different numbers every time, and no network.
+layer Numbers(first: u64): Cable {
+    let next: std.sync.Atomic<u64> = std.sync.Atomic.new(first)
+    fn number() -> u64 { next.fetch_add(7_919, .SeqCst) }
+    fn call(_to: std.sys.SocketAddr, _label: str, _bell: kvasir.actor.Bell) -> u64 { 0 }
+    fn wait(_at: std.sys.SocketAddr, _label: str, _bell: kvasir.actor.Bell) -> Option<u64> { .None }
+    fn arrived(_door: u64) -> Option<u64> { .None }
+    fn send(_line: u64, _bytes: std.bytes.Bytes, _from: u64) -> Option<u64> { .None }
+    fn receive(_line: u64, mut _into: std.bytes.Bytes, _most: u64) -> Option<u64> { .None }
+    fn hang_up(_line: u64) {}
+    fn close(_door: u64) {}
+}
+/// Two sides that greet each other without a network. `heard` is what the waiting side was told.
+struct Hall { shop: Line<Tm>, town: Line<Tm>, me: Side, you: Side }
+fn hall(r: kvasir.actor.Rehearsal<Labs, Ta, Tm, Tf>) -> Hall {
+    let hub: kvasir.actor.Ref<Word<Tm>> = r.me().self_ref()
+    let road = Road<Tm>.Hub { to: hub }
+    Hall { shop: line_new(setup("shop", "town"), road, true, 1), town: line_new(setup("town", "shop"), road, false, 1),
+        me: Side { mine: Life { program: 5, count: 1 }, lanes: 2, to: .Some(Life { program: 6, count: 1 }), got: 3 },
+        you: Side { mine: Life { program: 6, count: 1 }, lanes: 2, to: .Some(Life { program: 5, count: 1 }), got: 0 } }
+}
+fn Hall.call(mut h: Hall) -> Pipe needs { Cable } { h.shop.greet(1, h.me, 0); if h.shop.now is .Some(p) { p.clone() } else { pipe_new(1, 0) } }
+/// Takes what is to be written.
+fn Pipe.words(mut p: Pipe) -> Vec<u8> { let v = p.w.view().to_vec(); p.w.drop(v.len()); v }
+fn Pipe.hears(mut p: Pipe, b: Vec<u8>) { p.inn.data.push_bytes(b.view_of()) }
+
+test "greeting: it arrives in single bytes" {
+    let r = stage(room())
+    provide { Numbers(1) } {
+        let h = hall(r)
+        let p = h.call()
+        let q = pipe_new(2, 0)
+        let (ours, theirs) = (Seen.Nothing, Seen.Nothing)
+        for _ in 0..3 {
+            for b in p.words() { q.hears([b]); let s = h.town.listen(mut q, h.you); if !(s is .Nothing) { theirs = s } }
+            for b in q.words() { p.hears([b]); let s = h.shop.listen(mut p, h.me); if !(s is .Nothing) { ours = s } }
+        }
+        assert ours is .Proved { theirs: Life { program: 6, count: 1 }, got: .None }
+        assert theirs is .Proved { theirs: Life { program: 5, count: 1 }, got: .Some(3) }
+        assert !p.broken && !q.broken && p.stage == Stage.Proved && q.stage == Stage.Proved
+    }
+    r.close()
+}
+
+test "greeting: a recorded one is worth nothing" {
+    let r = stage(room())
+    provide { Numbers(1) } {
+        let h = hall(r)
+        let p = h.call()
+        let q = pipe_new(2, 0)
+        let hello = p.words()
+        q.hears(hello.clone())
+        assert h.town.listen(mut q, h.you) is .Nothing
+        let welcome = q.words()
+        p.hears(welcome.clone())
+        assert h.shop.listen(mut p, h.me) is .Proved { .. }
+        let proof = p.words()
+        q.hears(proof.clone())
+        assert h.town.listen(mut q, h.you) is .Proved { .. }
+        // Somebody plays the caller again.
+        let one = pipe_new(3, 0)
+        one.hears(hello.clone())
+        assert h.town.listen(mut one, h.you) is .Nothing
+        one.hears(proof.clone())
+        assert h.town.listen(mut one, h.you) is .Refused(.Key)
+        // Somebody plays the side that waits again.
+        let two = h.call()
+        two.hears(welcome.clone())
+        assert h.shop.listen(mut two, h.me) is .Refused(.Key)
+        // Somebody sends the caller's own words back, or the proof of the other side.
+        let three = h.call()
+        let own = three.words()
+        three.hears(own)
+        assert !(h.shop.listen(mut three, h.me) is .Proved { .. })
+        let four = pipe_new(4, 0)
+        four.hears(hello.clone())
+        assert h.town.listen(mut four, h.you) is .Nothing
+        let mirror = four.words()
+        four.hears(mirror)
+        assert h.town.listen(mut four, h.you) is .Refused(.Key)
+    }
+    r.close()
+}
+
+test "greeting: a lane does not join another session, and another version is refused" {
+    let r = stage(room())
+    provide { Numbers(1) } {
+        let h = hall(r)
+        // The program over there was started again, or has given up the session.
+        for old in [Life { program: 4, count: 1 }, Life { program: 5, count: 0 }] {
+            let p = h.call()
+            let q = pipe_new(2, 0)
+            q.hears(p.words())
+            assert h.town.listen(mut q, Side { to: .Some(old), ..h.you }) is .Nothing
+            assert q.broken && q.w.len() == 0
+        }
+        let q = pipe_new(2, 0)
+        let next = pipe_new(9, 0)
+        next.say(kvasir.remote.greeting.Greeting { version: VERSION + 1, nonce: nonce() })
+        q.hears(next.words())
+        assert h.town.listen(mut q, h.you) is .Refused(.Version)
+    }
+    r.close()
+}
+
+/// Changes or adds some bytes.
+fn spoil(mut tape: std.Tape, b: Vec<u8>) -> Vec<u8> {
+    let v = b.clone()
+    match tape.pick(4) {
+        0 => { let n = tape.pick(300); v = []; for _ in 0..n { v.push(tape.pick(256).to_u8()) } }
+        1 => if v.len() > 0 { v.truncate(tape.pick(v.len())); }
+        2 => for _ in 0..1 + tape.pick(4) { if v.len() > 0 { let i = tape.pick(v.len()); v[i] = v[i] ^ (1 + tape.pick(255)).to_u8() } }
+        _ => { let n = tape.pick(270); v = [n.to_u8(), (n >> 8).to_u8(), 0, 0]; for _ in 0..n { v.push(if tape.pick(8) == 0 { tape.pick(256).to_u8() } else { GREET }) } }
+    }
+    v
+}
+
+fn stranger(r: kvasir.actor.Rehearsal<Labs, Ta, Tm, Tf>, seed: u64, mut tape: std.Tape) -> bool {
+    provide { Numbers(seed) } {
+        let h = hall(r)
+        let p = h.call()
+        let q = pipe_new(2, 0)
+        let hello = p.words()
+        let bad = spoil(mut tape, hello)
+        if bad == hello { return true }
+        q.hears(bad)
+        for _ in 0..3 { if h.town.listen(mut q, h.you) is .Proved { .. } { return false } }
+        let k = pipe_new(3, 0)
+        k.hears(hello)
+        let _ = h.town.listen(mut k, h.you)
+        let welcome = k.words()
+        let odd = spoil(mut tape, welcome)
+        if odd == welcome { return true }
+        p.hears(odd)
+        for _ in 0..3 { if h.shop.listen(mut p, h.me) is .Proved { .. } { return false } }
+        k.hears(spoil(mut tape, hello))
+        for _ in 0..3 { if h.town.listen(mut k, h.you) is .Proved { .. } { return false } }
+        true
+    }
+}
+/// Any frames after the proof, as a program with a mistake could send them. Nothing may trap.
+fn nonsense(r: kvasir.actor.Rehearsal<Labs, Ta, Tm, Tf>, mut tape: std.Tape) -> bool {
+    let (c, bank) = (r.part(), r.part())
+    let l = lane_end(false, 0, c, bank)
+    let k = lane_end(true, 0, c, bank)
+    k.track.open = true
+    let known = [NAME, TELL, ASK, ANSWER, NONE, BACK, WATCH, ENDED, LEAVE, ACK, PING, GONE]
+    for _ in 0..40 {
+        let body: Vec<u8> = []
+        let kind = if tape.pick(20) == 0 { tape.pick(256).to_u8() } else { known[tape.pick(known.len())] }
+        if kind == NAME { body.push_bytes(std.bytes.of_str(if tape.pick(3) == 0 { "other" } else { "bank" })) } else { for _ in 0..tape.pick(4) { for i: u64 in 0..4 { body.push(if i == 0 { tape.pick(4).to_u8() } else { 0 }) } } }
+        if tape.pick(4) == 0 { body = spoil(mut tape, body) }
+        if tape.pick(3) == 0 { k.post("bank", [1, 2], .None); let b = std.bytes.Bytes.new(); k.track.fill(mut b) }
+        provide { kvasir.actor.RehearsalClock(r.now()) } { let _ = l.take(kind, body.view_of(), c); let _ = k.take(kind, body.view_of(), c) }
+    }
+    while move r.next_of(bank) is .Some(e) { let _ = move e }
+    true
+}
+
+test "strangers: nobody is let in with changed words" (seed: u64, mut tape: std.Tape) { let r = stage(room()); let ok = stranger(r, seed, mut tape); r.close(); assert ok }
+test "strangers: frames without sense do no harm" (seed: u64, mut tape: std.Tape) { let r = stage(room()); let ok = nonsense(r, mut tape); r.close(); assert ok }
+/// For `--fuzz`, which only takes tests with fibers. The fork makes it one.
+test "strangers: both, for fuzzing" (seed: u64, mut tape: std.Tape) {
+    let ok = provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        scope { let one = fork { () }; one.join_ok() }
+        let r = stage(room())
+        let fine = stranger(r, seed, mut tape) && nonsense(r, mut tape)
+        r.close()
+        fine
+    }
+    assert ok
+}
+
+test "names: similar ones are divided among the lanes" {
+    for lanes: u64 in 2..5 {
+        let n: Vec<u64> = [0, 0, 0, 0]
+        for i: u64 in 0..1000 { let name = "account-$i"; n[mixed(name.hash()) % lanes] += 1 }
+        for k in 0..lanes { assert n[k] > 800 / lanes }
+    }
+}
+
+test "news: a hundred thousand messages come back in order, and none moves the others" {
+    let n = News {}
+    for i: u64 in 0..100_000 { n.push(.Back(Back { name: "bank", why: .NotSent, body: [(i % 251).to_u8()] })) }
+    for i: u64 in 0..100_000 { let x = n.next(); if x is .Some(.Back(b)) { assert b.body[0] == (i % 251).to_u8() } else { assert false } }
+    assert n.next() is .None && n == News {}
+    n.push(.Met)
+    assert n.next() is .Some(.Met) && n.is_empty()
+}
+
+test "greeting: the newest connection counts, even if the old one seems to work" {
+    let r = stage(room())
+    provide { Numbers(1) } { provide { kvasir.actor.RehearsalClock(0) } {
+        let h = hall(r)
+        let p = h.call()
+        let q = pipe_new(2, 0)
+        q.hears(p.words())
+        assert h.town.listen(mut q, h.you) is .Nothing
+        p.hears(q.words())
+        assert h.shop.listen(mut p, h.me) is .Proved { .. }
+        q.hears(p.words())
+        // Nobody has told this side that the other one has given up its old connection.
+        let old = pipe_new(9, 0)
+        old.stage = .Proved
+        h.town.now = .Some(move old)
+        h.town.guest = .Some(move q)
+        assert h.town.work(r.part(), h.you, 0) is .Proved { .. }
+        let line: u64 = 0
+        if h.town.now is .Some(x) { line = x.line }
+        assert line == 2 && h.town.guest is .None
+    } }
+    r.close()
+}
+
+test "strangers: whoever says too much is sent away before it has said it" {
+    let r = stage(room())
+    provide { Numbers(1) } {
+        let h = hall(r)
+        let q = pipe_new(2, 0)
+        // The length of a greeting that nobody would send.
+        q.hears([0, 1, 1, 0])
+        assert h.town.listen(mut q, h.you) is .Nothing && q.broken
+    }
+    r.close()
+}
+
+test "strangers: a frame that is longer than allowed ends the session at once" {
+    let r = stage(room())
+    let t = two(r)
+    r.settle()
+    // Straight into the connections of all lanes, as if the other side had sent it.
+    for line: u64 in 2..10 { let _ = r.me().tell(t.hub, Word<Tm> { what: .Push { line, bytes: [255, 255, 255, 127, TELL] } }) }
+    r.settle()
+    assert parted(r, 1).len() > 0
+    r.advance(std.time.seconds(2))
+    assert pay(t, 5)
+    r.settle()
+    assert bank_of(r).got == [5u64]
+    r.close()
+}
+
+test "lanes: nothing is kept of what is over" {
+    let r = stage(room())
+    let t = two(r)
+    for i in upto(50) { assert pay(t, i) && ask_at(r, t, .HowMuch, 1_000) is .Some(_) && watch_at(r, t, "nobody") is .Some(_); r.settle() }
+    r.advance(std.time.seconds(2))
+    let _ = r.me().stop(t.bank.id())
+    r.settle()
+    for s in r.picture().states() { if s is .Link { link, .. } { if link.part is .Lane(x) {
+        let l = x.view()
+        assert l.asks.all.len() == 0 && l.theirs.all.len() == 0 && l.eyes.len() == 0 && l.seen.len() == 0 && l.track.out.len() == 0
+    } } }
+    r.close()
+}

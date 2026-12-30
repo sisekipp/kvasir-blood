@@ -1,0 +1,305 @@
+namespace kvasir.remote
+
+/// One of the actors that connect this program with another one: the control, or one of its lanes.
+/// `open` starts them, and the application gives each of its events to `handle`.
+@derive(Eq, Hash, Show)
+pub struct Link<M> { priv part: Part<M> }
+/// In boxes, so that the state type of an application does not grow by a kilobyte.
+@derive(Eq, Hash, Show)
+enum Part<M> { Control(Box<Control<M>>), Lane(Box<Lane<M>>), Moved }
+
+/// Why a link cannot go on.
+@derive(Copy, Eq, Hash, Show)
+pub enum Trouble {
+    /// Somebody else listens at this address, or it is not one of this machine. Trying again later
+    /// can help.
+    CannotListen,
+    /// One of the lanes has ended.
+    LaneLost,
+    /// The mailbox size of the system is too small for its timers.
+    TooManyTimers,
+}
+
+/// How to reach the other program, and what holds between the two.
+@derive(Eq, Hash, Show)
+pub struct Setup {
+    /// The names of this program and of the other one. The other side has them the other way round.
+    pub me: str,
+    pub peer: str,
+    /// Both sides need the same one.
+    pub key: Key,
+    /// How many connections share the messages. Both sides need the same number.
+    pub lanes: LaneCount = 2,
+    /// When nothing was heard for so long, the other program is regarded as gone.
+    pub patience: std.time.Duration = std.time.Duration { ns: 30_000_000_000 },
+    /// When nothing was heard for so long, the connection is made again.
+    pub silence: std.time.Duration = std.time.Duration { ns: 5_000_000_000 },
+    /// How often a sign of life is sent.
+    pub pulse: std.time.Duration = std.time.Duration { ns: 1_000_000_000 },
+    /// How many bytes may wait in each lane. Then its mailbox fills up, and senders are refused.
+    pub room: u64 = 8_388_608,
+    /// The longest message for `Peer.far`, and for `Peer.far_large`, in bytes.
+    pub longest: BodySize = 262_144,
+    pub largest: BodySize = 16_777_216,
+}
+pub type LaneCount = u64 where self >= 1 && self <= 64
+pub type BodySize = u64 where self >= 1 && self <= 1073741824
+/// The longest name of a program, in bytes.
+pub const MAX_PROGRAM: u64 = 64
+
+/// The control: greets, gives signs of life, and decides when the other program is gone.
+@derive(Eq, Hash, Show)
+struct Control<M> {
+    setup: Setup,
+    line: Line<M>,
+    state: State = State { mine: Life { program: 0, count: 1 }, phase: Phase.Unmet },
+    /// Why the last session is over, and who has begun the next one already.
+    why: Parted = Parted.Silent,
+    next: Option<Life> = .None,
+    /// When something was heard last, and when the next sign of life is due.
+    heard: u64 = 0, pulse: u64 = 0,
+    lanes: Vec<Attendant<M>>,
+    closing: bool = false,
+    refused: Option<Refusal> = .None,
+    news: News = News {},
+    armed: u64 = NOTHING,
+}
+/// What the control knows of a lane.
+@derive(Eq, Hash, Show)
+struct Attendant<M> { who: Option<kvasir.actor.Id> = .None, seen: Option<State> = .None, reply: Option<kvasir.actor.Reply<Word<M>>> = .None }
+
+/// Every event of a link. It answers what the handler has to answer. Afterwards, `next` says what the
+/// application should know.
+pub fn Link.handle<A: ?Discard + std.Portable + std.Storable, M: std.Portable + std.Storable + Carries + kvasir.actor.Protocol<M>, F: std.Portable + std.Storable>(
+    mut l: Link<M>, move e: kvasir.actor.Event<M, F>, c: kvasir.actor.Context<A, M, F>,
+) -> Result<kvasir.actor.Next, Trouble> needs { Cable, std.sys.Clock } {
+    let one: Part<M> = .Moved
+    std.mem.swap(mut l.part, mut one)
+    match move one {
+        .Lane(x) => { let y = move x; let one = y.view_of_mut(); let next = one[0].handle(move e, c); l.part = .Lane(move y); next }
+        .Control(x) => { let y = move x; let one = y.view_of_mut(); let next = one[0].handle(move e, c); l.part = .Control(move y); next }
+        .Moved => .Ok(.Continue)
+    }
+}
+/// The next piece of news, and a message that has come back is one of them.
+pub fn Link.next<M>(mut l: Link<M>) -> Option<Notice> {
+    if match l.part { .Lane(x) => x.view().news.is_empty(), .Control(x) => x.view().news.is_empty(), .Moved => true } { return .None }
+    let one: Part<M> = .Moved
+    std.mem.swap(mut l.part, mut one)
+    let first: Option<Notice> = .None
+    match move one {
+        .Lane(x) => { let y = move x; let one = y.view_of_mut(); first = one[0].news.next(); l.part = .Lane(move y) }
+        .Control(x) => { let y = move x; let one = y.view_of_mut(); first = one[0].news.next(); l.part = .Control(move y) }
+        .Moved => {}
+    }
+    first
+}
+/// What the application has not been told yet. There can be a hundred thousand messages that come back
+/// at once, so taking the first one must not move the others.
+@derive(Eq, Hash, Show)
+struct News { all: Vec<Option<Notice>> = [], told: u64 = 0 }
+fn News.is_empty(n: News) -> bool { n.told == n.all.len() }
+fn News.push(mut n: News, move x: Notice) { n.all.push(.Some(move x)) }
+fn News.next(mut n: News) -> Option<Notice> {
+    if n.is_empty() { return .None }
+    let one: Option<Notice> = .None
+    std.mem.swap(mut n.all[n.told], mut one)
+    n.told += 1
+    if n.is_empty() { n.all.clear(); n.told = 0 }
+    one
+}
+
+/// For `renew`: the same link, whose session goes on with a new connection. A link that begins with
+/// `open` instead has forgotten everything, and is a new program for the other side.
+pub fn Link.renewed<M>(move l: Link<M>) -> Link<M> { move l }
+
+/// For `finish`: says goodbye, so that the other program knows at once.
+pub fn Link.finish<M>(l: Link<M>) needs { Cable } {
+    match l.part {
+        .Control(x) => {
+            let l = x.view()
+            if l.line.now is .Some(p) && p.stage == Stage.Proved && l.line.road is .Cable { .. } {
+                let w = p.w.clone()
+                loose(mut w.data, BYE, 0)
+                let _ = Cable.send(p.line, w.data, w.head)
+            }
+            l.line.finish()
+        }
+        .Lane(x) => x.view().line.finish()
+        .Moved => {}
+    }
+}
+fn Line.finish<M>(l: Line<M>) needs { Cable } {
+    if l.road is .Hub { .. } { return }
+    if l.now is .Some(p) { Cable.hang_up(p.line) }
+    if l.guest is .Some(p) { Cable.hang_up(p.line) }
+    for s in l.stale { Cable.hang_up(s) }
+    if l.door is .Some(d) { Cable.close(d) }
+}
+
+@inline
+fn nanos(d: std.time.Duration) -> u64 { if d.ns > 0 { d.ns.to_u64() } else { 0 } }
+
+fn Control.handle<A: ?Discard + std.Portable + std.Storable, M: std.Portable + std.Storable + Carries, F: std.Portable + std.Storable>(
+    mut l: Control<M>, move e: kvasir.actor.Event<M, F>, c: kvasir.actor.Context<A, M, F>,
+) -> Result<kvasir.actor.Next, Trouble> needs { Cable, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    match move e {
+        .Message(m) => if Carries.open(move m) is .Some(w) {
+            match w.what {
+                .Heed { lane, who, seen, reply } => {
+                    let i = lane - 1
+                    if i < l.lanes.len() {
+                        if l.lanes[i].who != .Some(who) { c.watch(who) }
+                        l.lanes[i] = Attendant<M> { who: .Some(who), seen, reply: .Some(reply.clone()) }
+                    }
+                }
+                .Stuck(s) => if s == l.state { l.part_with(.Silent, .None) }
+                .Close => { l.closing = true; l.farewell(c); l.part_with(.Closed, .None) }
+                _ => {}
+            }
+        }
+        .Answered { ask, msg } => if Carries.open(move msg) is .Some(w) { let _ = l.line.heard(ask, w, l.side(), now) }
+        .WatchedEnded { id } => for x in l.lanes { if x.who == .Some(id) && !l.closing { return .Err(.LaneLost) } }
+        .Started => {
+            l.line.renewed()
+            l.armed = NOTHING
+            l.heard = now
+            if l.state.mine.program == 0 {
+                // A hub is for tests, which want to see the same every time.
+                l.state.mine.program = if l.line.road is .Hub { .. } { (c.id().hash() ^ now) | 1 } else { Cable.number() | 1 }
+            }
+            for x in l.lanes { if x.who is .Some(id) { c.watch(id) } }
+        }
+        .Timer { key } => if key == TICK { l.armed = NOTHING }
+        _ => {}
+    }
+    l.flow(c, now)
+}
+fn Control.side<M>(l: Control<M>) -> Side { Side { mine: l.state.mine, lanes: l.setup.lanes.to_u32(), to: .None, got: 0 } }
+
+/// Whether all lanes know of the present state. Lanes that have not begun have nothing to end.
+fn Control.is_settled<M>(l: Control<M>) -> bool { for x in l.lanes { if x.who is .Some(_) && x.seen != .Some(l.state) { return false } }; true }
+
+/// Whether it answers and makes connections. After the end of a session it waits for the lanes first.
+fn Control.greets<M>(l: Control<M>) -> bool { l.state.phase is .Unmet | .Open(_) || (l.state.phase is .Over && !l.closing && l.is_settled()) }
+
+/// One step from the end of a session towards the next one. False if there is none.
+fn Control.settle<M>(mut l: Control<M>, now: u64) -> bool {
+    if !l.is_settled() { return false }
+    if l.state.phase is .Halting { l.state.phase = .Over; l.news.push(.Parted(l.why)); return true }
+    if l.state.phase is .Over {
+        if l.closing { l.state.phase = .Closed; return true }
+        if l.next is .Some(p) { l.next = .None; l.heard = now; l.state.phase = .Open(p); l.news.push(.Met); return true }
+    }
+    false
+}
+/// The session is over. First the lanes have to stop, so that nothing from before arrives after
+/// somebody was told.
+fn Control.part_with<M>(mut l: Control<M>, why: Parted, next: Option<Life>) {
+    if l.state.phase is .Halting | .Over | .Closed { if l.closing { l.why = .Closed; l.next = .None }; return }
+    l.why = why
+    l.next = next
+    // Without somebody who begins a new session, it must be this side that is new.
+    if next is .None { l.state.mine.count += 1; l.line.drop_all() }
+    l.state.phase = .Halting
+}
+/// The other side has proved itself.
+fn Control.meet<M>(mut l: Control<M>, theirs: Life, now: u64) {
+    l.refused = .None
+    l.pulse = now
+    match l.state.phase {
+        .Open(p) => {
+            if p == theirs { l.heard = now; return }
+            // A connection that was made before the other side has changed its mind.
+            if p.program == theirs.program && theirs.count < p.count { l.line.drop_now(); return }
+            l.heard = now
+            l.part_with(if p.program == theirs.program { .Forgotten } else { .Restarted }, .Some(theirs))
+        }
+        _ => { l.heard = now; l.state.phase = .Open(theirs); l.news.push(.Met) }
+    }
+}
+fn Control.farewell<A: ?Discard + std.Portable + std.Storable, M: std.Portable + std.Storable + Carries, F: std.Portable + std.Storable>(mut l: Control<M>, c: kvasir.actor.Context<A, M, F>) needs { Cable } { l.speak(BYE, c) }
+fn Control.speak<A: ?Discard + std.Portable + std.Storable, M: std.Portable + std.Storable + Carries, F: std.Portable + std.Storable>(mut l: Control<M>, kind: u8, c: kvasir.actor.Context<A, M, F>) needs { Cable } {
+    if !l.line.is_proved() { return }
+    let one: Option<Pipe> = .None
+    std.mem.swap(mut l.line.now, mut one)
+    if move one is .Some(q) {
+        let p = move q
+        loose(mut p.w.data, kind, 0)
+        l.line.write(mut p, c)
+        l.line.now = .Some(move p)
+    }
+}
+
+fn Control.flow<A: ?Discard + std.Portable + std.Storable, M: std.Portable + std.Storable + Carries, F: std.Portable + std.Storable>(mut l: Control<M>, c: kvasir.actor.Context<A, M, F>, now: u64) -> Result<kvasir.actor.Next, Trouble> needs { Cable, std.sys.Clock } {
+    for _ in 0..8 {
+        let was = l.state
+        if l.greets() {
+            match l.line.work(c, l.side(), now) {
+                .Proved { theirs, .. } => l.meet(theirs, now)
+                .Refused(r) => if l.refused != .Some(r) { l.refused = .Some(r); l.news.push(.Refused(r)) }
+                .CannotListen => return .Err(.CannotListen)
+                .Nothing => {}
+            }
+        }
+        if l.state.phase is .Unmet | .Open(_) {
+            if l.line.is_proved() { l.hear(c, now) }
+            if l.line.is_proved() && now >= l.pulse { l.speak(PING, c); l.pulse = now + nanos(l.setup.pulse) }
+            // What has arrived in the meantime was read before, so this is real silence.
+            if l.state.phase is .Unmet | .Open(_) && now - l.heard >= nanos(l.setup.patience) { l.part_with(.Silent, .None) }
+            else if l.line.is_proved() && now - l.heard >= nanos(l.setup.silence) { l.line.drop_now(); l.line.later(now) }
+        }
+        let _ = l.settle(now)
+        if l.state == was { break }
+    }
+    l.line.tidy(c)
+    for i in 0..l.lanes.len() {
+        if l.lanes[i].seen == .Some(l.state) { continue }
+        if l.lanes[i].reply is .Some(r) { let _ = c.answer(r.clone(), Word<M> { what: .News(l.state) }) }
+        l.lanes[i].reply = .None
+    }
+    if l.state.phase is .Closed { return .Ok(.Stop) }
+    let at = l.due(now)
+    if at != l.armed {
+        l.armed = at
+        if at != NOTHING { if c.set_timer(TICK, std.time.Duration { ns: at.saturating_sub(now).to_i64() }) is .Err(.TooMany) { return .Err(.TooManyTimers) } }
+    }
+    .Ok(.Continue)
+}
+/// When there is something to do even if nothing happens.
+fn Control.due<M>(l: Control<M>, now: u64) -> u64 {
+    if l.line.is_blocked() || l.line.is_unplugged() { return now + PAUSE }
+    let at = NOTHING
+    if l.state.phase is .Unmet | .Open(_) || (l.state.phase is .Over && l.is_settled()) { at = l.line.next_time() }
+    if l.state.phase is .Unmet | .Open(_) {
+        at = std.num.min(at, l.heard + nanos(l.setup.patience))
+        if l.line.is_proved() { at = std.num.min(at, std.num.min(l.pulse, l.heard + nanos(l.setup.silence))) }
+    }
+    at
+}
+
+/// Reads signs of life and the goodbye.
+fn Control.hear<A: ?Discard + std.Portable + std.Storable, M: std.Portable + std.Storable + Carries, F: std.Portable + std.Storable>(mut l: Control<M>, c: kvasir.actor.Context<A, M, F>, now: u64) needs { Cable, std.sys.Clock } {
+    let one: Option<Pipe> = .None
+    std.mem.swap(mut l.line.now, mut one)
+    if move one is .Some(q) {
+        let p = move q
+        l.line.read(mut p, c)
+        let at = p.inn.head
+        let b = p.inn.data.view_of()
+        let bye = false
+        while true {
+            if !frame_ok(b, at, EXTRA) { p.broken = true; break }
+            let n = frame_len(b, at)
+            if n == 0 { break }
+            l.heard = now
+            if b[at + 4] == BYE { bye = true }
+            at += n
+        }
+        p.inn.drop(at - p.inn.head)
+        if p.more { c.ring(c.bell(BELL)) }
+        if p.broken || bye { l.line.stale.push(p.line); l.line.later(now) } else { l.line.now = .Some(move p) }
+        if bye { l.part_with(.Goodbye, .None) }
+    }
+}

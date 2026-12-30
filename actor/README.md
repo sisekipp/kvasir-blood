@@ -275,6 +275,7 @@ const REPORT: u64 = 2
 | `set_timer(key, after)` | Rings once |
 | `set_ticks(key, every)` | Rings again and again |
 | `cancel_timer(key)` | Ends it. False if there was nothing to end |
+| `bell(key)` | A bell for a thread outside of the system, for example one that waits for the network. `sys.ring(bell)` rings it at once. If it rings again before the actor has heard it, that counts as one |
 
 What you can rely on:
 

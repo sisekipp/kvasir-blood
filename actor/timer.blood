@@ -37,6 +37,15 @@ priv fn timers_ring(mut t: Timers, key: u64, now: u64) -> (u64, bool) {
     (next, !x.rung)
 }
 
+/// Rings the timer `key` now, whether it is set or not. True if there is something new to tell. The
+/// next time of a repeated one stays.
+priv fn timers_call(mut t: Timers, key: u64) -> bool {
+    let x = t.set.lookup(key) ?? Timer { due: NEVER, every: 0, rung: false }
+    if !x.rung { t.rung.push_back(key) }
+    let _ = t.set.replace(key, Timer { due: if x.every == 0 { NEVER } else { x.due }, every: x.every, rung: true })
+    !x.rung
+}
+
 /// Forgets the timer `key`, also if it has rung. False if there was none.
 priv fn timers_drop(mut t: Timers, key: u64) -> bool {
     let .Some(x) = t.set.remove(key) else { return false }
@@ -118,4 +127,28 @@ priv fn set_at<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Port
 pub fn Context.cancel_timer<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(c: Context<A, M, F>, key: u64) -> bool {
     let v = c.sys.slots.view_linear()
     v[c.me.slot.to_u64()].with { mut s => slot_unset(mut s, key) }
+}
+
+/// Something that rings the timer `key` of this actor, from anywhere. Ringing takes no place in the
+/// mailbox, so it cannot fail, and ringing again before the handler was told changes nothing. The
+/// handler should look for what is new, because a bell can also ring for something that it has seen.
+pub fn Context.bell<A: ?Discard, M: ?Discard, F>(c: Context<A, M, F>, key: u64) -> Bell { Bell { to: c.me, key } }
+
+/// Rings `bell` from outside of the actors.
+pub fn System.ring<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(sys: System<A, M, F>, bell: Bell) { ring_now(sys, sys.config.workers, bell) }
+
+/// Rings `bell` from a handler. An actor can ring its own to go on later.
+pub fn Context.ring<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(c: Context<A, M, F>, bell: Bell) { ring_now(c.sys, c.worker, bell) }
+
+priv fn ring_now<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(sys: System<A, M, F>, at: u64, bell: Bell) {
+    if bell.to.slot.to_u64() >= sys.config.max_actors { return }
+    let v = sys.slots.view_linear()
+    if v[bell.to.slot.to_u64()].with({ mut s => slot_call(mut s, bell) }) { push_actor(sys.ready, at, bell.to.slot) }
+}
+/// True if the actor has to be put into a queue.
+priv fn slot_call<A: ?Discard, M: ?Discard, F: std.Portable + std.Storable>(mut s: Slot<A, M, F>, bell: Bell) -> bool {
+    if s.gen != bell.to.gen || s.phase != Phase.Running { return false }
+    if !with_asks(mut s, { mut k => timers_call(mut k.timers, bell.key) }) { return false }
+    if s.todo == Todo.Nothing { s.todo = .News }
+    slot_schedule(mut s)
 }

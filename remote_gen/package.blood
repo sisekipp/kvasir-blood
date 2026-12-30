@@ -1,0 +1,6 @@
+Package {
+    name: "kvasir.remote.gen"
+    entry: "kvasir.remote.gen.main"
+    deps: [Dep { name: "proto.gen", source: .Blood }]
+    caps: [.Env, .Fs, .Stdio]
+}

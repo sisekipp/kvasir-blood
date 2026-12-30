@@ -1,0 +1,10 @@
+// refused: its type has no `Json` impl
+// The right to answer cannot be written down.
+namespace kvasir.remote.bench
+
+@derive(std.Json) struct Note { reply: kvasir.actor.Reply<u64> }
+impl kvasir.remote.Wire for Note {
+    fn write(p: Self, mut out: std.bytes.Bytes) { kvasir.remote.write_json(p, mut out) }
+    fn read(b: [u8]) -> Option<Self> { kvasir.remote.read_json(b) }
+}
+pub fn main() -> u8 { 0 }
