@@ -90,4 +90,4 @@ pub layer Memory: Store {
     fn read(name: str, from: u64, most: u64) -> Vec<Record> fails { StoreError } { all.with { mut s => s.read(name, from, most) } }
     fn reopen() fails { StoreError } {}
 }
-priv fn drop_shelf(move m: std.sync.Mutex<Shelf>) { let _ = m.into_inner() }
+fn drop_shelf(move m: std.sync.Mutex<Shelf>) { let _ = m.into_inner() }
