@@ -414,6 +414,10 @@ fn Chair.know(mut h: Chair, p: Page, now: u64) {
 fn Chair.lease_of(h: Chair, run: u64) -> Option<u64> { for (r, end) in h.leases { if r == run { return .Some(end) } }; .None }
 fn Chair.extend(mut h: Chair, run: u64, end: u64) { for i in 0..h.leases.len() { if h.leases[i].0 == run { h.leases[i] = (run, std.num.max(end, h.leases[i].1)) } } }
 
+/// Whether somebody new can have this name. A later start with the same notebook proves that the one before is
+/// over. Otherwise only the end of its lease does.
+fn Chair.is_free(h: Chair, p: Page, m: Member, now: u64) -> bool { if p.named(m.name) is .Some(x) { (x.disk == m.disk && x.start < m.start) || (h.lease_of(x.run) ?? 0) <= now } else { true } }
+
 /// A majority has confirmed this one after the question was asked, so its answers hold.
 fn Council.answer(mut c: Council, mut h: Chair, a: Asking, now: u64) {
     let .Some(m) = a.who else { return }
@@ -425,9 +429,7 @@ fn Council.answer(mut c: Council, mut h: Chair, a: Asking, now: u64) {
         h.extend(m.run, now + c.length())
         h.wishes.push(a.clone())
     } else if !m.leaves {
-        // A later start with the same notebook proves that the one before is over. Otherwise nobody knows.
-        let is_free = if c.page.named(m.name) is .Some(x) { (x.disk == m.disk && x.start < m.start) || (h.lease_of(x.run) ?? 0) <= now } else { true }
-        if is_free { h.wishes.push(a.clone()) } else { verdict = .NameTaken }
+        if h.is_free(c.page, m, now) { h.wishes.push(a.clone()) } else { verdict = .NameTaken }
     }
     let page: Option<Page> = if a.page < c.page.number { .Some(c.page.clone()) } else { .None }
     let say = Letter_What.Answer(Answer { to: m.name.clone(), run: m.run, count: a.count, verdict, leader: c.rules.me.clone(), page })
@@ -440,6 +442,8 @@ fn Council.draft(c: Council, h: Chair, now: u64, can_replace: bool) -> (Page, Op
     for a in h.wishes { if a.who is .Some(m) {
         let known = false
         for i in 0..p.members.len() { if p.members[i].run == m.run { p.members[i] = m.clone(); known = true } }
+        // The page may have changed since it asked, and a question of an earlier start can be late.
+        if !known && !h.is_free(p, m, now) { continue }
         if !known {
             let rest: Vec<Member> = []
             for x in p.members { if x.name != m.name { rest.push(x.clone()) } }
@@ -449,9 +453,7 @@ fn Council.draft(c: Council, h: Chair, now: u64, can_replace: bool) -> (Page, Op
         for x in a.given { if x.slot < p.slots.len() && p.slots[x.slot].owner == m.run && p.slots[x.slot].term == x.term { p.slots[x.slot] = Slot { term: x.term, owner: 0, next: p.slots[x.slot].next } } }
         for x in a.higher { if x.slot < p.slots.len() && p.slots[x.slot].owner == m.run && p.slots[x.slot].term <= x.term { p.slots[x.slot].term = x.term + 1 } }
     } }
-    // After an election nobody knows yet who is only late.
-    let patient = now < h.since + c.length()
-    let swap: Option<(u64, Member)> = if can_replace { vacant(p, patient) } else { .None }
+    let swap: Option<(u64, Member)> = if can_replace { h.vacant(p, now) } else { .None }
     let rest: Vec<Member> = []
     for m in p.members {
         if (h.lease_of(m.run) ?? std.u64.MAX) <= now { continue }
@@ -467,7 +469,7 @@ fn Council.draft(c: Council, h: Chair, now: u64, can_replace: bool) -> (Page, Op
     p.spread()
     // Only after this, because somebody could just have gone.
     let change: Option<(u64, u64)> = .None
-    if can_replace { if vacant(p, patient) is .Some((old, m)) {
+    if can_replace { if h.vacant(p, now) is .Some((old, m)) {
         p.seats_given += 1
         change = .Some((old, p.seats_given))
         for i in 0..p.seats.len() { if p.seats[i].number == old { p.before = [p.seats[i].clone()]; p.seats[i] = Seat { number: p.seats_given, name: m.name.clone(), disk: m.disk } } }
@@ -475,20 +477,21 @@ fn Council.draft(c: Council, h: Chair, now: u64, can_replace: bool) -> (Page, Op
     (p, change)
 }
 /// A place among the voters whose owner is away, and somebody who can take it. If that is the same node with
-/// a new disk, then the old one is gone for sure, and nobody has to be patient.
-fn vacant(p: Page, patient: bool) -> Option<(u64, Member)> { match vacant_for(p, true) { .Some(x) => .Some(x), .None => if patient { .None } else { vacant_for(p, false) } } }
-fn vacant_for(p: Page, same: bool) -> Option<(u64, Member)> {
+/// a new disk, then the old one is gone for sure. Otherwise a new leader waits, because it does not know yet
+/// who is only late.
+fn Chair.vacant(h: Chair, p: Page, now: u64) -> Option<(u64, Member)> { match h.vacant_for(p, now, true) { .Some(x) => .Some(x), .None => if now < h.since + p.lease * MS { .None } else { h.vacant_for(p, now, false) } } }
+fn Chair.vacant_for(h: Chair, p: Page, now: u64, same: bool) -> Option<(u64, Member)> {
     for s in p.seats {
         let is_there = false
         for m in p.members { if m.name == s.name && m.disk == s.disk && m.can_vote && !m.leaves { is_there = true } }
         if is_there { continue }
-        let best: Option<Member> = .None
         for m in p.members {
             let votes = false
             for x in p.seats { if x.name == m.name && x.disk == m.disk { votes = true } }
-            if m.can_vote && !m.leaves && !votes && (!same || m.name == s.name) && best is .None { best = .Some(m.clone()) }
+            // Only somebody who was heard of lately, because from then on the cluster depends on it.
+            let is_well = (h.lease_of(m.run) ?? std.u64.MAX) > now + p.lease * MS / 2
+            if m.can_vote && !m.leaves && !votes && is_well && (!same || m.name == s.name) { return .Some((s.number, m.clone())) }
         }
-        if best is .Some(m) { return .Some((s.number, m.clone())) }
     }
     .None
 }

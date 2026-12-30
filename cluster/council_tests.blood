@@ -369,7 +369,7 @@ fn weather(seed: u64, mut sum: Sum) -> Option<str> {
             11 | 12 => {
                 let from = l.now
                 if t.pick(3) == 0 { for k in 0..nodes { l.dens[k].side = 0; if l.dens[k].frozen { l.dens[k].frozen = false; l.dens[k].open = [] }; if l.dens[k].council is .None || l.dens[k].left { l.kill(k); l.start(k) } } }
-                if founders > 1 && l.calms(20 * SEC) is .Some(_) { l.pass(3 * SEC); if l.is_calm() && l.is_whole() && l.knows(i, founders) { l.kill(i); l.dens[i].note = .None; l.count.disks += 1 } }
+                if founders > 1 && l.calms(20 * SEC) is .Some(_) { l.pass(3 * SEC); if l.all_run() && l.is_calm() && l.is_whole() && l.knows(i, founders) { l.kill(i); l.dens[i].note = .None; l.count.disks += 1 } }
                 let _ = from
             }
             _ => {}
@@ -389,6 +389,7 @@ fn weather(seed: u64, mut sum: Sum) -> Option<str> {
 }
 /// Whether a founder is left that knows of the cluster if this one forgets it.
 fn Land.knows(l: Land, but: u64, founders: u64) -> bool { for i in 0..founders { if i != but && l.dens[i].note is .Some(_) && l.dens[i].council is .Some(_) { return true } }; false }
+fn Land.all_run(l: Land) -> bool { for d in l.dens { if d.council is .None || d.left || d.frozen { return false } }; true }
 /// Whether every voter votes, and knows everything.
 fn Land.is_whole(l: Land) -> bool {
     let page = Page {}
