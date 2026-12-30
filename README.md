@@ -90,8 +90,8 @@ blood run kvasir.examples.account.main
 | [`projections`](openspec/changes/archive/2026-12-30-projections/proposal.md) | [Read the events of all actors in one order](persist/README.md#the-events-of-all-actors), and keep sums and lists of them | Works |
 | **Boðn** | | |
 | [`remoting`](openspec/changes/archive/2026-12-30-remoting/proposal.md) | [Tell, ask and watch actors in another program](remote/README.md) or on another machine | Works |
-| [`reliable-delivery`](openspec/changes/reliable-delivery/proposal.md) | [Messages that are kept until they are processed or stored](delivery/README.md) | Works |
-| | Cluster, sharding | Later |
+| [`reliable-delivery`](openspec/changes/archive/2026-12-30-reliable-delivery/proposal.md) | [Messages that are kept until they are processed or stored](delivery/README.md) | Works |
+| [`cluster`](openspec/changes/cluster/proposal.md) | Several machines share the actors, and take over for each other | Planned |
 
 ## How fast
 
@@ -135,7 +135,7 @@ The designs of [the core](openspec/changes/archive/2026-12-29-actor-core/design.
 [persistence](openspec/changes/archive/2026-12-30-persistence/design.md#10-performance), of
 [views](openspec/changes/archive/2026-12-30-projections/design.md#9-performance), of
 [remoting](openspec/changes/archive/2026-12-30-remoting/design.md#13-what-came-out) and of
-[reliable delivery](openspec/changes/reliable-delivery/design.md#11-what-came-out) have all numbers. [`bench`](bench/main.blood),
+[reliable delivery](openspec/changes/archive/2026-12-30-reliable-delivery/design.md#11-what-came-out) have all numbers. [`bench`](bench/main.blood),
 [`persist_bench`](persist_bench/main.blood), [`remote_bench`](remote_bench/main.blood) and [`delivery_bench`](delivery_bench/main.blood)
 are the programs.
 

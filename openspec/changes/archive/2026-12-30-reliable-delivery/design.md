@@ -2,7 +2,7 @@
 
 ## Context
 
-See `proposal.md` for the motivation. Today a message is safe until it lies in a mailbox. A link repeats what a broken connection has lost, and says `Unknown` if it cannot know. A question tells the asker when something is processed, and [`Saved.when_saved`](../../../persist/README.md) lets the answer wait until an event is stored. This change puts these parts together, so that nobody has to do it by hand.
+See `proposal.md` for the motivation. Today a message is safe until it lies in a mailbox. A link repeats what a broken connection has lost, and says `Unknown` if it cannot know. A question tells the asker when something is processed, and [`Saved.when_saved`](../../../../persist/README.md) lets the answer wait until an event is stored. This change puts these parts together, so that nobody has to do it by hand.
 
 Checked with a prototype against **Blood 0.0.26** on Linux x86-64: a sender and a receiver, in memory and with files, parcels over a link, and a `verify` model of the protocol. The Blood documentation this relies on: [ownership](https://github.com/anomalyco/blood/blob/HEAD/docs/guide/ownership.md), [effects](https://github.com/anomalyco/blood/blob/HEAD/docs/guide/effects.md), [testing](https://github.com/anomalyco/blood/blob/HEAD/docs/guide/testing.md) and [`verify`](https://github.com/anomalyco/blood/tree/HEAD/pkg/verify).
 

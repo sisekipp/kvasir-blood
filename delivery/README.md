@@ -1,7 +1,7 @@
 # kvasir.delivery
 
 Messages that are kept until the receiver is finished with them. This is the guide. The
-[design](../openspec/changes/reliable-delivery/design.md) explains why it is built this way. You should know [actors](../actor/README.md) first,
+[design](../openspec/changes/archive/2026-12-30-reliable-delivery/design.md) explains why it is built this way. You should know [actors](../actor/README.md) first,
 and [persistence](../persist/README.md) if programs can end in the middle of the work.
 
 [What holds](#what-holds) · [Do you need it?](#do-you-need-it) · [Add it](#add-it) · [In memory](#in-memory) · [Failures](#failures) ·
