@@ -1,0 +1,379 @@
+/// The journal, a store and two actors as a model. The store can fail so that nobody knows what
+/// became of the batch, every part can fail, and the program or the machine can stop at any moment.
+namespace kvasir.persist
+
+/// Everything under one name. Event `k` adds 4^k, so the sum tells which events are in it, and
+/// whether one is there twice.
+@derive(Eq, Hash, Show) struct Log { start: u8 = 0, whole: Option<u16> = .None, events: Vec<u8> = [] }
+fn Log.last(l: Log) -> u8 { if l.start == 0 { 0 } else { l.start + l.events.len().to_u8() - if l.whole is .Some(_) { 0 } else { 1 } } }
+fn Log.sum(l: Log) -> u16 { let n = l.whole ?? 0; for e in l.events { n += worth(e) }; n }
+fn worth(e: u8) -> u16 { 1u16 << (2 * e.to_u16()) }
+/// The events in a sum.
+fn members(sum: u16) -> u8 { let m: u8 = 0; for e: u8 in 0..8 { if (sum >> (2 * e.to_u16())) & 3 != 0 { m = m | (1u8 << e) } }; m }
+
+/// What an actor sends to be stored.
+@derive(Eq, Hash, Show) struct Pack { before: u8, drop: u8, whole: Option<u16>, events: Vec<u8>, last: u8 }
+/// In the mailbox of the journal. `live` is false if the actor does not wait for it any more.
+@derive(Eq, Hash, Show) enum Letter { Read { who: u8, live: bool }, Store { who: u8, live: bool, pack: Pack }, Mark }
+@derive(Eq, Hash, Show) enum Told_ { Page(Log), Kept, Taken, Refused }
+
+@derive(Eq, Hash, Show) struct Party {
+    name: u8,
+    ready: bool = false,
+    sum: u16 = 0,
+    first: u8 = 0, last: u8 = 0, since: u8 = 0,
+    line: Vec<u8> = [],
+    forgets: bool = false,
+    pack: Option<Pack> = .None,
+    asked: bool = false, retry: bool = false,
+    answer: Option<Told_> = .None,
+    /// What it will promise when the answer comes: the events in it, and those that are gone.
+    tied: u16 = 0, gone: u8 = 0, tied_gone: u8 = 0,
+}
+@derive(Copy, Eq, Hash, Show) struct Title { who: u8 = 9, last: u8 = 0, next: bool = false }
+@derive(Eq, Hash, Show) struct Office {
+    a: Party, b: Party,
+    open: bool = false, marked: u8 = 0,
+    mail: Vec<Letter> = [],
+    titles: Vec<Title> = [Title {}, Title {}],
+    /// The next batch and who waits for it.
+    batch: Vec<(u8, Pack)> = [],
+    waits: Vec<(u8, bool)> = [],
+    /// What reading shows, and what is there after the machine has stopped in the worst case.
+    seen: Vec<Log> = [Log {}, Log {}],
+    safe: Vec<Log> = [Log {}, Log {}],
+    /// What somebody has been told about each name: these events are there, those are not.
+    /// Somebody wants `doubt` to be forgotten, so nobody can rely on it.
+    must: Vec<u8> = [0, 0], never: Vec<u8> = [0, 0], doubt: Vec<u8> = [0, 0],
+    events: u8 = 0, harm: u8 = 0, forgets: u8 = 0,
+}
+/// How storing ends. `Lost` and `Unsure` are failures, and nobody can tell them apart.
+@derive(Copy, Eq, Hash, Show) enum End { Good, Lost, Unsure }
+@derive(Copy, Eq, Hash, Show) enum Deed {
+    /// The actor stores an event, forgets everything, handles an answer, tries again, gives up a
+    /// question without an answer, or fails.
+    Save(u8), Forget(u8), Hear(u8), Again(u8), Miss(u8), Fail(u8),
+    /// The journal opens the store or handles a message. It fails.
+    Run(End), Trip,
+    /// The program stops, or the machine, which may keep what was not safe.
+    Crash, Outage { keeps: bool },
+}
+@derive(Copy, Eq) enum Sin {
+    None,
+    /// Confirms before it is stored.
+    Hasty,
+    /// Goes on after a failure, and stores the same batch again.
+    Repeats,
+    /// Gives out what it finds without a record behind it.
+    NoMarker,
+    /// Removes in a batch of its own.
+    Apart,
+    /// The actor goes on although its piece was refused.
+    Ignores,
+    /// Anybody may store.
+    NoOwner,
+    /// Reads although something under this name is not stored yet.
+    ReadsEarly,
+    /// Nobody limits the time for an answer. The journal may have failed with the question.
+    NoLimit,
+    /// Stores when the next piece comes, instead of sending itself a mark.
+    NoMark,
+}
+@derive(Copy, Show) struct Plan {
+    /// Whether both actors have the same name.
+    twins: bool = false,
+    events: u8 = 2, harm: u8 = 2, forgets: u8 = 1,
+    /// An actor stores its whole state after so many events. The journal's mailbox has `room` places.
+    whole_after: u8 = 9, room: u64 = 2,
+    /// Only courses that a rehearsal can follow.
+    strict: bool = false,
+    sin: Sin = Sin.None,
+    /// Leaves out the rules, to compare the steps of a model with a mistake.
+    unchecked: bool = false,
+}
+impl std.Show for Sin { fn show(_s: Self, mut out: str) { out.push("a mistake") } }
+
+fn Office.party(o: Office, i: u8) -> Party { if i == 0 { o.a.clone() } else { o.b.clone() } }
+fn Office.put(mut o: Office, i: u8, move p: Party) { if i == 0 { o.a = move p } else { o.b = move p } }
+fn fresh(name: u8) -> Party { Party { name } }
+fn office(m: Plan) -> Office { flow(m, flow(m, Office { a: fresh(0), b: fresh(if m.twins { 0 } else { 1 }) }, 0), 1) }
+
+/// Everything in one piece, as `Saved.pack` does.
+fn pack(m: Plan, mut p: Party) -> Pack {
+    let base: u8 = if p.forgets { 0 } else { p.last }
+    let since: u8 = if p.forgets { 0 } else { p.since }
+    let some = p.line.len().to_u8()
+    let whole = some > 0 && since + some >= m.whole_after
+    let x = Pack { before: p.last, drop: if p.forgets || whole { p.first } else { 0 }, whole: if whole { .Some(p.sum) } else { .None }, events: if whole { [] } else { p.line.clone() }, last: base + some }
+    if whole { p.first = base + some } else if base == 0 { p.first = if some > 0 { 1 } else { 0 } }
+    p.last = base + some
+    p.since = if whole { 0 } else { since + some }
+    p.line.clear()
+    p.forgets = false
+    p.tied = p.sum
+    p.tied_gone = p.gone
+    p.gone = 0
+    x
+}
+/// The end of every event of an actor, as `Saved.flow`.
+fn flow(m: Plan, o: Office, i: u8) -> Office {
+    let x = o.clone()
+    let p = x.party(i)
+    if !p.asked {
+        if p.ready && p.pack is .None && (p.line.len() > 0 || p.forgets) { p.pack = .Some(pack(m, mut p)) }
+        let letter: Option<Letter> = if !p.ready { .Some(.Read { who: i, live: true }) } else if p.pack is .Some(k) { .Some(.Store { who: i, live: true, pack: k.clone() }) } else { .None }
+        p.retry = false
+        if letter is .Some(l) { if x.mail.len() < m.room { x.mail.push(l.clone()); p.asked = true; p.pack = .None } else { p.retry = true } }
+    }
+    // Nothing is left to store, so everybody may hear of all of it.
+    if p.ready && !p.asked && p.pack is .None && p.line.len() == 0 && !p.forgets { promise(mut x, p.name, members(p.sum), 0) }
+    x.put(i, move p)
+    x
+}
+fn promise(mut o: Office, name: u8, there: u8, gone: u8) {
+    let n = name.to_u64()
+    o.must[n] = (o.must[n] | there) & ~(gone | o.doubt[n])
+    o.never[n] = o.never[n] | gone
+}
+/// The actor begins again, and nobody waits for what it has asked.
+fn reborn(o: Office, i: u8) -> Office {
+    let x = o.clone()
+    for k in 0..x.mail.len() {
+        x.mail[k] = match x.mail[k] { .Read { who, live } => .Read { who, live: live && who != i }, .Store { who, live, pack } => .Store { who, live: live && who != i, pack: pack.clone() }, .Mark => .Mark }
+    }
+    for k in 0..x.waits.len() { let (who, live) = x.waits[k]; x.waits[k] = (who, live && who != i) }
+    x.put(i, fresh(o.party(i).name))
+    x
+}
+
+fn add(l: Log, k: Pack) -> Log {
+    let x = if k.drop > 0 { Log {} } else { l.clone() }
+    if k.whole is .Some(sum) { x = Log { start: k.last, whole: .Some(sum) } }
+    if k.events.len() > 0 && x.start == 0 { x.start = 1 }
+    for e in k.events { x.events.push(e) }
+    x
+}
+fn say(mut o: Office, who: u8, live: bool, t: Told_) { if live { let p = o.party(who); p.answer = .Some(t.clone()); o.put(who, move p) } }
+
+/// Stores the next batch. False if the store has failed.
+fn commit(m: Plan, mut o: Office, end: End) -> bool {
+    if o.waits.len() == 0 { return true }
+    let after = o.seen.clone()
+    for (n, k) in o.batch { after[n.to_u64()] = add(after[n.to_u64()], k) }
+    if m.sin == Sin.Apart {
+        // What is removed is gone at once.
+        for (n, k) in o.batch { if k.drop > 0 { o.seen[n.to_u64()] = Log {}; o.safe[n.to_u64()] = Log {} } }
+    }
+    if end != End.Lost { o.seen = after.clone() }
+    if end == End.Good { o.safe = after }
+    for t in 0..2u64 { o.titles[t] = Title { next: false, ..o.titles[t] } }
+    let waits = o.waits.clone()
+    if m.sin == Sin.Repeats && end != End.Good { return true }
+    o.waits.clear()
+    o.batch.clear()
+    for (who, live) in waits { say(mut o, who, live, if end == End.Good { .Kept } else { .Refused }) }
+    end == End.Good
+}
+/// The journal begins again. It still knows the owners.
+fn trip(o: Office) -> Office { Office { open: false, marked: 0, waits: [], batch: [], ..o.clone() } }
+
+/// One event of the journal. `None` if it stores nothing, but `end` is a failure.
+fn run(m: Plan, o: Office, end: End) -> Option<Office> {
+    let x = o.clone()
+    if !x.open {
+        if m.sin == Sin.NoMarker { if end != End.Good { return .None } } else {
+            // The first record. Everything before it is safe if it is.
+            if end == End.Good { x.safe = x.seen.clone() }
+        }
+        x.open = end == End.Good
+        return .Some(x)
+    }
+    if x.mail.len() == 0 { return .None }
+    let letter = x.mail[0].clone()
+    let _ = try x.mail.remove(0)
+    let good = true
+    let stores = false
+    match letter {
+        .Mark => {
+            let before = x.marked.to_u64()
+            x.marked = 0
+            if x.waits.len() > before && x.mail.len() < m.room { x.mail.push(.Mark); x.marked = x.waits.len().to_u8() }
+            else { stores = x.waits.len() > 0; good = commit(m, mut x, end) }
+        }
+        .Read { who, live } => {
+            let n = x.party(who).name.to_u64()
+            if x.titles[n].next && m.sin != Sin.ReadsEarly { stores = x.waits.len() > 0; good = commit(m, mut x, end) }
+            if good {
+                x.titles[n] = Title { who, last: x.seen[n].last(), next: false }
+                say(mut x, who, live, .Page(x.seen[n].clone()))
+            } else { say(mut x, who, live, .Refused) }
+        }
+        .Store { who, live, pack } => {
+            let n = x.party(who).name.to_u64()
+            let t = x.titles[n]
+            if m.sin != Sin.NoOwner && (t.who != who || t.last != pack.before) { say(mut x, who, live, .Taken) } else {
+                x.titles[n] = Title { who: t.who, last: pack.last, next: true }
+                x.batch.push((n.to_u8(), pack.clone()))
+                if m.sin == Sin.Hasty { say(mut x, who, live, .Kept); x.waits.push((who, false)) } else { x.waits.push((who, live)) }
+                if x.marked == 0 && m.sin != Sin.NoMark {
+                    if x.mail.len() < m.room { x.mail.push(.Mark); x.marked = x.waits.len().to_u8() } else { stores = true; good = commit(m, mut x, end) }
+                }
+            }
+        }
+    }
+    if end != End.Good && !stores { return .None }
+    .Some(if good { x } else { trip(x) })
+}
+
+/// Handles an answer, as `Saved.heard`.
+fn hear(m: Plan, o: Office, i: u8) -> Office {
+    let x = o.clone()
+    let p = x.party(i)
+    p.asked = false
+    let told = p.answer.clone()
+    p.answer = .None
+    match told {
+        .Some(.Page(l)) => {
+            p.ready = true
+            p.sum = l.sum(); p.first = l.start; p.last = l.last(); p.since = l.events.len().to_u8()
+        }
+        .Some(.Kept) => promise(mut x, p.name, members(p.tied), p.tied_gone)
+        .Some(.Taken) if m.sin == Sin.Ignores => {}
+        _ => { return flow(m, reborn(o, i), i) }
+    }
+    x.put(i, move p)
+    flow(m, x, i)
+}
+/// Whether the question of this actor is somewhere.
+fn asks(o: Office, i: u8) -> bool {
+    for l in o.mail { match l { .Read { who, live } | .Store { who, live, .. } => if who == i && live { return true }, .Mark => {} } }
+    for (who, live) in o.waits { if who == i && live { return true } }
+    false
+}
+
+impl verify.Named<Deed> for Plan { fn action_name(_m: Self, d: Deed) -> str { "$d" } }
+impl verify.Model<Office, Deed> for Plan {
+    fn init(m: Self, mut out: Vec<Office>) { out.push(office(m)) }
+    fn actions(m: Self, o: Office, mut out: Vec<Deed>) {
+        for d in [Deed.Save(0), .Save(1), .Forget(0), .Forget(1), .Hear(0), .Hear(1), .Again(0), .Again(1), .Miss(0), .Miss(1), .Fail(0), .Fail(1),
+            .Run(.Good), .Run(.Lost), .Run(.Unsure), .Trip, .Crash, .Outage { keeps: false }, .Outage { keeps: true }] {
+            if verify.Model.step(m, o, d) is .Some(_) { out.push(d) }
+        }
+    }
+    fn step(m: Self, o: Office, d: Deed) -> Option<Office> {
+        let harmed = Office { harm: o.harm + 1, ..o.clone() }
+        let harm = o.harm < m.harm
+        match d {
+            .Save(i) => {
+                let p = o.party(i)
+                if !p.ready || o.events == m.events || (m.strict && p.answer is .Some(_)) { return .None }
+                p.sum += worth(o.events)
+                p.line.push(o.events)
+                let x = Office { events: o.events + 1, ..o.clone() }
+                x.put(i, move p)
+                .Some(flow(m, x, i))
+            }
+            .Forget(i) => {
+                let p = o.party(i)
+                if !p.ready || o.forgets == m.forgets || (m.strict && p.answer is .Some(_)) { return .None }
+                let x = Office { forgets: o.forgets + 1, ..o.clone() }
+                let old = members(p.sum)
+                let n = p.name.to_u64()
+                x.doubt[n] = x.doubt[n] | old
+                x.must[n] = x.must[n] & ~old
+                p.gone = p.gone | old
+                p.sum = 0
+                p.line.clear()
+                p.forgets = true
+                x.put(i, move p)
+                .Some(flow(m, x, i))
+            }
+            .Hear(i) => if o.party(i).answer is .Some(_) { .Some(hear(m, o, i)) } else { .None }
+            .Again(i) => if o.party(i).retry && !(m.strict && o.mail.len() >= m.room) { .Some(flow(m, o, i)) } else { .None }
+            // Only a question that nobody will answer. `Fail` covers those that take too long.
+            .Miss(i) => { let (p, q) = (o.party(i), o.party(1 - i)); if m.strict && q.asked && q.answer is .None { return .None }; if p.asked && p.answer is .None && !asks(o, i) && m.sin != Sin.NoLimit { .Some(flow(m, reborn(o, i), i)) } else { .None } }
+            .Fail(i) => {
+                let p = o.party(i)
+                if !harm || (m.strict && (!p.ready || p.answer is .Some(_))) { return .None }
+                .Some(flow(m, reborn(harmed, i), i))
+            }
+            .Run(end) => if end == End.Good { run(m, o, end) } else if harm { run(m, harmed, end) } else { .None }
+            .Trip => if harm && o.open && !(m.strict && o.mail.len() > 0) { .Some(trip(harmed)) } else { .None }
+            .Crash => if harm { .Some(restarted(m, harmed, o.seen, o.safe)) } else { .None }
+            .Outage { keeps } => { let left = if keeps { o.seen.clone() } else { o.safe.clone() }; if harm { .Some(restarted(m, harmed, left, left)) } else { .None } }
+        }
+    }
+    fn check(m: Self, o: Office, mut broken: Vec<verify.FailureId>) {
+        if m.unchecked { return }
+        for n: u64 in 0..2 {
+            for l in [o.seen[n].clone(), o.safe[n].clone()] {
+                let sum = l.sum()
+                for e: u16 in 0..7 { if (sum >> (2 * e)) & 3 > 1 { flag(mut broken, "an_event_is_there_twice") } }
+                if members(sum) & o.must[n] != o.must[n] { flag(mut broken, "a_confirmed_event_is_lost") }
+                if members(sum) & o.never[n] != 0 { flag(mut broken, "a_forgotten_event_is_back") }
+                if l.start != 0 && l.start != 1 && l.whole is .None { flag(mut broken, "the_beginning_is_missing") }
+            }
+        }
+        for i: u8 in 0..2 {
+            let p = o.party(i)
+            // Who has nothing under way and still owns its name has the state that is stored.
+            if p.ready && !p.asked && p.pack is .None && o.titles[p.name.to_u64()].who == i && p.sum != o.seen[p.name.to_u64()].sum() { flag(mut broken, "another_state_than_the_store") }
+            if p.ready && !p.asked && (p.line.len() > 0 || p.forgets) && !p.retry { flag(mut broken, "nothing_is_sent") }
+        }
+        if !m.strict && o.mail.len() > m.room { flag(mut broken, "too_much_mail") }
+    }
+}
+fn flag(mut broken: Vec<verify.FailureId>, name: str) { broken.push(verify.FailureId.invariant("journal", .Custom(name.clone()))) }
+fn restarted(m: Plan, o: Office, seen: Vec<Log>, safe: Vec<Log>) -> Office {
+    let x = office(m)
+    Office { seen: seen.clone(), safe: safe.clone(), must: o.must.clone(), never: o.never.clone(), doubt: o.doubt.clone(), events: o.events, harm: o.harm, forgets: o.forgets, ..x }
+}
+
+/// Every question has an outcome, and every actor gets its state.
+@derive(Copy, Eq, Hash, Show) enum Hope { Asks(u8), Rests(u8) }
+@derive(Copy, Eq, Hash, Show) struct Fair { who: u8 }
+impl verify.Temporal<Office, Deed, Hope, Fair> for Plan {
+    fn holds(_m: Self, h: Hope, o: Office) -> bool { match h { .Asks(i) => o.party(i).asked || o.party(i).retry, .Rests(i) => o.party(i).ready && !o.party(i).asked && !o.party(i).retry } }
+    /// Everybody does its work, and time goes on. Nobody has to save or to fail.
+    fn law(_m: Self, d: Deed) -> Option<Fair> {
+        match d { .Hear(i) => .Some(Fair { who: i }), .Again(i) => .Some(Fair { who: 2 + i }), .Miss(i) => .Some(Fair { who: 4 + i }), .Run(.Good) => .Some(Fair { who: 6 }), _ => .None }
+    }
+    fn law_bit(_m: Self, l: Fair) -> u8 { l.who }
+    fn properties(_m: Self, mut props: Vec<verify.Property<Hope>>, mut fair: Vec<verify.Fairness<Fair>>) {
+        for i: u8 in 0..2 { props.push(.LeadsTo { trigger: .Asks(i), response: .Rests(i) }) }
+        for i: u8 in 0..7 { fair.push(.Weak(Fair { who: i })) }
+    }
+}
+fn journal(m: Plan) -> verify.Spec<Plan, Office, Deed, verify.Exact<Plan, Office>> { verify.spec<Plan, Office, Deed>(m) }
+
+fn prove(m: Plan, at_least: u64) needs { std.test.Asserts } {
+    let sp = journal(m)
+    let space = sp.explore(.{ name: "journal", max_states: .Some(400_000) })
+    assert space.states_len() > at_least
+    sp.liveness(space, .{ name: "journal" })
+}
+test "journal: two names, and everything can fail" { prove(Plan {}, 30_000) }
+test "journal: two actors under one name" { prove(Plan { twins: true }, 30_000) }
+test "journal: whole states" { prove(Plan { whole_after: 2, events: 3, harm: 1 }, 30_000) }
+test "journal: whole states, and a full mailbox" { prove(Plan { twins: true, whole_after: 2, room: 1 }, 30_000) }
+
+fn slips(name: str, s: Sin) -> verify.BreakVerdict { verify.breaks(name, journal(Plan { twins: true, whole_after: 2, sin: s }).try_explore(.{ name: "slip" }).verdict, .{}) }
+/// Mistakes that only show because nothing happens any more.
+fn stalls(name: str, s: Sin) -> verify.BreakVerdict {
+    let sp = journal(Plan { sin: s, harm: 1 })
+    let seen = sp.try_explore(.{ name: "stall" })
+    verify.breaks(name, sp.try_liveness(seen.space, .{ name: "stall" }), .{})
+}
+test "journal: planted mistakes are caught" {
+    verify.assert_all_break([
+        slips("an answer before the batch is stored", .Hasty),
+        slips("a failed batch that is stored once more", .Repeats),
+        slips("data that is given out without a new record behind it", .NoMarker),
+        slips("a removal in a batch of its own", .Apart),
+        slips("an actor that goes on after it was refused", .Ignores),
+        slips("anybody may store", .NoOwner),
+        slips("a read before the batch is stored", .ReadsEarly),
+        stalls("a batch that waits for the next message", .NoMark),
+        stalls("a question without a limit, and a journal that fails", .NoLimit),
+    ])
+}

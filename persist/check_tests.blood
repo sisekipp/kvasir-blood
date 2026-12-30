@@ -1,0 +1,77 @@
+/// `check_store` accepts the store in memory and finds stores that do not keep their promises.
+namespace kvasir.persist
+
+enum Flaw {
+    None,
+    /// Stores only a part of a batch if it is longer than this.
+    Half,
+    /// Fails, but has stored a part of the batch.
+    HalfFailed,
+    /// Removes nothing, or everything of the name.
+    Keeps, Wipes,
+    /// Forgets the last batch when it is opened again.
+    Early,
+    /// Returns one record too few, or in the wrong order.
+    Few, Turned,
+    /// Loses the end of a long record.
+    Cuts,
+    /// Mixes up names that begin alike.
+    Prefix,
+}
+/// Refuses every tenth batch.
+layer Bad(flaw: Flaw): Store {
+    let all: std.sync.Mutex<(Shelf, Shelf, u64)> = new_bad()
+    defer drop_bad(move all)
+    fn append(changes: [Change]) fails { StoreError } { if !all.with({ mut s => bad_append(flaw, mut s, changes) }) { fail StoreError.Failed } }
+    fn read(name: str, from: u64, most: u64) -> Vec<Record> fails { StoreError } { all.with { mut s => bad_read(flaw, s.0, name, from, most) } }
+    fn reopen() fails { StoreError } { if flaw is .Early { all.with { mut s => s.0 = s.1.clone() } } }
+}
+fn new_bad() -> std.sync.Mutex<(Shelf, Shelf, u64)> { std.sync.Mutex.new((Shelf.new(), Shelf.new(), 0u64)) }
+fn drop_bad(move m: std.sync.Mutex<(Shelf, Shelf, u64)>) { let _ = m.into_inner() }
+fn bad_append(flaw: Flaw, mut s: (Shelf, Shelf, u64), changes: [Change]) -> bool {
+    s.1 = s.0.clone()
+    s.2 += 1
+    if s.2 % 10 == 0 {
+        if flaw is .HalfFailed { let _ = s.0.apply(changes[0..changes.len / 2]) }
+        return false
+    }
+    match flaw {
+        .Half if changes.len > 2 => s.0.apply(changes[0..2])
+        .Keeps => { let some: Vec<Change> = []; for c in changes { if c is .Put { .. } { some.push(c.clone()) } }; for c in some { let _ = s.0.apply([c.clone()]) }; true }
+        .Wipes => { for c in changes { if c is .Drop { name, .. } { for r in s.0.read(name, 0, 9999) { let _ = s.0.apply([.Drop { name: name.clone(), first: r.number, last: r.number }]) } } else { let _ = s.0.apply([c.clone()]) } }; true }
+        .Cuts => { for c in changes { let _ = s.0.apply([match c { .Put { name, record } if record.body.len() > 50_000 => .Put { name: name.clone(), record: Record { body: "cut", ..record.clone() } }, _ => c.clone() }]) }; true }
+        _ => s.0.apply(changes)
+    }
+}
+fn bad_read(flaw: Flaw, s: Shelf, name: str, from: u64, most: u64) -> Vec<Record> {
+    let out = s.read(if flaw is .Prefix && name == "ab" { "a" } else { name.clone() }, from, most)
+    match flaw { .Few if out.len() == 7 => { let _ = try out.pop() }, .Turned => out.reverse(), _ => {} }
+    out
+}
+
+test "check: the store in memory is one" (seed: u64) { assert provide { Memory } { check_store(seed) } == .None }
+
+test "check: failures alone are no reason" {
+    // The last part does not allow any, so this takes only the lives.
+    for seed in 0..20u64 {
+        let tape = std.tape.fresh(seed)
+        let t = Trial.new()
+        provide { Bad(.None) } { for _ in 0..8 { assert t.life(mut tape, 40) == .None } }
+        // A batch that changes nothing in the end counts as kept.
+        assert t.batches > 20 && t.lost > 0 && t.kept < t.lost
+    }
+}
+
+test "check: every flaw is found" {
+    let left: Vec<str> = []
+    for (name, flaw) in [("half", Flaw.Half), ("half and a failure", .HalfFailed), ("keeps", .Keeps), ("wipes", .Wipes), ("early", .Early), ("few", .Few), ("turned", .Turned), ("cuts", .Cuts), ("prefix", .Prefix)] {
+        let found = false
+        for seed in 0..10u64 {
+            let tape = std.tape.fresh(seed)
+            let t = Trial.new()
+            provide { Bad(flaw) } { for _ in 0..8 { if t.life(mut tape, 40) is .Some(_) { found = true } } }
+        }
+        if !found { left.push(name.clone()) }
+    }
+    assert left == []
+}

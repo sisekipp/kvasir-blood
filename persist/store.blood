@@ -1,0 +1,70 @@
+/// Actors whose state survives the end of the program. See `persist/README.md`.
+namespace kvasir.persist
+
+/// What is stored for an actor, one record for each number. The numbers of a name have no gaps.
+@derive(Eq, Hash, Show)
+pub struct Record {
+    pub number: u64,
+    /// `body` is the whole state, and takes the place of every record with a smaller number.
+    /// Otherwise it is one event.
+    pub whole: bool,
+    /// JSON.
+    pub body: str,
+}
+
+/// One step of a batch. The steps of a batch happen in their order.
+@derive(Eq, Hash, Show)
+pub enum Change {
+    /// Stores a record. There is none with this number.
+    Put { name: str, record: Record },
+    /// Removes the records `first` to `last` of a name. All of them are there.
+    Drop { name: str, first: u64, last: u64 },
+}
+
+/// Why a store could not do something.
+@derive(Copy, Eq, Hash, Show)
+pub enum StoreError {
+    /// Nobody knows whether a batch is stored, or the store cannot be reached. Everything fails until
+    /// `reopen` succeeds.
+    Failed,
+    /// What was asked for is there, but damaged. The rest can still be used.
+    Damaged,
+    /// Somebody else uses this store.
+    Locked,
+    /// The store has data of another program, or of a later version of Kvasir.
+    Foreign,
+}
+
+/// Where the data is. The application chooses one with `provide`. A store of your own needs these
+/// three functions, and `check_store` tells whether it keeps the promises below.
+///
+/// Only the journal calls them, one after another.
+pub shareable service Store {
+    /// Stores all changes or none, and returns when they are safe: they are still there after a
+    /// crash of the machine. A crash or a failure may leave all of them or none.
+    fn append(changes: [Change]) fails { StoreError }
+    /// Up to `most` records of this name with the number `from` or a larger one, the smallest first.
+    /// Fewer than `most` mean that there are no more.
+    fn read(name: str, from: u64, most: u64) -> Vec<Record> from {} fails { StoreError }
+    /// Opens the store again after a failure. What it shows then stays.
+    fn reopen() fails { StoreError }
+}
+
+/// The largest record, in bytes, in every store.
+pub const MAX_RECORD: u64 = 16_777_216
+/// The longest name, in bytes, in every store.
+pub const MAX_NAME: u64 = 1_000
+
+/// Whether an actor can be stored under this name: not empty, not too long, and without a zero.
+pub fn is_name(name: str) -> bool {
+    if name.len() == 0 || name.len() > MAX_NAME { return false }
+    for i in 0..name.len() { if name.byte(i) == 0 { return false } }
+    true
+}
+
+/// For programs that only use `Journal.memory`, which does not need a store.
+pub layer NoStore: Store {
+    fn append(_changes: [Change]) fails { StoreError } { fail StoreError.Failed }
+    fn read(_name: str, _from: u64, _most: u64) -> Vec<Record> fails { StoreError } { fail StoreError.Failed }
+    fn reopen() fails { StoreError } { fail StoreError.Failed }
+}

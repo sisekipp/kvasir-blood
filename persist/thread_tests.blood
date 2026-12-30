@@ -1,0 +1,137 @@
+/// Persistent actors on real threads, with a store that fails all the time.
+namespace kvasir.persist
+
+/// Works like `Memory`, but every few batches it fails, half of the time after it has stored them.
+layer Shaky(every: u64): Store {
+    let all: std.sync.Mutex<Shelf> = std.sync.Mutex.new(Shelf.new())
+    defer drop_shelf(move all)
+    let count: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    fn append(changes: [Change]) fails { StoreError } {
+        let n = count.fetch_add(1, .AcqRel) + 1
+        let fails = n % every == 0
+        if fails && n / every % 2 == 0 { fail StoreError.Failed }
+        if !all.with({ mut s => s.apply(changes) }) || fails { fail StoreError.Failed }
+    }
+    fn read(name: str, from: u64, most: u64) -> Vec<Record> fails { StoreError } { all.with({ mut s => s.read(name, from, most) }) }
+    fn reopen() fails { StoreError } {}
+}
+
+/// Pays into its own account until there is enough. Whatever is safe goes into `safe`.
+struct Hand { saved: Saved<Purse, Ev, u64, Bm>, number: u64 }
+enum Mill { Root { open: u64 }, Book(Journal<Bm>), Hand(Hand), Nobody }
+@derive(Copy) struct Order { hands: u64, goal: u64, ends_early: bool }
+/// What the hands have seen: the highest balance that was safe, the restarts, and whether a balance was ever lower than that.
+struct Board { safe: std.sync.Mutex<Vec<u64>>, wrong: std.sync.Atomic<u64>, restarts: std.sync.Atomic<u64> }
+
+fn grind(mut m: Mill, move e: kvasir.actor.Event<Bm, SaveError>, c: kvasir.actor.Context<Mill, Bm, SaveError>, o: Order, b: Board) -> Result<kvasir.actor.Next, SaveError> needs { Store, std.sys.Clock } {
+    let me: Mill = .Nobody
+    std.mem.swap(mut m, mut me)
+    match move me {
+        .Root { open } => {
+            let left = open
+            if e is .Started {
+                let r: Result<kvasir.actor.Ref<Call<Bm>>, kvasir.actor.SpawnRefused<Mill>> = c.spawn(Mill.Book(Journal.new()))
+                if move r is .Ok(j) { for n in 0..o.hands {
+                    let h: Result<kvasir.actor.Ref<Bm>, kvasir.actor.SpawnRefused<Mill>> = c.spawn(Mill.Hand(Hand { saved: Saved.new(KEY, "hand/$n", j, Purse { cents: 0 }, Saving { whole_after: 7 }), number: n }))
+                    if h.is_ok() { left += 1 }
+                } }
+            }
+            if e is .ChildEnded { .. } { left = left.saturating_sub(1) }
+            m = .Root { open: left }
+            .Ok(if left == 0 { .Stop } else { .Continue })
+        }
+        .Book(x) => {
+            let j = move x
+            if move e is .Message(.Asks(q)) { j.called(move q, c) }
+            let r = j.flow()
+            m = .Book(move j)
+            match r { .Ok(_) => .Ok(.Continue), .Err(f) => .Err(.Store(f)) }
+        }
+        .Hand(x) => {
+            let h = move x
+            let next = pay_in(mut h, move e, c, o, b)
+            m = .Hand(move h)
+            next
+        }
+        .Nobody => .Ok(.Stop)
+    }
+}
+fn pay_in(mut h: Hand, move e: kvasir.actor.Event<Bm, SaveError>, c: kvasir.actor.Context<Mill, Bm, SaveError>, o: Order, b: Board) -> Result<kvasir.actor.Next, SaveError> needs { std.sys.Clock } {
+    let was = h.saved.is_ready()
+    match move e {
+        .Answered { ask, msg: .Told(t) } => { let _ = h.saved.heard(ask, move t) }
+        .Unanswered { ask } => { let _ = h.saved.missed(ask) }
+        _ => {}
+    }
+    if h.saved.is_ready() {
+        let now = h.saved.state().cents
+        if !was && b.safe.with({ mut all => all[h.number] }) > now { let _ = b.wrong.fetch_add(1, .AcqRel) }
+        if now < o.goal && !h.saved.is_busy() { h.saved.save(Ev.Paid { cents: 1 }); h.saved.when_saved(now + 1) }
+    }
+    match h.saved.flow(c) {
+        .Err(f) => .Err(f)
+        .Ok(next) => {
+            let more = false
+            while h.saved.next_saved() is .Some(n) { b.safe.with({ mut all => { all[h.number] = n } }); more = true }
+            if h.saved.is_ready() && h.saved.state().cents >= o.goal && !h.saved.is_busy() {
+                // The last ones may have been stored without a word.
+                b.safe.with({ mut all => { all[h.number] = h.saved.state().cents } })
+                if o.ends_early { c.shutdown() }
+                return .Ok(.Stop)
+            }
+            if more { let _ = c.tell(c.self_ref<Mill, Bm, SaveError, Bm>(), Bm.Ring(0)) }
+            .Ok(next)
+        }
+    }
+}
+fn mend(move m: Mill, b: Board) -> Mill {
+    let _ = b.restarts.fetch_add(1, .AcqRel)
+    match move m { .Book(j) => .Book(j.renewed()), .Hand(h) => .Hand(Hand { saved: h.saved.renewed(), number: h.number }), .Root { open } => .Root { open }, .Nobody => .Nobody }
+}
+/// What each hand has in the end, and how many restarts there were.
+fn turn_mill(o: Order, workers: u64) -> (Vec<u64>, u64) needs { Store, std.tasks.Tasks, std.sys.Clock, std.test.Asserts } {
+    let none: Vec<u64> = []
+    for _ in 0..o.hands { none.push(0) }
+    let b = Board { safe: std.sync.Mutex.new(move none), wrong: std.sync.Atomic.new(0u64), restarts: std.sync.Atomic.new(0u64) }
+    let out = kvasir.actor.run_supervised<Mill, Bm, SaveError>(Mill.Root { open: 0 }, .{ workers: kvasir.actor.Workers(workers), max_actors: kvasir.actor.MaxActors(o.hands + 2), mailbox: 64 },
+        { (mut m: Mill, move e: kvasir.actor.Event<Bm, SaveError>, c: kvasir.actor.Context<Mill, Bm, SaveError>) -> Result<kvasir.actor.Next, SaveError> => grind(mut m, move e, c, o, b) },
+        { (_m: Mill, _f: SaveError, _p: kvasir.actor.Past) -> kvasir.actor.Directive => .Restart { after: std.time.Duration { ns: 50_000 } } },
+        { (move m: Mill) -> Mill => mend(move m, b) },
+        { (move _m: Mill, _x: kvasir.actor.Exit<SaveError>) -> Result<(), SaveError> => .Ok(()) },
+        { move _m: Bm => () },
+        { _sys: kvasir.actor.System<Mill, Bm, SaveError> => () })
+    assert out.exit is .Stopped || o.ends_early
+    assert b.wrong.load(.Acquire) == 0
+    let Board { safe, restarts, .. } = b
+    (safe.into_inner(), restarts.load(.Acquire))
+}
+
+@timeout(ms: 60000)
+test "threads: nothing safe is lost when the store fails all the time" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        for workers in [1u64, 2, 4] {
+            let (safe, restarts) = provide { Shaky(9) } { turn_mill(Order { hands: 40, goal: 60, ends_early: false }, workers) }
+            for n in safe { assert n >= 60 }
+            assert restarts > 10
+        }
+    }
+}
+
+@timeout(ms: 60000)
+test "threads: the program ends while others recover and store" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        for round in 0..30u64 {
+            // The next program finds what was safe in the first one.
+            provide { Memory } {
+                let (before, _) = turn_mill(Order { hands: 40, goal: 1 + round % 5, ends_early: true }, 1 + round % 4)
+                kvasir.persist.Store.reopen()?
+                for i in 0..before.len() {
+                    let all = kvasir.persist.Store.read("hand/$i", 0, 99)?
+                    let have: u64 = 0
+                    for r in all { have = if r.whole { std.json.decode<Purse>(r.body)?.cents } else { have + 1 } }
+                    assert have >= before[i]
+                }
+            }
+        }
+    }
+}

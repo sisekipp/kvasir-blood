@@ -1,0 +1,249 @@
+namespace kvasir.persist
+
+/// A state that follows from events of type `E`. `apply` only calculates: it runs again with the
+/// same events at every start. What can be refused has to be refused before `Saved.save`.
+pub trait Remembers<E> { fn apply(mut state: Self, move event: E); }
+
+/// Why an actor cannot go on. Fail with it and let `decide` answer `Restart`: afterwards the actor
+/// knows what is stored and what is not.
+@derive(Copy, Eq, Hash, Show)
+pub enum SaveError {
+    /// The journal could not store or read.
+    Store(StoreError),
+    /// The journal did not answer in time.
+    NoAnswer,
+    /// The journal has ended.
+    NoJournal,
+    /// Somebody else has recovered under this name since. Two living actors must not have the same.
+    Taken,
+    /// The record with this number does not fit the types of the application.
+    Unreadable { number: u64 },
+    /// The record before this number is missing.
+    Gap { number: u64 },
+    /// An event or a state is larger than `MAX_RECORD`.
+    TooLarge,
+    /// See `is_name`.
+    BadName,
+    /// The actor has so many timers that it cannot set one more.
+    TooManyTimers,
+}
+
+/// Settings of a `Saved`.
+@derive(Copy, Eq, Hash, Show)
+pub struct Saving {
+    /// After so many events the whole state is stored, and the events before it are removed.
+    pub whole_after: u64 = 1000,
+    /// How long to wait for the journal.
+    pub within: std.time.Duration = std.time.Duration { ns: 30_000_000_000 },
+}
+
+/// The state `S` of an actor that is stored as events of type `E`. `X` is what has to wait until
+/// everything before it is safe, for example an answer. `M` is the message type of the application.
+@derive(Eq, Hash, Show)
+pub struct Saved<S, E, X, M> {
+    priv key: u64,
+    priv name: str,
+    priv journal: kvasir.actor.Ref<Call<M>>,
+    priv saving: Saving,
+    priv blank: S,
+    priv state: S,
+    priv term: u64,
+    priv phase: Phase,
+    /// Events that were not sent, as JSON, and whether everything before them is to be forgotten.
+    priv line: Vec<str>,
+    priv forgets: bool,
+    /// The numbers that are stored or on their way. Both are 0 if there are none.
+    priv first: u64,
+    priv last: u64,
+    /// How many events there are since the last whole state.
+    priv since: u64,
+    /// The piece whose turn it is, if the journal's mailbox was full.
+    priv piece: Option<Piece>,
+    /// How many changes there were, how many of them have been sent, and how many are safe.
+    priv made: u64,
+    priv sent: u64,
+    priv safe: u64,
+    /// What waits, with the number of changes before it, and what does not wait any more, the next
+    /// one last.
+    priv waits: Vec<Waiting<X>>,
+    priv free: Vec<X>,
+    priv asked: Option<kvasir.actor.AskId>,
+    priv trouble: Option<SaveError>,
+    /// Nothing of this type is kept, but the events have one.
+    priv events: Vec<E>,
+}
+@derive(Eq, Hash, Show) priv struct Waiting<X> { after: u64, what: X }
+@derive(Copy, Eq, Hash, Show) priv enum Phase { Reading { from: u64 }, Ready }
+
+/// Stores under `name`, which no other living actor uses, and begins with `blank` if there is
+/// nothing. `key` is the number of a timer that nothing else in this actor uses.
+pub fn Saved.new<S: std.Clone, E, X, M>(key: u64, name: str, journal: kvasir.actor.Ref<Call<M>>, blank: S, saving: Saving = Saving {}) -> Saved<S, E, X, M> {
+    Saved {
+        key, name: name.clone(), journal, saving, blank: blank.clone(), state: blank.clone(), term: 0, phase: .Reading { from: 0 }, line: [], forgets: false,
+        first: 0, last: 0, since: 0, piece: .None, made: 0, sent: 0, safe: 0, waits: [], free: [], asked: .None, trouble: if is_name(name) { .None } else { .Some(.BadName) }, events: [],
+    }
+}
+
+/// For `renew`: the same again. It forgets the state and gets it back from the journal.
+pub fn Saved.renewed<S: std.Clone, E, X, M>(s: Saved<S, E, X, M>) -> Saved<S, E, X, M> { Saved.new(s.key, s.name, s.journal, s.blank, s.saving) }
+
+/// The state, with all events. While the actor recovers, it is not complete.
+pub fn Saved.state<S, E, X, M>(s: Saved<S, E, X, M>) -> view S from { s } { s.state }
+
+/// Whether the state is complete. An actor that waits, as `flow` tells it to, gets no message before
+/// that. Only a timer or the end of another actor can come earlier.
+pub fn Saved.is_ready<S, E, X, M>(s: Saved<S, E, X, M>) -> bool { s.phase == Phase.Ready }
+
+/// Whether there is something that is not safe yet.
+pub fn Saved.is_busy<S, E, X, M>(s: Saved<S, E, X, M>) -> bool { s.safe != s.made }
+
+/// Changes the state with this event at once, and stores the event.
+pub fn Saved.save<S: Remembers<E>, E: std.Json + std.Storable, X, M>(mut s: Saved<S, E, X, M>, move event: E)
+requires s.phase == Phase.Ready
+{
+    let body = std.json.encode(event)
+    if body.len() > MAX_RECORD { s.trouble = .Some(.TooLarge) }
+    Remembers.apply(mut s.state, move event)
+    s.line.push(move body)
+    s.made += 1
+}
+
+/// Forgets everything under this name. The state is the first one again.
+pub fn Saved.forget<S: std.Clone, E, X, M>(mut s: Saved<S, E, X, M>)
+requires s.phase == Phase.Ready
+{
+    s.state = s.blank.clone()
+    s.line.clear()
+    s.forgets = true
+    s.made += 1
+}
+
+/// Keeps `x` until everything up to now is safe. Then `next_saved` gives it back.
+pub fn Saved.when_saved<S, E, X: std.Storable, M>(mut s: Saved<S, E, X, M>, move x: X) { s.waits.push(Waiting { after: s.made, what: move x }) }
+
+/// The next one whose time has come, in their order.
+pub fn Saved.next_saved<S, E, X: std.Storable, M>(mut s: Saved<S, E, X, M>) -> Option<X> {
+    if s.free.len() == 0 && s.waits.len() > 0 && s.waits[0].after <= s.safe { s.release() }
+    (try s.free.pop()).ok()
+}
+priv fn Saved.release<S, E, X: std.Storable, M>(mut s: Saved<S, E, X, M>) {
+    let all: Vec<Waiting<X>> = []
+    std.mem.swap(mut all, mut s.waits)
+    all.reverse()
+    while all.len() > 0 && all[all.len() - 1].after <= s.safe {
+        if (try all.pop()) is .Ok(w) { let Waiting { what, .. } = move w; s.free.push(move what) }
+    }
+    all.reverse()
+    s.waits = move all
+    s.free.reverse()
+}
+
+/// For `Answered`. False if this was not a question of this `Saved`.
+pub fn Saved.heard<S: Remembers<E> + std.Json + std.Storable, E: std.Json + std.Storable, X, M>(mut s: Saved<S, E, X, M>, ask: kvasir.actor.AskId, move told: Told<M>) -> bool {
+    if s.asked != .Some(ask) { return false }
+    s.asked = .None
+    let Told { what } = move told
+    match move what {
+        .Kept => s.safe = s.sent
+        .Taken => s.trouble = .Some(.Taken)
+        .Refused(e) => s.trouble = .Some(.Store(e))
+        .Page { term, records, more } => {
+            s.term = term
+            s.recover(records)
+            s.phase = if more { .Reading { from: s.last + 1 } } else { .Ready }
+        }
+    }
+    true
+}
+/// Takes records back into the state.
+fn Saved.recover<S: Remembers<E> + std.Json + std.Storable, E: std.Json + std.Storable, X, M>(mut s: Saved<S, E, X, M>, records: Vec<Record>) {
+    for r in records { if s.follows(r) { if r.whole { s.restore(r) } else { s.replay(r) } } }
+}
+/// Whether this record is the next one of a recovery.
+priv fn Saved.follows<S, E, X, M>(mut s: Saved<S, E, X, M>, r: Record) -> bool {
+    if s.trouble is .Some(_) { return false }
+    let begins = s.last == 0
+    // Only the first record can be a whole state, and an event there is the first one of all.
+    let fits = if begins { r.whole || r.number == 1 } else { !r.whole && r.number == s.last + 1 }
+    if !fits { s.trouble = .Some(.Gap { number: r.number }); return false }
+    if begins { s.first = r.number }
+    s.last = r.number
+    true
+}
+priv fn Saved.restore<S: std.Json + std.Storable, E, X, M>(mut s: Saved<S, E, X, M>, r: Record) {
+    match move read_json<S>(r.body) { .Some(x) => s.state = move x, .None => s.trouble = .Some(.Unreadable { number: r.number }) }
+}
+priv fn Saved.replay<S: Remembers<E> + std.Storable, E: std.Json + std.Storable, X, M>(mut s: Saved<S, E, X, M>, r: Record) {
+    match move read_json<E>(r.body) { .Some(x) => Remembers.apply(mut s.state, move x), .None => s.trouble = .Some(.Unreadable { number: r.number }) }
+    s.since += 1
+}
+priv fn read_json<T: std.Json + std.Storable>(body: str) -> Option<T> from {} { (try std.json.decode<T>(body)).ok() }
+
+/// For `Unanswered`. False if this was not a question of this `Saved`.
+pub fn Saved.missed<S, E, X, M>(mut s: Saved<S, E, X, M>, ask: kvasir.actor.AskId) -> bool {
+    if s.asked != .Some(ask) { return false }
+    s.asked = .None
+    s.trouble = .Some(.NoAnswer)
+    true
+}
+
+/// Everything that was not sent becomes one piece.
+priv fn Saved.pack<S: std.Json, E, X, M>(mut s: Saved<S, E, X, M>) -> Piece {
+    let before = s.last
+    let some = s.line.len()
+    let base = if s.forgets { 0 } else { s.last }
+    let since = if s.forgets { 0 } else { s.since }
+    let whole = some > 0 && since + some >= s.saving.whole_after
+    let drop = if s.forgets || whole { s.first } else { 0 }
+    let records: Vec<Record> = []
+    if whole {
+        // It has everything in it, so the events of this piece need not be stored.
+        let body = std.json.encode(s.state)
+        if body.len() > MAX_RECORD { s.trouble = .Some(.TooLarge) }
+        records.push(Record { number: base + some, whole: true, body: move body })
+        s.first = base + some
+    } else {
+        for i in 0..some { let body = ""; std.mem.swap(mut body, mut s.line[i]); records.push(Record { number: base + i + 1, whole: false, body: move body }) }
+        if base == 0 { s.first = if some > 0 { 1 } else { 0 } }
+    }
+    s.line.clear()
+    s.last = base + some
+    s.since = if whole { 0 } else { since + some }
+    s.forgets = false
+    s.sent = s.made
+    Piece { name: s.name.clone(), term: s.term, before, drop, records }
+}
+
+/// Sends what has to be sent. Call it at the end of every event, also of `Started`, and answer what
+/// it says: `Await` while the actor recovers.
+pub fn Saved.flow<S: std.Json, E, X, A: ?Discard + std.Portable + std.Storable, M: std.Portable + std.Storable + Messages, F: std.Portable + std.Storable>(
+    mut s: Saved<S, E, X, M>, c: kvasir.actor.Context<A, M, F>,
+) -> Result<kvasir.actor.Next, SaveError> needs { std.sys.Clock } {
+    if s.asked is .None && s.trouble is .None {
+        match s.phase {
+            .Reading { from } => s.send(.Read { name: s.name.clone(), term: s.term, from }, c)
+            .Ready => {
+                if s.piece is .None && s.sent != s.made { s.piece = .Some(s.pack()) }
+                if s.trouble is .None { if move std.mem.take(mut s.piece) is .Some(p) { s.send(.Store(move p), c) } }
+            }
+        }
+    }
+    if s.trouble is .Some(e) { return .Err(e) }
+    .Ok(if s.phase == Phase.Ready { .Continue } else { .Await })
+}
+priv fn Saved.send<S, E, X, A: ?Discard + std.Portable + std.Storable, M: std.Portable + std.Storable + Messages, F: std.Portable + std.Storable>(
+    mut s: Saved<S, E, X, M>, move what: Request, c: kvasir.actor.Context<A, M, F>,
+) needs { std.sys.Clock } {
+    match move c.ask(s.journal, s.saving.within, { move r: kvasir.actor.Reply<Told<M>> => Call<M> { what: what.clone(), reply: .Some(move r) } }) {
+        .Ok(id) => s.asked = .Some(id)
+        .Err(.Stopped { .. }) => s.trouble = .Some(.NoJournal)
+        // The same piece again, a moment later.
+        .Err(.Full { msg }) | .Err(.Busy { msg }) => {
+            let Call { what, .. } = move msg
+            if move what is .Store(p) { s.piece = .Some(move p) }
+            if c.set_timer(s.key, std.time.Duration { ns: AGAIN }) is .Err(.TooMany) { s.trouble = .Some(.TooManyTimers) }
+        }
+    }
+}
+/// How long to wait before trying again if the journal's mailbox was full, in nanoseconds.
+priv const AGAIN: i64 = 1_000_000

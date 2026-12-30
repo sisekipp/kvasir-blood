@@ -1,0 +1,146 @@
+namespace kvasir.persist
+
+/// Checks a store of your own, which has to be empty, and answers what is wrong with it. It takes
+/// random courses, and compares every record with a list in memory.
+///
+/// A crash is the interesting case. Give the store a simulated disk, and use `Trial` for that.
+pub fn check_store(seed: u64) -> Option<str> needs { Store } {
+    let tape = std.tape.fresh(seed)
+    let t = Trial.new()
+    for _ in 0..4 { if t.life(mut tape, 40) is .Some(x) { return .Some(x) } }
+    t.limits()
+}
+
+/// Random courses of a store over several lives, with crashes and failures between them.
+pub struct Trial {
+    /// What can be in the store. There is more than one possibility after a failure.
+    priv may: Vec<Shelf>,
+    /// How often a failed batch was not there afterwards, and how often it was.
+    pub lost: u64,
+    pub kept: u64,
+    /// How many batches were stored.
+    pub batches: u64,
+}
+pub fn Trial.new() -> Trial { Trial { may: [Shelf.new()], lost: 0, kept: 0, batches: 0 } }
+
+/// Some of them are parts of others, and some have what may need care in a file or a query.
+priv const NAMES: u64 = 9
+priv fn name_at(i: u64) -> str {
+    match i { 1 => "a", 2 => "a\u{1}", 3 => "ab", 4 => "a/b", 5 => "b's \"x\"\\", 6 => "tab\tline\nend\r\\.", 7 => "ü€😀", 8 => "x".repeat(MAX_NAME), _ => "" }
+}
+priv fn body_at(mut t: std.Tape) -> str {
+    let some = ["{\"a\":1}", "", "\\N", "\\.", "a\tb\nc\r\n\\n\\", "'; DROP TABLE x; --", "ü€😀", "null", " ", "\"\""]
+    let k = t.pick(64)
+    if k < some.len() { return some[k].clone() }
+    let size = if k == 63 { 40_000 + t.pick(40_000) } else { t.pick(300) }
+    "$k,".repeat(size / 3 + 1)
+}
+
+/// One life of the store: opens it, looks whether everything is there, and works for some steps, or
+/// until it fails. Answers what is wrong. A failure is not wrong, and neither is a crash before,
+/// after or during this.
+pub fn Trial.life(mut t: Trial, mut tape: std.Tape, steps: u64) -> Option<str> needs { Store } {
+    let now = match t.arrive() { .Ok(.Some(s)) => s, .Ok(.None) => { return .None }, .Err(x) => { return .Some(x) } }
+    for _ in 0..steps {
+        match tape.pick(10) {
+            0 => match t.arrive() { .Ok(.Some(s)) => now = s, .Ok(.None) => { return .None }, .Err(x) => { return .Some(x) } }
+            1 | 2 | 3 => {
+                let name = name_at(tape.pick(NAMES))
+                let from = tape.pick(20)
+                let most = 1 + tape.pick(8)
+                match try Store.read(name, from, most) {
+                    .Ok(got) => if got != now.read(name, from, most) { return .Some("read ${short(name)} from $from, at most $most: ${told(got)} instead of ${told(now.read(name, from, most))}") }
+                    .Err(.Failed) => { return .None }
+                    .Err(e) => { return .Some("read ${short(name)}: $e") }
+                }
+            }
+            _ => {
+                let after = now.clone()
+                let batch: Vec<Change> = []
+                for _ in 0..1 + tape.pick(4) { grow(mut after, mut batch, mut tape) }
+                if !t.store(batch, after) { return .None }
+                now = move after
+            }
+        }
+    }
+    .None
+}
+
+/// Stores a batch. `after` is what is there then. False if it has failed.
+priv fn Trial.store(mut t: Trial, batch: Vec<Change>, after: Shelf) -> bool needs { Store } {
+    if (try Store.append(batch[0..])).is_ok() { t.may = [after.clone()]; t.batches += 1; return true }
+    t.may.push(after.clone())
+    false
+}
+
+/// Opens the store as a journal does. `None` if it cannot be used now.
+priv fn Trial.arrive(mut t: Trial) -> Result<Option<Shelf>, str> needs { Store } {
+    match try Store.reopen() { .Ok(_) => {}, .Err(.Failed) => { return .Ok(.None) }, .Err(e) => { return .Err("opening: $e") } }
+    let now = Shelf.new()
+    for i in 0..NAMES {
+        let name = name_at(i)
+        let from: u64 = 0
+        while true {
+            let got = match try Store.read(name, from, 7) { .Ok(v) => v, .Err(.Failed) => { return .Ok(.None) }, .Err(e) => { return .Err("reading ${short(name)}: $e") } }
+            for r in got {
+                if r.number < from || !now.apply([.Put { name: name.clone(), record: r.clone() }]) { return .Err("reading ${short(name)}: ${r.number} comes twice") }
+                from = r.number + 1
+            }
+            if got.len() < 7 { break }
+        }
+    }
+    let at: Option<u64> = .None
+    for i in 0..t.may.len() { if t.may[i] == now { at = .Some(i) } }
+    let .Some(i) = at else { return .Err("it has ${words(now)} instead of ${words(t.may[t.may.len() - 1])}") }
+    if t.may.len() > 1 { if i + 1 == t.may.len() { t.kept += 1 } else { t.lost += 1 } }
+    // What it shows is safe as soon as something behind it is.
+    let old = now.read("", 0, 1)
+    let last = if old.len() > 0 { old[0].number } else { 0 }
+    let batch: Vec<Change> = [.Put { name: "", record: Record { number: last + 1, whole: true, body: "{}" } }]
+    if last > 0 { batch.push(.Drop { name: "", first: last, last }) }
+    let _ = now.apply(batch[0..])
+    .Ok(if t.store(batch, now) { .Some(now) } else { .None })
+}
+
+/// Adds the changes of one actor.
+priv fn grow(mut now: Shelf, mut batch: Vec<Change>, mut tape: std.Tape) {
+    let name = name_at(1 + tape.pick(NAMES - 1))
+    let all = now.read(name, 0, MAX_RECORD)
+    let first = if all.len() > 0 { all[0].number } else { 0 }
+    let last = if all.len() > 0 { all[all.len() - 1].number } else { 0 }
+    let more: Vec<Change> = []
+    match tape.pick(6) {
+        // A whole state in the place of everything else.
+        0 => { if last > 0 { more.push(.Drop { name: name.clone(), first, last }) }; more.push(.Put { name: name.clone(), record: Record { number: last + 1, whole: true, body: body_at(mut tape) } }) }
+        // Forgotten, and used again.
+        1 => { if last > 0 { more.push(.Drop { name: name.clone(), first, last }) }; if tape.pick(2) == 0 { more.push(.Put { name: name.clone(), record: Record { number: 1, whole: false, body: body_at(mut tape) } }) } }
+        _ => for i in 0..1 + tape.pick(5) { more.push(.Put { name: name.clone(), record: Record { number: last + 1 + i, whole: false, body: body_at(mut tape) } }) }
+    }
+    let _ = now.apply(more[0..])
+    for c in more { batch.push(c.clone()) }
+}
+
+/// The largest record, and many changes at once.
+priv fn Trial.limits(mut t: Trial) -> Option<str> needs { Store } {
+    let now = match t.arrive() { .Ok(.Some(s)) => s, .Ok(.None) => { return .Some("it cannot be opened again") }, .Err(x) => { return .Some(x) } }
+    let large: Vec<Change> = [.Put { name: "large", record: Record { number: 1, whole: true, body: "ü".repeat(MAX_RECORD / 2) } }]
+    for i in 0..5000u64 { large.push(.Put { name: "many", record: Record { number: i + 1, whole: false, body: "$i" } }) }
+    let after = now.clone()
+    let _ = after.apply(large[0..])
+    if !t.store(large, after) { return .Some("a batch with a record of $MAX_RECORD bytes and 5000 others is refused") }
+    if (try Store.read("large", 0, 2)).ok() != .Some(after.read("large", 0, 2)) { return .Some("a record of $MAX_RECORD bytes comes back differently") }
+    if (try Store.read("many", 2000, 1000)).ok() != .Some(after.read("many", 2000, 1000)) { return .Some("a thousand records come back differently") }
+    let gone: Vec<Change> = [.Drop { name: "large", first: 1, last: 1 }, .Drop { name: "many", first: 1, last: 5000 }]
+    if !t.store(gone, now) { return .Some("removing is refused") }
+    if (try Store.read("many", 0, 1)).ok() != .Some([]) { return .Some("a removed record is still there") }
+    .None
+}
+
+priv fn short(name: str) -> str { if name.len() > 40 { "a name with ${name.len()} bytes" } else { "\"$name\"" } }
+priv fn told(all: Vec<Record>) -> str {
+    let out = "["
+    for r in all { let b = r.body; out.push(if b.len() > 40 { " ${r.number}: ${b.len()} bytes" } else { " ${r.number}: $b" }); if r.whole { out.push(" (whole)") } }
+    out.push(" ]")
+    out
+}
+priv fn words(s: Shelf) -> str { let out = ""; for n in s.names() { out.push("${short(n)}: ${told(s.read(n, 0, MAX_RECORD))} ") }; if out.len() == 0 { "nothing" } else { out } }

@@ -137,6 +137,21 @@ priv fn slot_answered<A: ?Discard, M: ?Discard + std.Portable + std.Storable, F:
     slot_schedule(mut s)
 }
 
+/// Takes the oldest answer out, past the messages in front of it.
+priv fn slot_pluck<A: ?Discard, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(mut s: Slot<A, M, F>) -> Option<(u64, M)> {
+    if !has_asks(s) { return .None }
+    let first = with_asks(mut s) { mut k => asks_pluck(mut k) }
+    let .Some(x) = first else { return .None }
+    match move mail_pluck(mut s.mail, x.ahead) { .Some(m) => .Some((x.number, move m)), .None => .None }
+}
+/// `ahead` of the result is counted from the oldest message.
+priv fn asks_pluck(mut k: Asks) -> Option<Given> {
+    let .Some(x) = k.told.pop_front() else { return .None }
+    // The others have one less in front of them.
+    for _ in 0..k.told.len() { if k.told.pop_front() is .Some(y) { k.told.push_back(Given { ahead: y.ahead - 1, ..y }) } }
+    .Some(Given { ahead: x.ahead - k.taken, ..x })
+}
+
 /// A message was just taken out: which question it answers, if it is an answer. `slot_rare` stays
 /// in charge as long as there are more of them.
 priv fn slot_asked<A: ?Discard, M: ?Discard, F: std.Portable + std.Storable>(mut s: Slot<A, M, F>) -> Option<u64> {

@@ -1,0 +1,105 @@
+/// Random courses of a small bank over several lives, with everything that can go wrong.
+namespace kvasir.persist
+
+/// What a customer has heard about one account.
+struct Known { sent: u64 = 0, best: u64 = 0, heard: Vec<u64> = [] }
+/// How often the interesting situations came up, over all courses of a test.
+struct Tally { lives: u64 = 0, heard: u64 = 0, lost: u64 = 0, extra: u64 = 0, whole: u64 = 0 }
+
+/// Every payment is one cent, so the balance after it is the number of the payment.
+fn bank_course(mut tape: std.Tape, mut t: Tally) -> Option<str> {
+    let known: Vec<Known> = [Known {}, Known {}]
+    let shelf = Shelf.new()
+    for _ in 0..1 + tape.pick(4) {
+        t.lives += 1
+        let j: Journal<Bm> = Journal.memory(shelf)
+        if tape.pick(2) == 0 { j.fail_later(1 + tape.pick(12), tape.pick(2) == 0) }
+        let w = town_with(move j, 2 + tape.pick(6))
+        let who: Vec<kvasir.actor.Ref<Bm>> = []
+        for i in 0..2u64 { who.push(w.open("account/$i", Saving { whole_after: 1 + tape.pick(6) })) }
+        // Each account has a customer of its own, so that the answers can be told apart.
+        let wrong: Option<str> = .None
+        let asked: Vec<(kvasir.actor.AskId, u64)> = []
+        for _ in 0..tape.pick(40) {
+            let i = tape.pick(2)
+            match tape.pick(12) {
+                0 => { let _ = w.r.me().tell(who[i], Bm.Fail) }
+                1 => { let _ = w.r.me().tell(w.whole, Bm.Fail) }
+                2 => if tape.pick(3) == 0 { w.r.advance(std.time.seconds(200)) } else { w.r.settle() }
+                3 | 4 => { for _ in 0..tape.pick(4) { let _ = w.r.turn(who[i].id()) } }
+                5 | 6 => { for _ in 0..tape.pick(4) { let _ = w.r.turn(w.book.id()) } }
+                _ => {
+                    let q = w.r.ask(who[i], std.time.seconds(100), { move r: kvasir.actor.Reply<Bm> => Bm.Pay { cents: 1, reply: move r } })
+                    if q is .Ok(a) { asked.push((a, i)); known[i].sent += 1 }
+                }
+            }
+            if listen(w, asked, mut known, mut t) is .Some(x) { wrong = .Some(x) }
+        }
+        if tape.pick(3) == 0 { w.r.settle(); if listen(w, asked, mut known, mut t) is .Some(x) { wrong = .Some(x) } }
+        shelf = w.crash()
+        if wrong is .Some(_) { return wrong }
+        for i in 0..2u64 {
+            let have = stored_in(shelf, "account/$i", mut t)
+            if have < known[i].best { return .Some("account $i has $have, but ${known[i].best} were safe") }
+            if have > known[i].sent { return .Some("account $i has $have, but only ${known[i].sent} were sent") }
+            t.extra += have - known[i].best
+        }
+    }
+    .None
+}
+fn listen(w: Town, asked: Vec<(kvasir.actor.AskId, u64)>, mut known: Vec<Known>, mut t: Tally) -> Option<str> {
+    while move w.r.next() is .Some(e) {
+        match move e {
+            .Answered { ask, msg: .Is(n) } => {
+                for (a, i) in asked { if a == ask {
+                    // Two payments with the same number: one of them was lost.
+                    if known[i].heard.contains(n) { return .Some("payment $n of account $i was confirmed twice") }
+                    known[i].heard.push(n)
+                    known[i].best = std.num.max(known[i].best, n)
+                    t.heard += 1
+                } }
+            }
+            .Unanswered { .. } => t.lost += 1
+            _ => {}
+        }
+    }
+    .None
+}
+/// From the records alone.
+fn stored_in(s: Shelf, name: str, mut t: Tally) -> u64 {
+    let have: u64 = 0
+    for r in s.read(name, 0, 1_000_000) {
+        if r.whole { t.whole += 1; have = match try std.json.decode<Purse>(r.body) { .Ok(p) => p.cents, .Err(_) => 0 } } else { have += 1 }
+    }
+    have
+}
+
+/// For `--seeds`.
+@timeout(ms: 60000)
+test "accounts: one course" (seed: u64, mut tape: std.Tape) {
+    let t = Tally {}
+    let wrong = bank_course(mut tape, mut t)
+    assert wrong.unwrap_or("nothing in seed $seed") == "nothing in seed $seed"
+}
+
+/// The same for `--fuzz`, which only takes tests with fibers. The fork makes it one.
+@timeout(ms: 60000)
+test "accounts: one course, for fuzzing" (seed: u64, mut tape: std.Tape) {
+    let t = Tally {}
+    let wrong = provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        scope { let one = fork { () }; one.join_ok() }
+        bank_course(mut tape, mut t)
+    }
+    assert wrong.unwrap_or("nothing in seed $seed") == "nothing in seed $seed"
+}
+
+@timeout(ms: 60000)
+test "accounts: random courses reach everything" {
+    let t = Tally {}
+    for seed in 0..400u64 {
+        let tape = std.tape.fresh(seed)
+        if bank_course(mut tape, mut t) is .Some(x) { std.test.fail_msg("seed $seed: $x"); return }
+    }
+    assert t.lives > 0
+    if t.lives < 800 || t.heard < 2_000 || t.lost < 200 || t.extra < 50 || t.whole < 200 { std.test.fail_msg("${t.lives} ${t.heard} ${t.lost} ${t.extra} ${t.whole}") }
+}

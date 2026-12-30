@@ -1,0 +1,109 @@
+/// Small scenes with real actors and a journal in memory, in every order in which they can happen.
+namespace kvasir.persist
+
+/// Payments of 1, 10, 100 ... cents into one account, so the balance says which of them are in it.
+@derive(Copy) struct Payday {
+    payers: u64 = 2,
+    /// The batch after so many others fails, and whether it is stored nevertheless.
+    fault: Option<(u64, bool)> = .None,
+    /// Somebody lets the account fail at some moment, or the journal.
+    kick: bool = false,
+    trip: bool = false,
+    whole_after: u64 = 1000,
+    /// A second account under the same name gets the second payment.
+    twins: bool = false,
+    hasty: bool = false,
+    /// How often an actor may fail in a row.
+    lives: u64 = 1,
+}
+impl kvasir.actor.App<Bank, Bm, SaveError> for Payday {
+    fn handle(_t: Self, now: u64, mut s: Bank, move e: kvasir.actor.Event<Bm, SaveError>, c: kvasir.actor.Context<Bank, Bm, SaveError>) -> Result<kvasir.actor.Next, SaveError> { provide { kvasir.actor.RehearsalClock(now), NoStore } { bank(mut s, move e, c) } }
+    fn decide(t: Self, _s: Bank, _f: SaveError, p: kvasir.actor.Past) -> kvasir.actor.Directive { if p.failures > t.lives { .Stop } else { .Restart { after: std.time.Duration { ns: 0 } } } }
+    fn renew(_t: Self, move s: Bank) -> Bank { again(move s) }
+    fn finish(_t: Self, move _s: Bank, _x: kvasir.actor.Exit<SaveError>) -> Result<(), SaveError> { .Ok(()) }
+    fn discard(_t: Self, move _m: Bm) {}
+}
+impl kvasir.testkit.Scene<Payday, Bank, Bm, SaveError> for Payday {
+    fn app(d: Self) -> Payday { d }
+    fn config(_d: Self) -> kvasir.actor.Config { .{ max_actors: 6, mailbox: 4, calm: std.time.seconds(1_000_000) } }
+    fn begin(d: Self, r: kvasir.actor.Rehearsal<Payday, Bank, Bm, SaveError>) {
+        let j: Journal<Bm> = Journal.memory()
+        if d.fault is .Some(f) { let (after, stored) = f; j.fail_later(after, stored) }
+        let b: kvasir.actor.Ref<Bm> = r.start(Bank.Book(move j))
+        let all: Vec<kvasir.actor.Ref<Bm>> = []
+        for _ in 0..if d.twins { 2u64 } else { 1 } {
+            all.push(r.start(Bank.Acct(Acct { saved: Saved.new(KEY, "anna", b.narrow(), Purse { cents: 0 }, .{ whole_after: d.whole_after }), hasty: d.hasty })))
+        }
+        let cents: u64 = 1
+        for i in 0..d.payers {
+            let _p: kvasir.actor.Ref<Bm> = r.start(Bank.Payer { to: all[i % all.len()], cents, heard: .None })
+            cents *= 10
+        }
+        for (yes, whom) in [(d.kick, all[0]), (d.trip, b)] {
+            if yes { let _k: kvasir.actor.Ref<Bm> = r.start(Bank.Payer { to: whom, cents: 0, heard: .None }) }
+        }
+    }
+    fn check(d: Self, now: kvasir.actor.Picture<Bank, Bm, SaveError>, mut broken: Vec<str>) {
+        let kept: Option<u64> = .None
+        for s in now.states() { if s is .Book(j) { kept = sum_of(j.shelf(), mut broken) } }
+        for s in now.states() {
+            if s is .Payer { cents, heard: .Some(.Some(n)), .. } && cents > 0 {
+                if n / cents % 10 != 1 { broken.push("confirmed without the payment") }
+                if kept is .Some(k) { if k / cents % 10 != 1 { broken.push("a confirmed payment is not stored") } }
+            }
+            if now.settled() && s is .Payer { heard: .None, .. } { broken.push("somebody hears nothing") }
+            if now.settled() && !d.twins && s is .Acct(a) { if kept is .Some(k) { if a.saved.is_ready() && a.saved.state().cents != k { broken.push("the account is wrong") } } }
+        }
+        if kept is .Some(k) { if k.to_f64() > 1111.0 || k % 10 > 1 || k / 10 % 10 > 1 || k / 100 % 10 > 1 { broken.push("a payment is there twice") } }
+    }
+}
+/// The balance that a start would find now. Whatever is stored has to fit together at any moment.
+fn sum_of(s: Shelf, mut broken: Vec<str>) -> Option<u64> {
+    let saved: Saved<Purse, Ev, u64, Bm> = Saved.new(KEY, "anna", nobody(), Purse { cents: 0 })
+    saved.recover(s.read("anna", 0, 1_000_000))
+    if saved.trouble is .Some(x) { broken.push("a start would fail with $x") }
+    .Some(saved.state.cents)
+}
+/// The best that a payer has heard.
+fn heard_of(p: kvasir.actor.Picture<Bank, Bm, SaveError>) -> Vec<Option<Option<u64>>> {
+    let out: Vec<Option<Option<u64>>> = []
+    for s in p.states() { if s is .Payer { heard, cents, .. } && cents > 0 { out.push(heard) } }
+    out
+}
+fn play(d: Payday, name: str) -> kvasir.testkit.Findings<Payday, Payday, Bank, Bm, SaveError> { kvasir.testkit.every_order<Payday, Payday, Bank, Bm, SaveError>(d, .{ name: name.clone() }) }
+
+fn balance_of(p: kvasir.actor.Picture<Bank, Bm, SaveError>) -> u64 { for a in p.states() { if a is .Book(j) { let none: Vec<str> = []; return sum_of(j.shelf(), mut none) ?? 0 } }; 0 }
+
+test "every order: two payments" {
+    let f = play(Payday {}, "two payments")
+    f.assert_proved()
+    assert f.reaches { p => heard_of(p) == [.Some(.Some(11)), .Some(.Some(10))] }
+    assert f.reaches { p => heard_of(p) == [.Some(.Some(1)), .Some(.Some(11))] }
+    // One had to wait too long, and its payment is there nevertheless.
+    assert f.reaches { p => heard_of(p)[0] == .Some(.None) && balance_of(p) == 11 && p.settled() }
+}
+
+test "every order: a batch fails, and the account too" {
+    for stored in [false, true] {
+        let f = play(Payday { payers: 1, kick: true, fault: .Some((1, stored)) }, "a batch fails")
+        f.assert_proved()
+        assert f.reaches { p => heard_of(p) == [.Some(.None)] && p.settled() && balance_of(p) == if stored { 1u64 } else { 0 } }
+    }
+}
+
+test "every order: the account fails" { play(Payday { lives: 0, kick: true }, "the account fails").assert_proved() }
+
+test "every order: the journal fails" {
+    let f = play(Payday { payers: 1, trip: true }, "the journal fails")
+    f.assert_proved()
+    assert f.reaches { p => heard_of(p) == [.Some(.Some(1))] }
+}
+
+test "every order: whole states, and both fail" { play(Payday { payers: 1, whole_after: 1, kick: true, trip: true }, "both fail").assert_proved() }
+
+test "every order: two accounts under one name" { play(Payday { payers: 1, twins: true, lives: 0 }, "one name").assert_proved() }
+
+test "every order: an answer that is sent too early is found" {
+    let f = play(Payday { payers: 1, hasty: true }, "too early")
+    assert f.proof is .Violated { id, .. } && id.text().contains("a confirmed payment is not stored") && f.course.len() > 0
+}

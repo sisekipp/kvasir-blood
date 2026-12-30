@@ -21,22 +21,28 @@ fn office_system() -> Vec<System<u64, u64, u64>> {
 fn clerk_new() -> Clerk { Clerk { sys: Mutex.new(office_system()), desk: Mutex.new(Desk {}) } }
 fn office_scrap(move v: Vec<System<u64, u64, u64>>) { v.drain_with() { move s => scrap(move s) } }
 
+/// The message among the answers.
+const NOTE: u64 = 99
+
 /// One turn of the asker, long enough for one event.
 fn office_turn(sys: System<u64, u64, u64>, mut d: Desk, fails: bool, ends: bool) {
     let slots = sys.slots.view_linear()
     slots[1].with { mut s => s.scheduled = true; if ends { slot_stop(mut s, false) } }
     let heard: Mutex<(u64, bool)> = Mutex.new((0u64, false))
+    // It waits until it has heard of both.
+    let waits = d.held
+    let both = d.q0.owed && d.q1.owed
     take_turn(sys, 0, 1,
         { (mut _a: u64, move e: Event<u64, u64>, _c: Context<u64, u64, u64>) -> Result<Next, u64> =>
-            match e { .Answered { ask, msg } => heard.with { mut h => h = (ask.number, msg != ask.number) }, .Unanswered { ask } => heard.with { mut h => h = (ask.number, false) }, _ => {} }
-            if fails { .Err(1) } else { .Ok(.Continue) } },
+            match e { .Answered { ask, msg } => heard.with { mut h => h = (ask.number, msg != ask.number) }, .Unanswered { ask } => heard.with { mut h => h = (ask.number, false) }, .Message(m) => heard.with { mut h => h = (m, false) }, _ => {} }
+            if fails { .Err(1) } else { .Ok(if waits && both { .Await } else { .Continue }) } },
         { (_a: u64, _f: u64, _p: Past) -> Directive => .Restart { after: std.time.Duration { ns: 0 } } },
         { (move a: u64) -> u64 => a },
         { (move _a: u64, _x: Exit<u64>) -> Result<(), u64> => .Ok(()) },
         { move _m: u64 => () }, { () -> u64 => 1 })
     slots[1].with { mut s => s.scheduled = false }
     let (number, wrong) = heard.into_inner()
-    if number > 0 {
+    if number == NOTE { d = Desk { note: 2, slipped: d.slipped || waits, ..d } } else if number > 0 {
         let q = (number - 1).to_u8()
         let x = quest(d, q)
         d = Desk { wrong: wrong || !x.owed, ..with_quest(d, q, Quest { owed: false, told: x.told + 1, ..x }) }
@@ -90,14 +96,21 @@ fn office_step(sys: System<u64, u64, u64>, mut d: Desk, a: Quill) -> bool {
         .Read => office_turn(sys, mut d, false, false)
         .Renew => {
             fail_actor(sys, 0, id, 0u64, 1u64, { (_a: u64, _f: u64, _p: Past) -> Directive => .Restart { after: std.time.Duration { ns: 0 } } }, { move _m: u64 => () }, { () -> u64 => 1 })
+            d.held = false
             office_turn(sys, mut d, false, false)
             d = Desk { renewed: true, q0: Quest { owed: false, ..d.q0 }, q1: Quest { owed: false, ..d.q1 }, ..d }
         }
         .End => {
             office_turn(sys, mut d, false, true)
-            d = Desk { over: true, q0: Quest { owed: false, ..d.q0 }, q1: Quest { owed: false, ..d.q1 }, ..d }
+            d = Desk { over: true, note: if d.note == 1 { 2 } else { d.note }, q0: Quest { owed: false, ..d.q0 }, q1: Quest { owed: false, ..d.q1 }, ..d }
         }
         .Tick => d.time += 1
+        .Note => {
+            let to: Ref<u64> = Ref { to: id }
+            if (deliver(sys, 0, to, NOTE)).is_err() { return false }
+            d.note = 1
+        }
+        .Await => slots[1].with { mut s => s.todo = .Held }
     }
     true
 }
@@ -123,9 +136,12 @@ fn numbers(q: std.VecDeque<u64>) -> Vec<u64> {
 
 /// What the lists say, on top of what the clerk remembers.
 fn office_look(sys: System<u64, u64, u64>, known: Desk) -> Desk {
-    let d = Desk { q0: Quest { open: false, ready: 0, ..known.q0 }, q1: Quest { open: false, ready: 0, ..known.q1 }, armed: 0, bell1: 0, bell2: 0, first: known.first, ..known }
+    let d = Desk { q0: Quest { open: false, ready: 0, ..known.q0 }, q1: Quest { open: false, ready: 0, ..known.q1 }, armed: 0, bell1: 0, bell2: 0, first: known.first, held: false, behind: 0, ..known }
     let slots = sys.slots.view_linear()
     slots[1].with { mut s => if s.gen == ASKER.gen && s.phase == Phase.Running && has_asks(s) {
+        d.held = s.todo == Todo.Held
+        let room = s.mail.cells.len()
+        for i in 0..s.mail.len.to_u64() { if s.mail.cells[(s.mail.head.to_u64() + i) % room] is .Some(m) { if m == NOTE { d.behind = i.to_u8() } } }
         with_asks(mut s) { mut k =>
             for p in k.places { if p.number != 0 { let q = (p.number - 1).to_u8(); d = with_quest(d, q, Quest { open: true, ..quest(d, q) }) } }
             let told: Vec<u64> = []
@@ -185,7 +201,7 @@ test "asking: a model that differs from the code is noticed" {
     let c = clerk_new()
     let o = Office { clerk: c }
     let all: Vec<verify.BreakVerdict> = []
-    for (name, b) in [("answers are read before questions without one", Blot.AnswersFirst), ("the last answer takes the deadline back", Blot.Disarms)] {
+    for (name, b) in [("answers are read before questions without one", Blot.AnswersFirst), ("the last answer takes the deadline back", Blot.Disarms), ("messages are read before answers", Blot.NotesFirst)] {
         let other = asker(b)
         let space = other.explore(.{ name: "differs" })
         all.push(verify.breaks(name, other.try_conform(space, mut o, .{ name: "differs" }), .{}))

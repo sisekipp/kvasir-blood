@@ -52,7 +52,16 @@ pub fn Ref.narrow<M: ?Discard, P: ?Discard + Protocol<M>>(r: Ref<M>) -> Ref<P> {
 
 /// What an actor does after an event.
 @derive(Copy, Eq, Show)
-pub enum Next { Continue, Stop }
+pub enum Next {
+    Continue,
+    Stop,
+    /// Takes no messages until the handler answers `Continue`. They wait in the mailbox, with its
+    /// usual limit. The outcomes of questions, the end of children and watched actors, and timers
+    /// still arrive. An actor that waits for none of them stands still until it is stopped.
+    ///
+    /// A restarted actor does not wait. If the handler fails and the actor resumes, nothing changes.
+    Await,
+}
 
 /// Why an actor ended.
 @derive(Copy, Eq, Hash, Show)

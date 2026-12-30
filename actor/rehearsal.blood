@@ -142,13 +142,16 @@ priv fn Rehearsal.collect<T, A: ?Discard + std.Portable + std.Storable, M: ?Disc
 
 /// Lets a running actor rest if there is nothing to tell it.
 priv fn slot_quiet<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(mut s: Slot<A, M, F>) -> bool {
-    if s.phase != Phase.Running || s.todo == Todo.Start || s.mail.len > 0 { return false }
+    if s.phase != Phase.Running || s.todo == Todo.Start { return false }
+    // An actor that takes no messages only gets the answers among them.
+    let waits = s.todo == Todo.Held
+    if s.mail.len > 0 && !waits { return false }
     if s.family is .Some(f) {
         if f.view().ended.len() > 0 { return false }
         if f.view().watch is .Some(w) { if w.view().gone.len() > 0 { return false } }
-        if f.view().asks.len() > 0 { if f.view().asks[0].missed.len() > 0 || f.view().asks[0].timers.rung.len() > 0 { return false } }
+        if f.view().asks.len() > 0 { if f.view().asks[0].missed.len() > 0 || (waits && f.view().asks[0].told.len() > 0) || f.view().asks[0].timers.rung.len() > 0 { return false } }
     }
-    s.todo = .Nothing
+    if !waits { s.todo = .Nothing }
     s.scheduled = false
     true
 }

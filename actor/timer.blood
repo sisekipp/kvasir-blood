@@ -58,7 +58,10 @@ priv fn timers_next(mut t: Timers) -> Option<u64> {
 priv fn slot_rung<A: ?Discard, M: ?Discard, F: std.Portable + std.Storable>(mut s: Slot<A, M, F>) -> Option<u64> {
     if !has_rung(s) || s.phase != Phase.Running { return .None }
     let mail = s.mail.len > 0
+    let held = s.todo == Todo.Held
     with_asks(mut s) { mut k =>
+        // Messages do not go first if the actor does not take any.
+        let mail = if held { k.told.len() > 0 } else { mail }
         k.timers.yields = !(k.timers.yields && mail)
         if k.timers.yields { timers_next(mut k.timers) } else { .None }
     }

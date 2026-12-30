@@ -5,10 +5,10 @@ import re
 import sys
 
 root = pathlib.Path(__file__).resolve().parent.parent
-code = [p.read_text() for d in ("examples", "actor", "stream", "checks") for p in sorted((root / d).rglob("*.blood"))]
+code = [p.read_text() for d in ("examples", "actor", "stream", "persist", "checks") for p in sorted((root / d).rglob("*.blood"))]
 diagram = (root / "actor/diagram_tests.blood").read_text()
 bad = 0
-for doc in ("README.md", "actor/README.md", "stream/README.md"):
+for doc in ("README.md", "actor/README.md", "stream/README.md", "persist/README.md"):
     for kind, body in re.findall(r"^```(rust|mermaid)\n(.*?)^```$", (root / doc).read_text(), re.M | re.S):
         if kind == "mermaid":
             ok = re.findall(r'^        "(.*)",$', diagram, re.M) == body.splitlines()

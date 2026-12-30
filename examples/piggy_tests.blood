@@ -1,0 +1,49 @@
+namespace kvasir.examples.piggy
+
+/// The actors of the application, for tests. The journal keeps its data in its own state.
+struct Family {}
+impl kvasir.actor.App<Actor, Msg, kvasir.persist.SaveError> for Family {
+    fn handle(_app: Self, now: u64, mut a: Actor, move e: kvasir.actor.Event<Msg, kvasir.persist.SaveError>, c: kvasir.actor.Context<Actor, Msg, kvasir.persist.SaveError>) -> Result<kvasir.actor.Next, kvasir.persist.SaveError> {
+        provide { kvasir.actor.RehearsalClock(now), kvasir.persist.NoStore } { handle(mut a, move e, c) }
+    }
+    fn decide(_app: Self, _a: Actor, _f: kvasir.persist.SaveError, past: kvasir.actor.Past) -> kvasir.actor.Directive { decide(past) }
+    fn renew(_app: Self, move a: Actor) -> Actor { renew(move a) }
+    fn finish(_app: Self, move _a: Actor, _x: kvasir.actor.Exit<kvasir.persist.SaveError>) -> Result<(), kvasir.persist.SaveError> { .Ok(()) }
+    fn discard(_app: Self, move _m: Msg) {}
+}
+
+test "the piggy bank answers when the money is safe, and still has it after a crash" {
+    let shelf = kvasir.persist.Shelf.new()
+    for day in 1..4u64 {
+        let r = kvasir.actor.Rehearsal.open<Family, Actor, Msg, kvasir.persist.SaveError>(Family {}, .{ max_actors: 4 })
+        let journal: kvasir.actor.Ref<kvasir.persist.Call<Msg>> = r.start(Actor.Journal(kvasir.persist.Journal.memory(shelf)))
+        let piggy: kvasir.actor.Ref<Msg> = r.start(Actor.Piggy(Piggy { saved: kvasir.persist.Saved.new(1, "piggy", journal, Purse { cents: 0 }) }))
+        assert (r.ask(piggy, std.time.seconds(1), { move reply: kvasir.actor.Reply<Msg> => Msg.PayIn { cents: 5, reply: move reply } })).is_ok()
+        r.settle()
+        assert r.next() is .Some(.Answered { msg: .Cents(n), .. }) && n == day * 5
+        // The program ends without a farewell. Only what was stored is left.
+        for s in r.picture().states() { if s is .Journal(j) { shelf = j.shelf() } }
+        r.close()
+    }
+}
+
+test "the piggy bank can be emptied" {
+    let r = kvasir.actor.Rehearsal.open<Family, Actor, Msg, kvasir.persist.SaveError>(Family {}, .{ max_actors: 4 })
+    let journal: kvasir.actor.Ref<kvasir.persist.Call<Msg>> = r.start(Actor.Journal(kvasir.persist.Journal.memory()))
+    let piggy: kvasir.actor.Ref<Msg> = r.start(Actor.Piggy(Piggy { saved: kvasir.persist.Saved.new(1, "piggy", journal, Purse { cents: 0 }) }))
+    assert (r.ask(piggy, std.time.seconds(1), { move reply: kvasir.actor.Reply<Msg> => Msg.PayIn { cents: 5, reply: move reply } })).is_ok()
+    for _ in 0..2 { assert (r.ask(piggy, std.time.seconds(1), { move reply: kvasir.actor.Reply<Msg> => Msg.Empty(move reply) })).is_ok() }
+    r.settle()
+    for want in [5u64, 5, 0] { assert r.next() is .Some(.Answered { msg: .Cents(n), .. }) && n == want }
+    r.close()
+}
+
+test "the whole program, on a simulated disk" {
+    provide { std.sim.SimDisk, std.tasks.PoolTasks, std.sys.Clock.Live } { provide { std.sys.SimFs } {
+        for day in 1..4u64 {
+            assert provide { kvasir.persist.files.Files("piggy") } { pay_in(5) } == .Some(day * 5)
+            // The power fails.
+            std.sim.Disk.crash(day)
+        }
+    } }
+}

@@ -1,0 +1,277 @@
+namespace kvasir.persist
+
+/// The messages of an application that has a journal, implemented for its message type. There is a
+/// variant for each direction, and both functions usually just name it.
+pub trait Messages {
+    fn call(move c: Call<Self>) -> Self from {};
+    fn told(move t: Told<Self>) -> Self from {};
+}
+impl<M: Messages> kvasir.actor.Protocol<M> for Call<M> { fn wrap(move c: Self) -> M { Messages.call(move c) } }
+impl<M: Messages> kvasir.actor.Protocol<M> for Told<M> { fn wrap(move t: Self) -> M { Messages.told(move t) } }
+
+/// What a journal is asked. For `Journal.called`.
+@derive(Eq, Hash, Show)
+pub struct Call<M> { priv what: Request, priv reply: Option<kvasir.actor.Reply<Told<M>>> }
+@derive(Eq, Hash, Show)
+priv enum Request {
+    /// `from` is 0 at the beginning of a recovery. Whoever asks for that owns the name from then on.
+    Read { name: str, term: u64, from: u64 },
+    Store(Piece),
+    /// The journal sends this to itself, so that it arrives behind everything that waits already.
+    Mark,
+}
+/// What an owner wants to have stored, all of it or nothing.
+@derive(Eq, Hash, Show)
+priv struct Piece {
+    name: str,
+    term: u64,
+    /// The last number before this piece.
+    before: u64,
+    /// The numbers from here to `before` are not needed any more. 0 if all are.
+    drop: u64,
+    records: Vec<Record>,
+}
+
+/// What a journal answers. For `Saved.heard`.
+@derive(Eq, Hash, Show)
+pub struct Told<M> { priv what: Answer }
+@derive(Eq, Hash, Show)
+priv enum Answer {
+    Page { term: u64, records: Vec<Record>, more: bool },
+    /// The piece is safe.
+    Kept,
+    /// Somebody else has recovered under this name since.
+    Taken,
+    Refused(StoreError),
+}
+
+/// How many records are read at once.
+priv const PAGE: u64 = 512
+/// A batch is stored at once when it has so many changes or bytes.
+priv const MANY: u64 = 16_384
+priv const HEAVY: u64 = 8_388_608
+
+/// The actor that stores for all others. It is the state of an ordinary actor of the application, or
+/// a part of it. Each store has one journal at a time.
+@derive(Eq, Hash, Show)
+pub struct Journal<M> {
+    priv open: bool,
+    /// Counts how often this store was opened. It begins every term, so no two owners have the same.
+    priv life: u64,
+    priv terms: u64,
+    priv owners: Owners,
+    /// The next batch, and who waits for it.
+    priv changes: Vec<Change>,
+    priv bytes: u64,
+    priv waits: Vec<kvasir.actor.Reply<Told<M>>>,
+    /// Counts the batches.
+    priv batch: u64,
+    /// How many waited when it last sent itself a mark, and 0 without one.
+    priv marked: u64,
+    priv broken: Option<StoreError>,
+    /// The data, if it is not in a `Store`.
+    priv shelf: Option<Shelf>,
+    /// After so many batches, one fails, and whether it is stored nevertheless.
+    priv fault: Option<(u64, bool)>,
+}
+/// Who may store under a name.
+@derive(Copy, Eq, Hash, Show)
+priv struct Owner {
+    term: u64,
+    /// The last number, with what is in the next batch.
+    last: u64,
+    /// The last batch with something of this name.
+    batch: u64,
+}
+
+/// `std.Map` cannot be compared, but the state of an actor in a rehearsal has to be.
+priv struct Owners { all: std.Map<str, Owner> }
+priv fn Owners.sorted(o: Owners) -> Vec<(str, Owner)> {
+    let out: Vec<(str, Owner)> = []
+    for k in o.all.keys_view() { if o.all.lookup_str(k) is .Some(x) { out.push((k.clone(), x)) } }
+    out.sort_by { (a: (str, Owner), b: (str, Owner)) -> std.Ordering => a.0.cmp(b.0) }
+    out
+}
+impl std.Eq for Owners { fn eq(a: Self, b: Self) -> bool { a.all.len() == b.all.len() && a.sorted() == b.sorted() } }
+impl std.Hash for Owners {
+    fn hash(o: Self) -> u64 { o.sorted().hash() }
+}
+impl std.Show for Owners { fn show(o: Self, mut out: str) { o.sorted().show(mut out) } }
+
+/// A journal that keeps everything in the `Store` that the program provides.
+pub fn Journal.new<M>() -> Journal<M> {
+    Journal { open: false, life: 0, terms: 0, owners: Owners { all: std.Map.new() }, changes: [], bytes: 0, waits: [], batch: 1, marked: 0, broken: .None, shelf: .None, fault: .None }
+}
+
+/// A journal that has its data in its own state, for tests. It does not use the `Store`. Unlike a
+/// store in memory it can go back in time with a rehearsal, so it also works in `every_order`.
+pub fn Journal.memory<M>(shelf: Shelf = Shelf.new()) -> Journal<M> { Journal { shelf: .Some(shelf.clone()), ..Journal.new() } }
+
+/// Lets a batch of a journal in memory fail, after `after` others. `stored` says whether it is there
+/// nevertheless: after a failure of a disk or a connection, nobody can know that.
+pub fn Journal.fail_later<M>(mut j: Journal<M>, after: u64, stored: bool) { j.fault = .Some((after, stored)) }
+
+/// What a journal in memory has stored.
+pub fn Journal.shelf<M>(j: Journal<M>) -> Shelf { if j.shelf is .Some(s) { s.clone() } else { Shelf.new() } }
+
+/// For `renew`: a journal that opens its store again. It still knows who owns which name, so those
+/// who have nothing at stake do not notice.
+pub fn Journal.renewed<M>(j: Journal<M>) -> Journal<M> {
+    Journal { terms: j.terms, life: j.life, owners: j.owners.clone(), batch: j.batch, shelf: j.shelf.clone(), fault: j.fault, ..Journal.new() }
+}
+
+/// For the messages of its owners.
+pub fn Journal.called<A: ?Discard + std.Portable + std.Storable, M: std.Portable + std.Storable + Messages, F: std.Portable + std.Storable>(
+    mut j: Journal<M>, move m: Call<M>, c: kvasir.actor.Context<A, M, F>,
+) needs { Store } {
+    if !j.open { let _ = j.flow() }
+    let Call { what, reply } = move m
+    match move what {
+        // As long as others arrive, it pays to wait for them: they would need a batch of their own.
+        .Mark => {
+            let before = j.marked
+            j.marked = 0
+            if j.waits.len() > before { j.mark(c) } else { j.commit(c) }
+        }
+        .Read { name, term, from } => {
+            let a = j.page(name, term, from, c)
+            if reply is .Some(r) { let _ = c.answer(r, Told<M> { what: move a }) }
+        }
+        .Store(p) => {
+            let .Some(r) = reply else { return }
+            if j.broken is .Some(e) { let _ = c.answer(r, Told<M> { what: .Refused(e) }); return }
+            if !j.take(move p) { let _ = c.answer(r, Told<M> { what: .Taken }); return }
+            j.waits.push(r)
+            if j.changes.len() >= MANY || j.bytes >= HEAVY { j.commit(c) }
+            else if j.marked == 0 { j.mark(c) }
+        }
+    }
+}
+/// Comes back when everything that is in the mailbox now has been read.
+priv fn Journal.mark<A: ?Discard + std.Portable + std.Storable, M: std.Portable + std.Storable + Messages, F: std.Portable + std.Storable>(
+    mut j: Journal<M>, c: kvasir.actor.Context<A, M, F>,
+) needs { Store } {
+    // With a full mailbox there is enough for a batch.
+    if c.tell(c.self_ref(), Call<M> { what: .Mark, reply: .None }).is_ok() { j.marked = j.waits.len() } else { j.commit(c) }
+}
+
+/// Call it at the end of every event, also of `Started`. After a failure the journal has to be
+/// started again: return the error from the handler, and answer `Restart` in `decide`.
+pub fn Journal.flow<M>(mut j: Journal<M>) -> Result<(), StoreError> needs { Store } {
+    if !j.open && j.broken is .None { match try j.begin() { .Ok(_) => j.open = true, .Err(e) => j.broken = .Some(e) } }
+    match j.broken { .Some(e) => .Err(e), .None => .Ok(()) }
+}
+
+/// What a journal stores for itself, under the empty name.
+@derive(std.Json) priv struct Marker { kvasir: u64 }
+
+/// Opens the store. What it shows may not be safe yet, if only the program has crashed in the middle
+/// of a batch. A record behind it makes sure, and nobody hears anything earlier.
+priv fn Journal.begin<M>(mut j: Journal<M>) needs { Store } fails { StoreError } {
+    if j.shelf is .None { Store.reopen()? }
+    let old = j.look("", 0, 2)?
+    let last: u64 = 0
+    if old.len() > 1 { fail StoreError.Foreign }
+    if old.len() == 1 {
+        last = old[0].number
+        let ok = match try std.json.decode<Marker>(old[0].body) { .Ok(m) => m.kvasir == 1, .Err(_) => false }
+        if !ok { fail StoreError.Foreign }
+    }
+    let all: Vec<Change> = [.Put { name: "", record: Record { number: last + 1, whole: true, body: std.json.encode(Marker { kvasir: 1 }) } }]
+    if last > 0 { all.push(.Drop { name: "", first: last, last }) }
+    j.keep(all)?
+    j.life = last + 1
+}
+
+priv fn Journal.look<M>(j: Journal<M>, name: str, from: u64, most: u64) -> Vec<Record> from {} needs { Store } fails { StoreError } {
+    if j.shelf is .Some(s) { s.read(name, from, most) } else { Store.read(name, from, most)? }
+}
+priv fn Journal.keep<M>(mut j: Journal<M>, changes: Vec<Change>) needs { Store } fails { StoreError } {
+    if j.shelf is .None { return Store.append(changes[0..])? }
+    let fails = false
+    let stored = true
+    if j.fault is .Some(x) { let (after, there) = x; if after == 0 { fails = true; stored = there; j.fault = .None } else { j.fault = .Some((after - 1, there)) } }
+    if stored {
+        let s = match move std.mem.take(mut j.shelf) { .Some(old) => move old, .None => Shelf.new() }
+        if !s.apply(changes[0..]) { fails = true }
+        j.shelf = .Some(move s)
+    }
+    if fails { fail StoreError.Failed }
+}
+
+/// Reads for an owner.
+priv fn Journal.page<A: ?Discard + std.Portable + std.Storable, M: std.Portable + std.Storable + Messages, F: std.Portable + std.Storable>(
+    mut j: Journal<M>, name: str, term: u64, from: u64, c: kvasir.actor.Context<A, M, F>,
+) -> Answer needs { Store } {
+    let was = j.owners.all.lookup_str(name)
+    let mine = term
+    if from == 0 {
+        // What the owner before has sent comes first.
+        if was is .Some(o) { if o.batch == j.batch { j.commit(c) } }
+        if j.broken is .Some(e) { return .Refused(e) }
+        j.terms += 1
+        // So many recoveries in one life would take centuries.
+        mine = j.life * 4_294_967_296 + j.terms
+        j.owners.all.insert_str_view(name, Owner { term: mine, last: 0, batch: 0 })
+    } else if !(was is .Some(o) && o.term == term) { return .Taken }
+    let found = try j.look(name, from, PAGE)
+    match move found {
+        .Ok(records) => {
+            let n = records.len()
+            let last = if n > 0 { records[n - 1].number } else { from.saturating_sub(1) }
+            let _ = j.owners.all.replace(name.clone(), Owner { term: mine, last, batch: 0 })
+            return .Page { term: mine, records: move records, more: n == PAGE }
+        }
+        .Err(e) => {
+            if e != StoreError.Damaged { j.break_down(e, c) }
+            return .Refused(e)
+        }
+    }
+}
+
+/// Puts a piece into the next batch. False if it is not from the owner, or not the next one.
+priv fn Journal.take<M>(mut j: Journal<M>, move p: Piece) -> bool {
+    let Piece { name, term, before, drop, records } = move p
+    let .Some(o) = j.owners.all.lookup_str(name) else { return false }
+    if o.term != term || o.last != before { return false }
+    let last = if records.len() > 0 { records[records.len() - 1].number } else if drop > 0 { 0 } else { before }
+    if drop > 0 { j.changes.push(.Drop { name: name.clone(), first: drop, last: before }) }
+    for r in records { j.bytes += r.body.len(); j.changes.push(.Put { name: name.clone(), record: r.clone() }) }
+    let _ = j.owners.all.replace(move name, Owner { term, last, batch: j.batch })
+    true
+}
+
+priv fn Journal.waiting<M>(mut j: Journal<M>) -> Vec<kvasir.actor.Reply<Told<M>>> {
+    let all: Vec<kvasir.actor.Reply<Told<M>>> = []
+    std.mem.swap(mut all, mut j.waits)
+    all
+}
+
+/// Stores the batch and tells everybody who waits for it.
+priv fn Journal.commit<A: ?Discard + std.Portable + std.Storable, M: std.Portable + std.Storable + Messages, F: std.Portable + std.Storable>(
+    mut j: Journal<M>, c: kvasir.actor.Context<A, M, F>,
+) needs { Store } {
+    if j.waits.len() == 0 || j.broken is .Some(_) { return }
+    let changes: Vec<Change> = []
+    std.mem.swap(mut changes, mut j.changes)
+    match try j.keep(changes) {
+        .Ok(_) => {
+            for r in j.waiting() { let _ = c.answer(move r, Told<M> { what: .Kept }) }
+            j.bytes = 0
+            j.batch += 1
+        }
+        .Err(e) => j.break_down(e, c)
+    }
+}
+
+/// The store does not work any more. Whoever waits is told. Nobody knows what of the batch is
+/// stored, so they have to recover before they can store again.
+@cold
+priv fn Journal.break_down<A: ?Discard + std.Portable + std.Storable, M: std.Portable + std.Storable + Messages, F: std.Portable + std.Storable>(
+    mut j: Journal<M>, e: StoreError, c: kvasir.actor.Context<A, M, F>,
+) {
+    j.broken = .Some(e)
+    for r in j.waiting() { let _ = c.answer(move r, Told<M> { what: .Refused(e) }) }
+    j.changes.clear()
+    j.batch += 1
+}

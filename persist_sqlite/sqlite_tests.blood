@@ -1,0 +1,145 @@
+/// SQLite, with the tests that every store has to pass, on a simulated disk that loses, keeps
+/// or tears whatever was not made durable.
+namespace kvasir.persist.sqlite
+
+test "sqlite: keeps every promise" {
+    assert provide { std.sim.SimDisk } { provide { std.sys.SimFs } { std.sys.Fs.make_dir_all("db")?; provide { Sqlite("db/a.sqlite") } { kvasir.persist.check_store(1) } } } == .None
+}
+
+/// What goes wrong in the next life: everything stops after some operations, as if the machine or
+/// the program had stopped there, or one operation fails, or the disk is full.
+fn harm(mut tape: std.Tape) needs { std.sim.Disk } {
+    let kind = tape.pick(4)
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: if kind == 1 { 1 + tape.pick(60_000) } else { 0 }, drop_dirty_on_sync_eio: tape.pick(2) == 0 })
+    let _ = try std.sim.Disk.run(.Cut { at: if kind < 2 { 0 } else { 1 + tape.pick(150) }, before: tape.pick(2) == 0 })
+}
+/// The end of a life: the program ends, or it is killed, or the machine stops. True if there was a cut.
+fn over(mut tape: std.Tape) -> bool needs { std.sim.Disk } {
+    let hit = (try std.sim.Disk.run(.CutState)).ok() is .Some(.Cut { hit: true, .. })
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+    let _ = try std.sim.Disk.run(.Cut { at: 0, before: false })
+    if tape.pick(4) > 0 { std.sim.Disk.crash_from(mut tape) }
+    hit
+}
+
+test "sqlite: nothing is lost in any life" {
+    let (lost, kept, batches, cuts) = (0u64, 0u64, 0u64, 0u64)
+    for seed in 0..100u64 {
+        let tape = std.tape.fresh(seed)
+        let t = kvasir.persist.Trial.new()
+        provide { std.sim.SimDisk } {
+            provide { std.sys.SimFs } { std.sys.Fs.make_dir_all("db")? }
+            for l in 0..6 {
+                harm(mut tape)
+                let wrong = provide { std.sys.SimFs } { provide { Sqlite("db/a.sqlite") } { t.life(mut tape, 12) } }
+                if wrong is .Some(x) { std.test.fail_msg("seed $seed, life $l: $x") }
+                if over(mut tape) { cuts += 1 }
+            }
+        }
+        lost += t.lost
+        kept += t.kept
+        batches += t.batches
+    }
+    // Both ends of a batch without an answer have to occur.
+    if lost < 30 || kept < 30 || batches < 2000 || cuts < 200 { std.test.fail_msg("lost $lost kept $kept batches $batches cuts $cuts") }
+}
+
+/// For `--seeds`. The virtual machine of `--fuzz` does not run these stores.
+test "sqlite: one course" (seed: u64, mut tape: std.Tape) {
+    let t = kvasir.persist.Trial.new()
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs } { std.sys.Fs.make_dir_all("db")? }
+        for l in 0..6 {
+            harm(mut tape)
+            let wrong = provide { std.sys.SimFs } { provide { Sqlite("db/a.sqlite") } { t.life(mut tape, 12) } }
+            if wrong is .Some(x) { std.test.fail_msg("life $l: $x") }
+            let _ = over(mut tape)
+        }
+    }
+}
+
+/// The files of the store that can be damaged.
+fn files() -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list("db")? { if !e.name.ends_with(".lock") && !e.name.ends_with("-shm") { out.push("db/${e.name}") } }
+    out
+}
+
+test "sqlite: a wrong byte never reaches an actor" {
+    let seen: u64 = 0
+    for seed in 0..200u64 {
+        let tape = std.tape.fresh(seed)
+        let t = kvasir.persist.Trial.new()
+        provide { std.sim.SimDisk } { provide { std.sys.SimFs } {
+            std.sys.Fs.make_dir_all("db")?
+            let ok = provide { Sqlite("db/a.sqlite") } { t.life(mut tape, 20) }
+            assert ok == .None
+            let all = files()?
+            let f = all[tape.pick(all.len())].clone()
+            let b = std.sys.Fs.read(f)?
+            if b.len() == 0 { continue }
+            let at = tape.pick(b.len())
+            b[at] = b[at] ^ (1u8 << tape.pick(8).to_u8())
+            std.sys.Fs.write(f, b)?
+            match provide { Sqlite("db/a.sqlite") } { t.life(mut tape, 20) } {
+                .None => {}
+                .Some(x) => if x.contains("Damaged") || x.contains("Foreign") { seen += 1 } else { std.test.fail_msg("seed $seed, byte $at of $f: $x") }
+            }
+        } }
+    }
+    if seen < 50 { std.test.fail_msg("$seen") }
+}
+
+
+test "sqlite: a second program is refused, and the first one goes on" {
+    provide { std.sim.SimDisk } { provide { std.sys.SimFs } {
+        std.sys.Fs.make_dir_all("db")?
+        provide { Sqlite("db/a.sqlite") } {
+            kvasir.persist.Store.reopen()?
+            kvasir.persist.Store.append([.Put { name: "a", record: kvasir.persist.Record { number: 1, whole: false, body: "1" } }])?
+            provide { Sqlite("db/a.sqlite") } {
+                assert (try kvasir.persist.Store.reopen()) == .Err(.Locked)
+                assert (try kvasir.persist.Store.read("a", 0, 9)) == .Err(.Failed)
+            }
+            kvasir.persist.Store.append([.Put { name: "a", record: kvasir.persist.Record { number: 2, whole: false, body: "2" } }])?
+        }
+        provide { Sqlite("db/a.sqlite") } { kvasir.persist.Store.reopen()?; assert kvasir.persist.Store.read("a", 0, 9)?.len() == 2 }
+    } }
+}
+
+test "sqlite: a record that somebody has removed is noticed" {
+    provide { std.sim.SimDisk } { provide { std.sys.SimFs } {
+        std.sys.Fs.make_dir_all("db")?
+        provide { Sqlite("db/a.sqlite") } {
+            kvasir.persist.Store.reopen()?
+            kvasir.persist.Store.append([.Put { name: "a", record: kvasir.persist.Record { number: 1, whole: false, body: "1" } }, .Put { name: "a", record: kvasir.persist.Record { number: 2, whole: false, body: "2" } }])?
+        }
+        // It was the last one, so nobody would miss it otherwise.
+        let db = bsqlite.Database.open_rw("db/a.sqlite")?
+        let gone = try db.exec("DELETE FROM kvasir_record WHERE number = 2")
+        bsqlite.Database.close(move db)
+        assert gone.is_ok()
+        provide { Sqlite("db/a.sqlite") } { assert (try kvasir.persist.Store.reopen()) == .Err(.Damaged) }
+    } }
+}
+
+fn size() -> u64 needs { std.sys.Fs } fails { std.sys.IoError } { let n: u64 = 0; for f in files()? { n += std.sys.Fs.stat(f)?.len }; n }
+
+test "sqlite: an actor that never stops does not fill the disk" {
+    provide { std.sim.SimDisk } { provide { std.sys.SimFs } { provide { Sqlite("db/a.sqlite") } {
+        std.sys.Fs.make_dir_all("db")?
+        kvasir.persist.Store.reopen()?
+        let most: u64 = 0
+        let body = "x".repeat(300)
+        // A whole state after every ten events: 3 KB at most are needed.
+        for n in 1..4001u64 {
+            let whole = n % 10 == 0
+            let all: Vec<kvasir.persist.Change> = [.Put { name: "a", record: kvasir.persist.Record { number: n, whole, body: body.clone() } }]
+            if whole { all = [.Drop { name: "a", first: if n == 10 { 1 } else { n - 10 }, last: n - 1 }, all[0].clone()] }
+            kvasir.persist.Store.append(all[0..])?
+            if n % 50 == 0 { most = std.num.max(most, size()?) }
+        }
+        // SQLite puts its log back into the database after 1,000 pages, and 50 MB were written.
+        if most > 5_000_000 { std.test.fail_msg("$most") }
+    } } }
+}

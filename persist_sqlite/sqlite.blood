@@ -1,0 +1,177 @@
+/// Keeps the data of persistent actors in one SQLite file, with `bsqlite` from Blood. Every tool for
+/// SQLite can read it, also while the program is running.
+namespace kvasir.persist.sqlite
+
+/// Stores in the file `path`, in a table of its own, and creates both. One program at a time can
+/// use it. Beside it there is a file with `.lock` at the end of its name.
+///
+/// It opens the file when the journal starts, so a problem is a failure of the journal.
+pub layer Sqlite(path: str): kvasir.persist.Store needs { std.sys.Fs } {
+    let box: std.sync.Mutex<Cabinet> = cabinet_new(path)
+    defer cabinet_drop(move box)
+    fn append(changes: [kvasir.persist.Change]) fails { kvasir.persist.StoreError } { if box.with({ mut c => c.append(changes) }) is .Some(e) { fail e } }
+    fn read(name: str, from: u64, most: u64) -> Vec<kvasir.persist.Record> fails { kvasir.persist.StoreError } {
+        match move box.with({ mut c => c.read(name, from, most) }) { .Ok(v) => move v, .Err(e) => fail e }
+    }
+    fn reopen() fails { kvasir.persist.StoreError } { if box.with({ mut c => c.reopen() }) is .Some(e) { fail e } }
+}
+
+/// Each commit waits until the disk has it. SQLite does not notice when a byte has changed. So each
+/// record has a checksum, and `kvasir_total` has one for all of them. Both are compared when the
+/// file is opened, so that a record cannot disappear either.
+priv const SETUP: str = "PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; CREATE TABLE IF NOT EXISTS kvasir_record(name TEXT NOT NULL, number INTEGER NOT NULL, whole INTEGER NOT NULL, body TEXT NOT NULL, checksum INTEGER NOT NULL, PRIMARY KEY(name, number)) WITHOUT ROWID; CREATE TABLE IF NOT EXISTS kvasir_total(id INTEGER PRIMARY KEY, records INTEGER NOT NULL, checksum INTEGER NOT NULL)"
+
+/// The database, and the file whose lock keeps other programs out.
+priv linear struct Open { db: bsqlite.Database, lock: std.os.Fd, total: Total }
+/// How many records there are, and their checksums joined with `^`.
+@derive(Copy, Eq) priv struct Total { records: i64 = 0, checksum: i64 = 0 }
+/// `None` before the first opening and after a failure.
+priv linear struct Cabinet { path: str, now: Option<Open> }
+
+priv fn cabinet_new(path: str) -> std.sync.Mutex<Cabinet> { std.sync.Mutex.new(Cabinet { path: path.clone(), now: .None }) }
+priv fn cabinet_drop(move box: std.sync.Mutex<Cabinet>) needs { std.sys.Fs } {
+    let Cabinet { now, .. } = box.into_inner()
+    shut(move now)
+}
+priv fn shut(move o: Option<Open>) needs { std.sys.Fs } {
+    if move o is .Some(x) {
+        let Open { db, lock, .. } = move x
+        bsqlite.Database.close(move db)
+        std.sys.close_quiet(move lock)
+    }
+}
+/// Takes out what is open, and puts something else in.
+priv fn Cabinet.change(mut c: Cabinet, move next: Option<Open>) -> Option<Open> { let x = move next; std.mem.swap(mut c.now, mut x); move x }
+
+priv fn Cabinet.reopen(mut c: Cabinet) -> Option<kvasir.persist.StoreError> needs { std.sys.Fs } {
+    shut(c.change(.None))
+    match move try open(c.path) {
+        .Ok(x) => { shut(c.change(.Some(move x))); .None }
+        .Err(e) => .Some(e)
+    }
+}
+priv fn open(path: str) -> Open needs { std.sys.Fs } fails { kvasir.persist.StoreError } {
+    let .Ok(fd) = move try std.sys.Fs.open("$path.lock", .ReadWriteCreate) else { fail kvasir.persist.StoreError.Failed }
+    let lock = move fd
+    if (try std.sys.Fs.lock(lock, .ExclusiveNonBlocking)).is_err() { std.sys.close_quiet(move lock); fail kvasir.persist.StoreError.Locked }
+    match move try bsqlite.Database.open_rw(path) {
+        .Ok(x) => {
+            let db = move x
+            match try prepare(mut db) {
+                .Ok(total) => Open { db, lock, total }
+                .Err(e) => { bsqlite.Database.close(move db); std.sys.close_quiet(move lock); fail what(e) }
+            }
+        }
+        .Err(e) => { std.sys.close_quiet(move lock); fail what(e) }
+    }
+}
+priv fn prepare(mut db: bsqlite.Database) -> Total needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec(SETUP)?
+    let all = db.prepare("SELECT name, number, whole, body, checksum FROM kvasir_record")?
+    let r = try count(mut db, mut all)
+    end(move all, mut db)?
+    let there = match r { .Ok(t) => t, .Err(e) => fail e }
+    let want = db.query("SELECT records, checksum FROM kvasir_total")?
+    if want.len() == 0 && there.records == 0 { let _ = db.exec("INSERT INTO kvasir_total(id, records, checksum) VALUES (1, 0, 0)")?; return there }
+    if want.cell(0, 0) is .Some(.Int(n)) && want.cell(0, 1) is .Some(.Int(sum)) { if n == there.records && sum == there.checksum { return there } }
+    fail bsqlite.Error.Corrupt
+}
+priv fn count(mut db: bsqlite.Database, mut all: bsqlite.Statement) -> Total needs { std.sys.Fs } fails { bsqlite.Error } {
+    let t = Total {}
+    while all.step(mut db)? is .Row {
+        let ok = false
+        if all.column(0)? is .Text(name) && all.column(1)? is .Int(n) && all.column(2)? is .Int(w) && all.column(3)? is .Text(body) && all.column(4)? is .Int(sum) {
+            ok = n > 0 && checksum(name.view_of(), n, w, body.view_of()) == sum
+            t = Total { records: t.records + 1, checksum: t.checksum ^ sum }
+        }
+        if !ok { fail bsqlite.Error.Corrupt }
+    }
+    t
+}
+priv fn what(e: bsqlite.Error) -> kvasir.persist.StoreError { match e { .Corrupt | .Truncated | .InvalidHeader => .Damaged, .Unsupported => .Foreign, _ => .Failed } }
+
+priv fn Cabinet.append(mut c: Cabinet, changes: [kvasir.persist.Change]) -> Option<kvasir.persist.StoreError> needs { std.sys.Fs } {
+    let .Some(x) = move c.change(.None) else { return .Some(.Failed) }
+    let o = move x
+    match try write(mut o.db, o.total, changes) { .Ok(t) => o.total = t, .Err(_) => { shut(.Some(move o)); return .Some(.Failed) } }
+    shut(c.change(.Some(move o)))
+    .None
+}
+priv fn write(mut db: bsqlite.Database, before: Total, changes: [kvasir.persist.Change]) -> Total needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    // A failure closes the database, which takes back everything.
+    let put = db.prepare("INSERT INTO kvasir_record(name, number, whole, body, checksum) VALUES (?, ?, ?, ?, ?)")?
+    let r = try write_all(mut db, mut put, before, changes)
+    end(move put, mut db)?
+    let total = match r { .Ok(t) => t, .Err(e) => fail e }
+    let _ = db.exec_params("UPDATE kvasir_total SET records = ?, checksum = ?", [.Int(total.records), .Int(total.checksum)])?
+    let _ = db.exec("COMMIT")?
+    total
+}
+priv fn write_all(mut db: bsqlite.Database, mut put: bsqlite.Statement, before: Total, changes: [kvasir.persist.Change]) -> Total needs { std.sys.Fs } fails { bsqlite.Error } {
+    let t = before
+    for x in changes {
+        match x {
+            .Put { name, record } => {
+                let (number, whole) = (record.number.to_i64(), if record.whole { 1i64 } else { 0 })
+                let sum = checksum(std.bytes.of_str(name).view_of(), number, whole, std.bytes.of_str(record.body).view_of())
+                put.bind(1, bsqlite.OwnedVal.text(name))?
+                put.bind(2, .Int(number))?
+                put.bind(3, .Int(whole))?
+                put.bind(4, bsqlite.OwnedVal.text(record.body))?
+                put.bind(5, .Int(sum))?
+                let _ = put.step(mut db)?
+                put.reset(mut db)?
+                t = Total { records: t.records + 1, checksum: t.checksum ^ sum }
+            }
+            .Drop { name, first, last } => {
+                let gone = db.returning_params("DELETE FROM kvasir_record WHERE name = ? AND number BETWEEN ? AND ? RETURNING checksum", [bsqlite.OwnedVal.text(name), .Int(first.to_i64()), .Int(last.to_i64())])?
+                for i in 0..gone.len() { if gone.cell(i, 0) is .Some(.Int(sum)) { t = Total { records: t.records - 1, checksum: t.checksum ^ sum } } }
+            }
+        }
+    }
+    t
+}
+/// A statement has to be given back to its database.
+priv fn end(move s: bsqlite.Statement, mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    match move bsqlite.Statement.finish(move s, mut db) {
+        .Closed => {}
+        .Failed(e) => fail e
+        .WrongOwner(b) => stuck(move b)
+    }
+}
+/// There is only one database here, so this does not happen.
+priv fn stuck(move s: bsqlite.Statement) requires false { stuck(move s) }
+
+priv fn checksum(name: [u8], number: i64, whole: i64, body: [u8]) -> i64 {
+    // SQLite has no unsigned numbers, so one bit is left out.
+    (std.hash.xxh64(body, std.hash.xxh64(name, number.to_u64() * 2 + (whole & 1).to_u64())) >> 1).to_i64()
+}
+
+priv fn Cabinet.read(mut c: Cabinet, name: str, from: u64, most: u64) -> Result<Vec<kvasir.persist.Record>, kvasir.persist.StoreError> from {} needs { std.sys.Fs } {
+    let .Some(x) = move c.change(.None) else { return .Err(.Failed) }
+    let o = move x
+    let got = try rows(mut o.db, name, from, most)
+    shut(c.change(.Some(move o)))
+    move got
+}
+priv fn rows(mut db: bsqlite.Database, name: str, from: u64, most: u64) -> Vec<kvasir.persist.Record> from {} needs { std.sys.Fs } fails { kvasir.persist.StoreError } {
+    let small = std.num.min(from, std.i64.MAX.to_u64()).to_i64()
+    let found = try db.query_params("SELECT number, whole, body, checksum FROM kvasir_record WHERE name = ? AND number >= ? ORDER BY number LIMIT ?", [bsqlite.OwnedVal.text(name), .Int(small), .Int(most.to_i64())])
+    match move found {
+        .Err(e) => fail what(e)
+        .Ok(all) => {
+            let out: Vec<kvasir.persist.Record> = []
+            for i in 0..all.len() {
+                let r: Option<kvasir.persist.Record> = .None
+                if all.cell(i, 0) is .Some(.Int(n)) && all.cell(i, 1) is .Some(.Int(w)) && all.cell(i, 2) is .Some(.Text(b)) && all.cell(i, 3) is .Some(.Int(sum)) {
+                    if checksum(std.bytes.of_str(name).view_of(), n, w, b.view_of()) == sum && n > 0 {
+                        if (try std.text.from_utf8(b.clone())) is .Ok(body) { r = .Some(kvasir.persist.Record { number: n.to_u64(), whole: w == 1, body: body.clone() }) }
+                    }
+                }
+                match move r { .Some(one) => out.push(move one), .None => fail kvasir.persist.StoreError.Damaged }
+            }
+            out
+        }
+    }
+}

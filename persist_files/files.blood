@@ -1,0 +1,139 @@
+/// Keeps the data of persistent actors in a folder of its own, with `kv` from Blood. This is the
+/// store to begin with: it is fast, it needs no server, and it only needs access to files.
+namespace kvasir.persist.files
+
+/// Stores in the folder `path`, which it creates. One program at a time can use it.
+///
+/// It opens the folder when the journal starts, so a problem is a failure of the journal.
+pub layer Files(path: str): kvasir.persist.Store needs { std.sys.Fs } {
+    let box: std.sync.Mutex<Cabinet> = cabinet_new(path, kv.DEFAULT_MEMTABLE_BYTES, LARGE)
+    defer cabinet_drop(move box)
+    fn append(changes: [kvasir.persist.Change]) fails { kvasir.persist.StoreError } { if box.with({ mut c => c.append(changes) }) is .Some(e) { fail e } }
+    fn read(name: str, from: u64, most: u64) -> Vec<kvasir.persist.Record> fails { kvasir.persist.StoreError } {
+        match move box.with({ mut c => c.read(name, from, most) }) { .Ok(v) => move v, .Err(e) => fail e }
+    }
+    fn reopen() fails { kvasir.persist.StoreError } { if box.with({ mut c => c.reopen() }) is .Some(e) { fail e } }
+}
+
+/// Smaller records stay beside their keys. Larger ones have files of their own, which have to be
+/// cleaned separately.
+priv const LARGE: u64 = 65_536
+/// After so many tables were written, the files of large records are cleaned if they are half empty.
+priv const CLEAN: u32 = 4
+
+/// The same, but it writes tables all the time, so that tests see everything that `kv` does.
+layer Busy(path: str): kvasir.persist.Store needs { std.sys.Fs } {
+    let box: std.sync.Mutex<Cabinet> = cabinet_new(path, 3_000, 200)
+    defer cabinet_drop(move box)
+    fn append(changes: [kvasir.persist.Change]) fails { kvasir.persist.StoreError } { if box.with({ mut c => c.append(changes) }) is .Some(e) { fail e } }
+    fn read(name: str, from: u64, most: u64) -> Vec<kvasir.persist.Record> fails { kvasir.persist.StoreError } {
+        match move box.with({ mut c => c.read(name, from, most) }) { .Ok(v) => move v, .Err(e) => fail e }
+    }
+    fn reopen() fails { kvasir.persist.StoreError } { if box.with({ mut c => c.reopen() }) is .Some(e) { fail e } }
+}
+
+priv linear struct Cabinet {
+    path: str,
+    /// Tables are written when so many bytes have come together.
+    table: u64,
+    large: u64,
+    /// `None` before the first opening and after a failure.
+    db: Option<kv.KvDb>,
+    /// The log that was in use when large records were cleaned.
+    cleaned: u32,
+}
+
+priv fn cabinet_new(path: str, table: u64, large: u64) -> std.sync.Mutex<Cabinet> { std.sync.Mutex.new(Cabinet { path: path.clone(), table, large, db: .None, cleaned: 0 }) }
+priv fn cabinet_drop(move box: std.sync.Mutex<Cabinet>) needs { std.sys.Fs } {
+    let Cabinet { db, .. } = box.into_inner()
+    shut(move db)
+}
+priv fn shut(move db: Option<kv.KvDb>) needs { std.sys.Fs } { match move db { .Some(d) => kv.KvDb.close_quiet(move d), .None => {} } }
+
+priv fn Cabinet.close(mut c: Cabinet) needs { std.sys.Fs } {
+    let old: Option<kv.KvDb> = .None
+    std.mem.swap(mut c.db, mut old)
+    shut(move old)
+}
+priv fn Cabinet.reopen(mut c: Cabinet) -> Option<kvasir.persist.StoreError> needs { std.sys.Fs } {
+    c.close()
+    match move try kv.KvDb.open_with(c.path, kv.Config { memtable_bytes: c.table, blob_threshold: c.large, l1_max_bytes: 4 * c.table }) {
+        .Ok(d) => {
+            let db: Option<kv.KvDb> = .Some(move d)
+            std.mem.swap(mut c.db, mut db)
+            shut(move db)
+            .None
+        }
+        .Err(e) => .Some(what(e))
+    }
+}
+priv fn what(e: kv.Error) -> kvasir.persist.StoreError { match e { .Locked => .Locked, .Corrupt => .Damaged, _ => .Failed } }
+
+/// The name, a zero, which no name contains, and the number so that the bytes are in its order.
+priv fn key_of(name: str, number: u64) -> Vec<u8> {
+    let k: Vec<u8> = Vec.with_capacity(name.len() + 9)
+    k.push_bytes(std.bytes.of_str(name).view_of())
+    k.push(0)
+    for i: u32 in 0..8 { k.push(((number >> (56 - i * 8)) & 255).to_u8()) }
+    k
+}
+
+priv fn Cabinet.append(mut c: Cabinet, changes: [kvasir.persist.Change]) -> Option<kvasir.persist.StoreError> needs { std.sys.Fs } {
+    let size: u64 = 64
+    for x in changes { if x is .Put { name, record } { size += name.len() + record.body.len() + 32 } }
+    let all = kv.WriteBatch.with_capacity(size)
+    let value: Vec<u8> = []
+    for x in changes {
+        match x {
+            .Put { name, record } => {
+                value.clear()
+                value.push(if record.whole { 1 } else { 0 })
+                value.push_bytes(std.bytes.of_str(record.body).view_of())
+                all.put(key_of(name, record.number).view_of(), value.view_of())
+            }
+            .Drop { name, first, last } => for n in first..last + 1 { all.delete(key_of(name, n).view_of()) }
+        }
+    }
+    let now: Option<kv.KvDb> = .None
+    std.mem.swap(mut c.db, mut now)
+    match move now {
+        .None => .Some(.Failed)
+        .Some(x) => {
+            let db = move x
+            // `kv` tells some failures apart, but nobody has to know: it is opened again.
+            if (try db.write_batch(all)).is_err() { kv.KvDb.close_quiet(move db); return .Some(.Failed) }
+            tidy(mut db, mut c.cleaned)
+            c.put_back(move db)
+            .None
+        }
+    }
+}
+priv fn Cabinet.put_back(mut c: Cabinet, move db: kv.KvDb) needs { std.sys.Fs } {
+    let one: Option<kv.KvDb> = .Some(move db)
+    std.mem.swap(mut c.db, mut one)
+    shut(move one)
+}
+/// `kv` cleans everything else by itself. If this fails, it is tried again later.
+priv fn tidy(mut db: kv.KvDb, mut cleaned: u32) needs { std.sys.Fs } {
+    let s = db.stats()
+    if s.wal_id < cleaned + CLEAN { return }
+    cleaned = s.wal_id
+    if s.blob_files > 0 { let _ = (try db.blob_gc(50)).is_ok() }
+}
+
+priv fn Cabinet.read(mut c: Cabinet, name: str, from: u64, most: u64) -> Result<Vec<kvasir.persist.Record>, kvasir.persist.StoreError> from {} needs { std.sys.Fs } {
+    let .Some(d) = c.db else { return .Err(.Failed) }
+    let (first, end) = (key_of(name, from), key_of(name, std.u64.MAX))
+    let out: Vec<kvasir.persist.Record> = []
+    let whole = true
+    let got = try d.scan_each_while(.Some(first.view_of()), .Some(end.view_of()), { (k: [u8], v: [u8]) -> bool =>
+        let body: Option<str> = if v.len > 0 { (try std.text.from_utf8(v[1..].to_vec())).ok() } else { .None }
+        match move body {
+            .Some(b) => out.push(kvasir.persist.Record { number: number_of(k), whole: v[0] == 1, body: move b })
+            .None => whole = false
+        }
+        whole && out.len() < most
+    })
+    match got { .Err(e) => .Err(what(e)), .Ok(_) => if whole { .Ok(move out) } else { .Err(.Damaged) } }
+}
+priv fn number_of(k: [u8]) -> u64 { let n: u64 = 0; for i in k.len - 8..k.len { n = (n << 8) | k[i].to_u64() }; n }
