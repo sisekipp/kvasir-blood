@@ -74,11 +74,22 @@ fn stored_in(s: Shelf, name: str, mut t: Tally) -> u64 {
     have
 }
 
-/// For `--seeds` and `--fuzz`.
+/// For `--seeds`.
 @timeout(ms: 60000)
 test "accounts: one course" (seed: u64, mut tape: std.Tape) {
     let t = Tally {}
     if bank_course(mut tape, mut t) is .Some(x) { std.test.fail_msg("seed $seed: $x") }
+}
+
+/// The same for `--fuzz`, which only takes tests with fibers. The fork makes it one.
+@timeout(ms: 60000)
+test "accounts: one course, for fuzzing" (seed: u64, mut tape: std.Tape) {
+    let t = Tally {}
+    let wrong = provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        scope { let one = fork { () }; one.join_ok() }
+        bank_course(mut tape, mut t)
+    }
+    if wrong is .Some(x) { std.test.fail_msg("seed $seed: $x") }
 }
 
 @timeout(ms: 60000)

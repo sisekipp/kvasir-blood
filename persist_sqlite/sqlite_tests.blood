@@ -44,7 +44,7 @@ test "sqlite: nothing is lost in any life" {
     if lost < 30 || kept < 30 || batches < 2000 || cuts < 200 { std.test.fail_msg("lost $lost kept $kept batches $batches cuts $cuts") }
 }
 
-/// For `--seeds` and `--fuzz`.
+/// For `--seeds`. The virtual machine of `--fuzz` does not run these stores.
 test "sqlite: one course" (seed: u64, mut tape: std.Tape) {
     let t = kvasir.persist.Trial.new()
     provide { std.sim.SimDisk } {
