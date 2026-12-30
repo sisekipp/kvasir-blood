@@ -1,0 +1,9 @@
+// refused: no impl of `kvasir.stream.Element`
+// Numbers do not flow anywhere in this application.
+namespace kvasir.bench
+
+struct Number { n: u64 }
+enum Msg { Stop }
+impl kvasir.actor.Protocol<Msg> for Msg { fn wrap(move m: Self) -> Msg { move m } }
+fn connect(a: kvasir.actor.Ref<Msg>) -> kvasir.stream.Inlet<Number> { kvasir.stream.Inlet.new(1, a.narrow(), 2) }
+pub fn main() -> u8 { 0 }

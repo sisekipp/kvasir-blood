@@ -1,0 +1,160 @@
+namespace kvasir.stream
+
+/// The end of a stream that sends. It is part of an actor's state.
+@derive(Eq, Hash, Show)
+pub struct Outlet<T> {
+    priv key: u64,
+    priv size: u64,
+    /// The batch that is being filled.
+    priv stock: Vec<T>,
+    /// Batches that are full and have not been sent, the oldest first.
+    priv loads: Vec<Vec<T>>,
+    /// Whose baskets are here, the one that waits longest first, and the baskets themselves. It does
+    /// not matter which is whose.
+    priv turns: Vec<Consumer<T>>,
+    priv empty: Vec<Vec<T>>,
+    /// The consumers, and who of them knows of the end.
+    priv users: Vec<User<T>>,
+    /// How many consumers have not been heard of.
+    priv missing: u64,
+    priv ended: bool,
+}
+@derive(Copy, Eq, Hash, Show) priv struct User<T> { who: Consumer<T>, watched: bool, told: bool }
+
+/// Sends batches of up to `size` elements. `key` is the number of a timer that nothing else in this
+/// actor uses. The stream is not over before `consumers` of them have been heard of.
+pub fn Outlet.new<T>(key: u64, size: BatchSize, consumers: u64 = 1) -> Outlet<T> {
+    Outlet { key, size, stock: [], loads: [], turns: [], empty: [], users: [], missing: consumers, ended: false }
+}
+
+/// How many elements can be added now: a batch for each basket that is here, but at least one.
+@inline
+pub fn Outlet.room<T>(o: Outlet<T>) -> u64 {
+    if o.ended { return 0 }
+    // Mostly there is one basket at most, and nothing else waits.
+    if o.loads.len() == 0 && o.turns.len() < 2 { return o.size - o.stock.len() }
+    (o.size * o.turns.len()).saturating_sub(o.size * o.loads.len() + o.stock.len())
+}
+
+/// Adds an element. It comes back if there is no room or the stream was ended.
+@inline
+pub fn Outlet.push<T: std.Storable>(mut o: Outlet<T>, move x: T) -> Result<(), T> {
+    if o.stock.len() + 1 >= o.size || o.ended { return push_last(mut o, move x) }
+    if o.loads.len() > 0 && o.room() == 0 { return .Err(move x) }
+    o.stock.push(move x)
+    .Ok(())
+}
+/// The last element of a batch, or one too many.
+priv fn push_last<T: std.Storable>(mut o: Outlet<T>, move x: T) -> Result<(), T> {
+    if o.room() == 0 { return .Err(move x) }
+    // A full batch without a basket stays where it is, until the next element comes.
+    if o.stock.len() == o.size { put_aside(mut o) }
+    o.stock.push(move x)
+    .Ok(())
+}
+priv fn put_aside<T: std.Storable>(mut o: Outlet<T>) {
+    let b: Vec<T> = (try o.empty.pop()).ok() ?? []
+    std.mem.swap(mut b, mut o.stock)
+    o.loads.push(move b)
+}
+/// How many elements wait here.
+pub fn Outlet.waiting<T>(o: Outlet<T>) -> u64 {
+    let n = o.stock.len()
+    for b in o.loads { n += b.len() }
+    n
+}
+
+/// There will be no more elements.
+pub fn Outlet.end<T>(mut o: Outlet<T>) { o.ended = true }
+
+/// After `Done` and `Lost` the actor can stop.
+pub fn Outlet.state<T>(o: Outlet<T>) -> Flow {
+    if o.missing > 0 || o.users.any({ u => !u.told }) { .Open } else if o.ended && o.waiting() == 0 { .Done } else { .Lost }
+}
+
+/// For messages from consumers.
+pub fn Outlet.pulled<T: std.Portable + std.Storable>(mut o: Outlet<T>, move p: Pull<T>) {
+    let Pull { who, basket, first } = move p
+    let new = true
+    // It has sent this before it heard of the end, or it has begun anew. So it is told again.
+    for i in 0..o.users.len() { if same(o.users[i].who, who) { o.users[i].told = false; new = false } }
+    if new {
+        o.users.push(User { who, watched: false, told: false })
+        if first { o.missing = o.missing.saturating_sub(1) }
+    }
+    match move basket {
+        .Some(empty) => { o.turns.push(who); o.empty.push(move empty) }
+        .None => forget(mut o, { x => same(x, who) })
+    }
+}
+
+/// For `WatchedEnded` and `ChildEnded`. Does nothing if `id` is no consumer of this stream.
+pub fn Outlet.gone<T>(mut o: Outlet<T>, id: kvasir.actor.Id) { forget(mut o, { x => x.at.id() == id }) }
+
+priv fn forget<T>(mut o: Outlet<T>, which: (Consumer<T>) -> bool) {
+    o.users.retain { u => !which(u.who) }
+    o.turns.retain { x => !which(x) }
+}
+
+/// For `renew`: this end goes on in the new state.
+pub fn Outlet.renewed<T>(mut o: Outlet<T>) { for i in 0..o.users.len() { o.users[i].watched = false } }
+
+/// Sends what can be sent. Call it at the end of every event, also of `Started`. Only fails if the
+/// actor has so many timers that it cannot set one more.
+pub fn Outlet.flow<T: std.Portable + std.Storable + Element<M>, A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(
+    mut o: Outlet<T>, c: kvasir.actor.Context<A, M, F>,
+) -> Result<(), kvasir.actor.TimerRefused> needs { std.sys.Clock } {
+    for i in 0..o.users.len() { if !o.users[i].watched { o.users[i].watched = true; c.watch(o.users[i].who.at.id()) } }
+    let full = false
+    // Who has a full mailbox keeps its turn, and the next one is tried.
+    let i: u64 = 0
+    while i < o.turns.len() && (o.stock.len() > 0 || o.loads.len() > 0) {
+        let who = o.turns[i]
+        match send_batch(mut o, who, c) {
+            .Sent => { let _ = o.turns.remove(i) ?? who }
+            .Full => { full = true; i += 1 }
+            .Gone => o.gone(who.at.id())
+        }
+    }
+    if o.ended && o.waiting() == 0 { full = tell_end(mut o, c) || full }
+    if full { try_again(c, o.key) } else { .Ok(()) }
+}
+
+@derive(Copy, Eq) priv enum Sent { Sent, Full, Gone }
+
+/// Sends the oldest batch. If it comes back, it is the oldest again.
+priv fn send_batch<T: std.Portable + std.Storable + Element<M>, A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(
+    mut o: Outlet<T>, who: Consumer<T>, c: kvasir.actor.Context<A, M, F>,
+) -> Sent {
+    if o.loads.len() == 0 { put_aside(mut o) }
+    let load: Vec<T> = []
+    std.mem.swap(mut load, mut o.loads[0])
+    let (sent, back) = match move c.tell(who.at, Batch<T> { from: c.id(), key: who.key, cargo: .Items(move load) }) {
+        .Ok(_) => { let _ = o.loads.remove(0) ?? []; return .Sent }
+        .Err(.Full { msg }) => (Sent.Full, move msg)
+        .Err(.Stopped { msg }) => (Sent.Gone, move msg)
+    }
+    let Batch { cargo, .. } = move back
+    if move cargo is .Items(x) { o.loads[0] = move x }
+    // What comes next can still go into this batch.
+    if o.loads.len() == 1 && o.stock.len() == 0 {
+        std.mem.swap(mut o.loads[0], mut o.stock)
+        o.empty.push((try o.loads.pop()).ok() ?? [])
+    }
+    sent
+}
+
+/// Tells the consumers that there is nothing more. True if a mailbox was full.
+priv fn tell_end<T: std.Portable + std.Storable + Element<M>, A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(
+    mut o: Outlet<T>, c: kvasir.actor.Context<A, M, F>,
+) -> bool {
+    let full = false
+    for i in 0..o.users.len() {
+        let u = o.users[i]
+        if u.told { continue }
+        if c.tell(u.who.at, Batch<T> { from: c.id(), key: u.who.key, cargo: .End }) is .Err(.Full { .. }) { full = true } else { o.users[i].told = true }
+    }
+    o.turns.clear()
+    o.empty.clear()
+    full
+}

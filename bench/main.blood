@@ -189,6 +189,10 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock } {
             if only == "" || only == "restarts" { measure_supervised("restarts", .Restarts { n: 2000000 }, w, 1, 2000000) }
             if only == "" || only == "storm" { measure_supervised("100,000 deadlines", .Storm { n: 100000 }, w, 100000, 100000) }
             if only == "" || only == "flood" { measure("100 senders, one receiver", .FanIn { senders: 100, each: 20000 }, w, 100, 2000000) }
+            if only == "" || only == "chain" { measure_streams("one chain of three", Plant { chains: 1, each: 30000000, ..PLANT }, w) }
+            if only == "" || only == "chains" { measure_streams("8 chains of three", Plant { chains: 8, each: 8000000, ..PLANT }, w) }
+            if only == "" || only == "small" { measure_streams("8 chains of three, batches of 16", Plant { chains: 8, each: 2000000, size: 16, ..PLANT }, w) }
+            if only == "" || only == "work" { for n in [1u64, 4] { measure_streams("$n consumers with 1 µs of work", Plant { stages: 0, consumers: n, each: 1000000, effort: 1000, ..PLANT }, w) } }
             if only == "" || only == "spawn" { measure("spawn and stop", .Spawn { n: 1000000 }, w, 1000000, 1000000) }
         }
     }

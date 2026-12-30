@@ -12,7 +12,7 @@ A producer SHALL only send elements that its consumer has made room for. The num
 #### Scenario: Slow consumer
 - **GIVEN** a stream with 2 batches of 4 elements, and a consumer that takes nothing
 - **WHEN** the producer has thousands of elements
-- **THEN** 8 elements are on their way, 4 more wait at the producer, and it is told that there is no more room
+- **THEN** 8 elements are on their way, the producer can add 4 more, and is then told that there is no more room
 
 #### Scenario: It goes on
 - **GIVEN** the same stream, at a standstill
@@ -90,13 +90,20 @@ If an actor is started again and keeps its end of the stream, the stream SHALL g
 ### Requirement: Several consumers
 Several consumers SHALL be able to share a producer. Each batch SHALL go to exactly one of them, the one that has waited longest. All of them SHALL be told of the end. If one of them ends, the others SHALL go on, and elements that were not sent yet SHALL go to them.
 
+A producer SHALL be able to say how many consumers it expects, and the stream SHALL NOT be over before it has heard of all of them.
+
+#### Scenario: One comes late
+- **GIVEN** a producer that expects two consumers, and has sent all its elements to the first one
+- **WHEN** the second one starts
+- **THEN** it is told that the stream is complete, and only then the producer can stop
+
 #### Scenario: One is slow
 - **GIVEN** two consumers, one of which takes nothing
 - **WHEN** the producer has thousands of elements
 - **THEN** the other one gets all of them, except for the batches for which the slow one has made room
 
 ### Requirement: Several streams in one actor
-An actor SHALL be able to consume and produce at the same time, and to consume several streams. A slow consumer at the end of a chain SHALL slow down its beginning.
+An actor SHALL be able to consume and produce at the same time, also elements of different types, and to consume several streams. A slow consumer at the end of a chain SHALL slow down its beginning.
 
 #### Scenario: A chain
 - **GIVEN** three actors in a chain, the last of which takes nothing

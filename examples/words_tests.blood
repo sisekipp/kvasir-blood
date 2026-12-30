@@ -1,0 +1,42 @@
+namespace kvasir.examples.words
+
+@derive(Copy) struct Words {}
+impl kvasir.actor.App<Actor, Msg, Failure> for Words {
+    fn handle(_app: Self, now: u64, mut a: Actor, move e: kvasir.actor.Event<Msg, Failure>, c: kvasir.actor.Context<Actor, Msg, Failure>) -> Result<kvasir.actor.Next, Failure> { provide { kvasir.actor.RehearsalClock(now) } { handle(mut a, move e, c) } }
+    fn renew(_app: Self, move a: Actor) -> Actor { move a }
+    fn finish(_app: Self, move _a: Actor, _x: kvasir.actor.Exit<Failure>) -> Result<(), Failure> { .Ok(()) }
+    fn discard(_app: Self, move _m: Msg) {}
+}
+
+test "a counter counts, and stops after the last line" {
+    let r = kvasir.actor.Rehearsal.open<Words, Actor, Msg, Failure>(Words {}, .{ max_actors: 4 })
+    // The test itself is the producer of the lines and takes the counts.
+    let me = r.me()
+    let counter: kvasir.actor.Ref<kvasir.stream.Pull<Count>> = r.start(.Counter(Counter { lines: kvasir.stream.Inlet.new(IN, me.self_ref(), 2), counts: kvasir.stream.Outlet.new(OUT, 64) }))
+    let lines: kvasir.stream.Outlet<Line> = kvasir.stream.Outlet.new(OUT, 64)
+    let counts: kvasir.stream.Inlet<Count> = kvasir.stream.Inlet.new(IN, counter, 2)
+    for x in ["one blood", "", "many vessels, one name"] { let _ = lines.push(Line { text: x.clone() }) }
+    lines.end()
+    let got: Vec<u64> = []
+    loop {
+        provide { kvasir.actor.RehearsalClock(r.now()) } { let _ = lines.flow(me); let _ = counts.flow(me) }
+        r.settle()
+        match move r.next() {
+            .Some(.Message(.WantLines(p))) => lines.pulled(move p)
+            .Some(.Message(.Counts(b))) => { let _ = counts.arrived(move b) }
+            .Some(_) => {}
+            .None => break
+        }
+        while counts.next() is .Some(n) { got.push(n.words) }
+    }
+    assert got == [2, 0, 4]
+    assert lines.state() == kvasir.stream.Flow.Done && counts.state() == kvasir.stream.Flow.Done
+    r.close()
+}
+
+test "words: the program" (seed: u64) {
+    let _ = seed
+    let text: Vec<str> = []
+    for _ in 0..500 { text.push("one blood, many vessels") }
+    assert provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } { count(move text) } == .Some(2000)
+}

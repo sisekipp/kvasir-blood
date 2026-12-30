@@ -1,0 +1,175 @@
+/// Random streams with random sizes, failures and strangers, compared with a list.
+namespace kvasir.stream
+
+@derive(Copy, Show)
+struct Rare {
+    full: bool = false, no_basket: bool = false, renewed: bool = false, on_the_way: bool = false, killed: bool = false, left: bool = false,
+    lost: bool = false, nobody: bool = false, unheard: bool = false, two: bool = false,
+}
+/// One consumer at the end of the stream, as the test sees it.
+struct Mouth { at: kvasir.actor.Ref<Msg>, got: Vec<u16>, flows: Vec<Flow>, lives: bool, left: bool, trap: u16, holds: u64 }
+
+/// Elements 0 to n - 1 go through up to two stages to up to three consumers, or through two actors at
+/// the same time to one consumer. Answers what is wrong, if anything.
+fn swim(mut t: std.Tape, mut rare: Rare) -> Option<str> {
+    let n = t.pick(40).to_u16()
+    let twice = t.pick(4) == 0
+    let ends = if twice { 1 } else { 1 + t.pick(3) }
+    let stages = if twice { 1 } else { t.pick(3) }
+    rare.two = twice
+    // Whoever has two ends needs two timers, so its mailbox has to have two places.
+    let g = Stage { r: kvasir.actor.Rehearsal.open<Stations, Station, Msg, u16>(Stations {}, .{ max_actors: 8, mailbox: kvasir.actor.MailboxSize((if stages > 0 { 2 } else { 1 }) + t.pick(4)) }) }
+    let size = BatchSize(1 + t.pick(4))
+    let first = g.start(Station { outs: [Outlet.new(OUT, size, if twice { 2 } else if stages > 0 { 1 } else { ends })], ..maker(n, 1) })
+    let makers: Vec<kvasir.actor.Ref<Msg>> = [first]
+    let from: Vec<kvasir.actor.Ref<Msg>> = [first]
+    for k in 0..stages {
+        let next: Vec<kvasir.actor.Ref<Msg>> = []
+        for _ in 0u64..(if twice { 2 } else { 1 }) {
+            next.push(g.start(Station { outs: [Outlet.new(OUT, BatchSize(1 + t.pick(4)), if k + 1 == stages { ends } else { 1 })], ..passer(from[0], 1 + t.pick(3), 1) }))
+        }
+        for a in next { makers.push(a) }
+        from = move next
+    }
+    let mouths: Vec<Mouth> = []
+    for _ in 0..ends {
+        let trap = if t.pick(3) == 0 { t.pick(40).to_u16() } else { ALL }
+        let at = g.start(Station { trap, how: t.pick(4).to_u16(), may: if t.pick(3) == 0 { t.pick(9).to_u16() } else { ALL }, ..taker(from, 1 + t.pick(3)) })
+        mouths.push(Mouth { at, got: [], flows: [], lives: true, left: false, trap, holds: 0 })
+    }
+    // A producer that was killed cannot finish.
+    let broken = false
+    for _ in 0..t.pick(160) {
+        match t.pick(12) {
+            0 => { let _ = g.r.tick() }
+            1 => { let _ = g.post(anybody(mut t, makers, mouths), .Noise) }
+            2 => { let _ = g.post(anybody(mut t, makers, mouths), .Fail(t.pick(5).to_u16())) }
+            3 => match t.pick(24) {
+                0 => broken = g.post(makers[t.pick(makers.len())], .Fail(FATAL)) || broken
+                1 | 2 => { let _ = g.post(mouths[t.pick(mouths.len())].at, .Fail(FATAL)) }
+                3 | 4 => { let k = t.pick(mouths.len()); if g.post(mouths[k].at, .Leave) { mouths[k].left = true } }
+                _ => {}
+            }
+            _ => {
+                let all = g.r.ready()
+                if all.len() > 0 {
+                    let id = all[t.pick(all.len())]
+                    let (before, held) = (g.r.restarts(), held_by(g, id))
+                    let _ = g.r.turn(id)
+                    if g.r.restarts() > before && held { rare.renewed = true }
+                    look(g, makers, mut mouths, mut rare)
+                }
+            }
+        }
+    }
+    // Now everything comes to its end.
+    for round in 0..3 {
+        loop { g.r.settle_by(mut t); look(g, makers, mut mouths, mut rare); if !g.r.tick() { break } }
+        if round < 2 { for m in mouths { if g.state(m.at) is .Some(s) { if s.may != ALL { let _ = g.post(m.at, .Take(100)) } } } }
+    }
+    let bad = verdict_on(g, n, makers, mouths, broken, twice, mut rare)
+    g.close()
+    bad
+}
+fn anybody(mut t: std.Tape, makers: Vec<kvasir.actor.Ref<Msg>>, mouths: Vec<Mouth>) -> kvasir.actor.Ref<Msg> {
+    let k = t.pick(makers.len() + mouths.len())
+    if k < makers.len() { makers[k] } else { mouths[k - makers.len()].at }
+}
+fn held_by(g: Stage, id: kvasir.actor.Id) -> bool {
+    if g.r.picture().of(id) is .Some(seat) { if seat.state is .Some(s) { return s.ins.any({ i => i.waiting() > 0 }) || s.outs.any({ o => o.waiting() > 0 }) } }
+    false
+}
+/// Remembers what the consumers have, because nobody can ask them after their end.
+fn look(g: Stage, makers: Vec<kvasir.actor.Ref<Msg>>, mut mouths: Vec<Mouth>, mut rare: Rare) {
+    let now = g.r.picture()
+    let ids: Vec<kvasir.actor.Id> = []
+    for a in makers {
+        if now.of(a.id()) is .Some(seat) { if seat.state is .Some(s) {
+            ids.push(a.id())
+            if s.outs[0].turns.len() > 0 && s.outs[0].waiting() > 0 { rare.full = true }
+        } }
+    }
+    for k in 0..mouths.len() {
+        mouths[k].lives = false
+        if now.of(mouths[k].at.id()) is .Some(seat) { if seat.state is .Some(s) {
+            mouths[k].lives = true
+            mouths[k].got = s.got.clone()
+            mouths[k].flows = s.ends_in.clone()
+            mouths[k].holds = 0
+            for i in s.ins {
+                mouths[k].holds += i.window * 4
+                if i.state == Flow.Open && i.empty.len() > 0 { rare.no_basket = true }
+                if i.state == Flow.Open && i.out > 0 && !ids.contains(i.from.id()) { rare.on_the_way = true }
+            }
+        } }
+    }
+}
+
+fn verdict_on(g: Stage, n: u16, makers: Vec<kvasir.actor.Ref<Msg>>, mouths: Vec<Mouth>, broken: bool, twice: bool, mut rare: Rare) -> Option<str> {
+    let all: Vec<u16> = []
+    // How many may be missing because somebody took them along.
+    let gone: u64 = 0
+    let someone = false
+    for m in mouths {
+        for k in 1..m.got.len() { if !twice && m.got[k] <= m.got[k - 1] { return .Some("not in order") } }
+        for x in m.got { all.push(x) }
+        if !m.lives { rare.killed = true }
+        if m.left { rare.left = true }
+        if !m.lives || m.left { gone += m.holds } else { someone = true }
+        if m.lives {
+            for f in m.flows {
+                if f == Flow.Open { return .Some("a consumer waits forever") }
+                if f == Flow.Lost { rare.lost = true; if !broken { return .Some("a complete stream looks broken") } }
+                if f == Flow.Cancelled && !m.left { return .Some("nobody has left") }
+            }
+        }
+    }
+    all.sort()
+    for k in 1..all.len() { if all[k] == all[k - 1] { return .Some("an element arrived twice") } }
+    if all.len() > 0 && all[all.len() - 1] >= n { return .Some("an element from nowhere") }
+    if someone && !broken {
+        let missing: u64 = 0
+        for x: u16 in 0..n { if !all.contains(x) && !mouths.any({ m => m.trap == x }) { missing += 1 } }
+        if missing > gone { return .Some("an element is missing") }
+    } else { rare.nobody = true }
+    // If a consumer ended before it was heard of, its producer waits for it, and everything before.
+    for a in makers { if g.state(a) is .Some(s) { rare.unheard = rare.unheard || s.outs[0].missing > 0 } }
+    if !rare.unheard && makers.any({ a => g.lives(a) }) { return .Some("a producer waits forever") }
+    .None
+}
+
+test "random streams bring every element, and everybody learns the end" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let rare = Rare {}
+    let bad = swim(mut t, mut rare)
+    assert bad.unwrap_or("fine") == "fine"
+}
+/// The same for `--fuzz`, which only takes tests with fibers. The fork makes it one.
+test "random streams, for fuzzing" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let rare = Rare {}
+    let bad = provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        scope { let one = fork { () }; one.join_ok() }
+        swim(mut t, mut rare)
+    }
+    assert bad.unwrap_or("fine") == "fine"
+}
+test "random streams reach the rare situations" {
+    let rt = verify.ReachTracker.new()
+    verify.property(.{ name: "streams", trials: 330 }) { mut t =>
+        let rare = Rare {}
+        let bad = swim(mut t, mut rare)
+        let _ = rt.sometimes("a batch came back", rare.full)
+        let _ = rt.sometimes("a basket came back", rare.no_basket)
+        let _ = rt.sometimes("a restart with elements waiting", rare.renewed)
+        let _ = rt.sometimes("a producer ended with batches on their way", rare.on_the_way)
+        let _ = rt.sometimes("a consumer was killed", rare.killed)
+        let _ = rt.sometimes("a consumer left", rare.left)
+        let _ = rt.sometimes("a stream broke", rare.lost)
+        let _ = rt.sometimes("nobody was left", rare.nobody)
+        let _ = rt.sometimes("a consumer ended before it was heard of", rare.unheard)
+        let _ = rt.sometimes("an actor with two streams", rare.two)
+        bad is .None
+    }
+    rt.assert_all()
+}

@@ -115,3 +115,25 @@ test "messaging: the order of one sender is kept" (seed: u64) {
     let log = lab_close(move l)
     for k in [1u64, 2, 4, 5] { assert before(log, .Note(9, k), .Note(9, k + 1)) }
 }
+
+/// An application with two kinds of messages. Whoever knows everything can give away less.
+@derive(Copy, Eq, Show) enum Parcel { Letter(Letter), Close }
+@derive(Copy, Eq, Show) struct Letter { n: u64 }
+impl Protocol<Parcel> for Parcel { fn wrap(move m: Self) -> Parcel { m } }
+impl Protocol<Parcel> for Letter { fn wrap(move m: Self) -> Parcel { Parcel.Letter(m) } }
+@derive(Copy) struct Counter {}
+impl App<u64, Parcel, u64> for Counter {
+    fn handle(_t: Self, _now: u64, mut n: u64, move e: Event<Parcel, u64>, _c: Context<u64, Parcel, u64>) -> Result<Next, u64> { if e is .Message(.Letter(x)) { n += x.n }; .Ok(if e is .Message(.Close) { .Stop } else { .Continue }) }
+    fn renew(_t: Self, move n: u64) -> u64 { n }
+    fn finish(_t: Self, move _n: u64, _x: Exit<u64>) -> Result<(), u64> { .Ok(()) }
+    fn discard(_t: Self, move _m: Parcel) {}
+}
+test "messaging: an address can be made narrower" {
+    let r = Rehearsal.open<Counter, u64, Parcel, u64>(Counter {}, .{ max_actors: 3 })
+    let all: Ref<Parcel> = r.start(0u64)
+    let letters: Ref<Letter> = all.narrow()
+    assert letters.id() == all.id() && r.me().tell(letters, Letter { n: 7 }).is_ok()
+    r.settle()
+    assert r.picture().states() == [7]
+    r.close()
+}

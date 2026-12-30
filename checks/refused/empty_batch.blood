@@ -1,0 +1,6 @@
+// refused: always below 1
+// A batch without room for an element.
+namespace kvasir.bench
+
+fn begin() -> kvasir.stream.Outlet<u64> { kvasir.stream.Outlet.new(1, 0) }
+pub fn main() -> u8 { 0 }

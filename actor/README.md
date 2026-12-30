@@ -114,7 +114,8 @@ fn visit(c: kvasir.actor.Context<Actor, Msg, Failure>, items: Vec<u64>) -> bool 
 ```
 
 A `Ref` is a small value. Copy it, put it into messages, keep it: it does not keep its actor alive, and it never reaches
-another actor that took the same place later. The whole program is [`examples/shop.blood`](../examples/shop.blood).
+another actor that took the same place later. An address for all messages can be made narrower: `r.narrow()` is the same actor, but
+only for one kind of message. The whole program is [`examples/shop.blood`](../examples/shop.blood).
 
 **Put large and rare variants into a `Box`.** Every place in the system is as large as the largest state, and every place in a
 mailbox as large as the largest message.
@@ -142,7 +143,8 @@ fn send(sys: kvasir.actor.System<u64, Msg, u64>, to: kvasir.actor.Ref<Msg>, move
 }
 ```
 
-Do not wait like this inside of an actor, because it holds up a worker. Keep the message in the state or drop it.
+Do not wait like this inside of an actor, because it holds up a worker. Keep the message in the state or drop it. For many things
+from one actor to another, use a [stream](../stream/README.md): then the receiver sets the pace.
 
 Messages from one actor to another arrive in the order in which they were sent. Between different senders there is no order.
 If a message is `linear`, for example because it owns a connection, the compiler refuses a program that ignores the answer.

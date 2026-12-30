@@ -1,0 +1,173 @@
+/// An actor with streams for all tests: it makes elements, passes them on or takes them, and does
+/// what it is told.
+namespace kvasir.stream
+
+@derive(Eq, Hash, Show) enum Msg { Pull(Pull<u16>), Batch(Batch<u16>), Do(Order) }
+@derive(Copy, Eq, Hash, Show)
+enum Order {
+    /// Nothing. It only needs a place in the mailbox.
+    Noise,
+    /// Take and make this many more.
+    Take(u16), Make(u16),
+    /// There will be no more.
+    Finish, Leave, Halt,
+    /// Fail with this. Below `FATAL` the actor is started again after so many milliseconds.
+    Fail(u16),
+}
+impl Element<Msg> for u16 {
+    fn pull(move p: Pull<u16>) -> Msg { Msg.Pull(move p) }
+    fn batch(move b: Batch<u16>) -> Msg { Msg.Batch(move b) }
+}
+impl kvasir.actor.Protocol<Msg> for Msg { fn wrap(move m: Self) -> Msg { move m } }
+impl kvasir.actor.Protocol<Msg> for Order { fn wrap(move o: Self) -> Msg { Msg.Do(o) } }
+
+const FATAL: u16 = 60000
+const ALL: u16 = 65535
+/// The timers.
+const OUT: u64 = 1
+const IN: u64 = 2
+
+@derive(Eq, Hash, Show)
+struct Station {
+    outs: Vec<Outlet<u16>>, ins: Vec<Inlet<u16>>,
+    /// The next element to make, how many are left, whether the stream ends after them, and the
+    /// element after which it begins again, for streams without an end.
+    next: u16 = 0, left: u16 = 0, ends: bool = true, turn: u16 = 0,
+    /// How many elements it may take. `ALL` is without a limit.
+    may: u16 = 65535,
+    /// What it took, unless it is `silent`. It leaves after `enough` of them.
+    got: Vec<u16> = [], silent: bool = false, enough: u16 = 0,
+    /// It fails once when it has taken this element. A producer fails when it has made it.
+    trap: u16 = 65535, how: u16 = 0,
+    /// `renew` throws its inlets away and begins with new ones.
+    anew: bool = false,
+    /// For real threads: starts all the others, and stops after them.
+    crew: Option<Crew> = .None,
+    /// Stops when all its streams have ended.
+    quits: bool = false,
+    /// Told after each event, the last one stays.
+    ends_in: Vec<Flow> = [],
+    /// Events since the start, for tests that nothing happens.
+    turns: u16 = 0, counts: bool = false,
+    /// After so many events it may not allocate any more.
+    lean_after: u16 = 0,
+}
+/// One producer, some stages and some consumers at the end, all with streams of one shape.
+@derive(Copy, Eq, Hash, Show) struct Crew { n: u16, size: u64, window: u64, stages: u64, ends: u64, fails: bool, open: u64 }
+fn maker(n: u16, size: u64) -> Station { Station { outs: [Outlet.new(OUT, BatchSize(size))], ins: [], left: n } }
+fn taker(from: [kvasir.actor.Ref<Msg>], window: u64) -> Station { Station { outs: [], ins: inlets(from, window) } }
+fn passer(from: kvasir.actor.Ref<Msg>, window: u64, size: u64) -> Station { Station { outs: [Outlet.new(OUT, BatchSize(size))], ins: inlets([from], window), silent: true } }
+fn inlets(from: [kvasir.actor.Ref<Msg>], window: u64) -> Vec<Inlet<u16>> {
+    let all: Vec<Inlet<u16>> = []
+    for k in 0..from.len { all.push(Inlet.new<u16>(IN + k, from[k].narrow(), Window(window))) }
+    all
+}
+
+fn hear(mut s: Station, move e: kvasir.actor.Event<Msg, u16>) -> Result<bool, u16> {
+    match move e {
+        .Message(.Pull(p)) => if s.outs.len() > 0 { s.outs[0].pulled(move p) }
+        .Message(.Batch(b)) => {
+            let rest: Option<Batch<u16>> = .Some(move b)
+            for k in 0..s.ins.len() { match move rest { .Some(b) => rest = s.ins[k].arrived(move b).err(), .None => rest = .None } }
+        }
+        .Message(.Do(o)) => match o {
+            .Noise => {}
+            .Take(n) => s.may += n
+            .Make(n) => s.left += n
+            .Finish => s.ends = true
+            .Leave => for k in 0..s.ins.len() { s.ins[k].cancel() }
+            .Halt => { return .Ok(true) }
+            .Fail(n) => { return .Err(n) }
+        }
+        .WatchedEnded { id } | .ChildEnded { child: id, .. } => {
+            for k in 0..s.outs.len() { s.outs[k].gone(id) }
+            for k in 0..s.ins.len() { s.ins[k].gone(id) }
+        }
+        _ => {}
+    }
+    .Ok(false)
+}
+
+fn make(mut s: Station) {
+    while s.left > 0 && s.outs[0].room() > 0 {
+        let _ = s.outs[0].push(s.next)
+        s.next += 1
+        if s.turn > 0 { s.next = s.next % s.turn } else { s.left -= 1 }
+    }
+    if s.left == 0 && s.ends { s.outs[0].end() }
+}
+
+fn take(mut s: Station) -> Result<(), u16> {
+    let passes = s.outs.len() > 0
+    for k in 0..s.ins.len() {
+        while s.may > 0 && (!passes || s.outs[0].room() > 0) {
+            let .Some(x) = s.ins[k].next() else { break }
+            if s.may != ALL { s.may -= 1 }
+            if x == s.trap { s.trap = ALL; return .Err(s.how) }
+            if passes { let _ = s.outs[0].push(x) }
+            if !s.silent { s.got.push(x) }
+            if s.enough > 0 { s.enough -= 1; if s.enough == 0 { s.ins[k].cancel() } }
+        }
+    }
+    if passes {
+        if s.ins.all({ i => i.state() == Flow.Done }) { s.outs[0].end() }
+        // What comes after it has to know as well.
+        if s.ins.any({ i => i.state() == Flow.Lost }) { return .Err(FATAL + 1) }
+    }
+    .Ok(())
+}
+
+fn work(mut s: Station, move e: kvasir.actor.Event<Msg, u16>, c: kvasir.actor.Context<Station, Msg, u16>) -> Result<kvasir.actor.Next, u16> needs { std.sys.Clock } {
+    if s.counts || s.lean_after > 0 { s.turns += 1 }
+    if s.lean_after > 0 && s.turns > s.lean_after { lean(mut s, move e, c) } else { do_work(mut s, move e, c) }
+}
+/// Traps if something is allocated.
+@budget(max_heap_allocs: 0)
+fn lean(mut s: Station, move e: kvasir.actor.Event<Msg, u16>, c: kvasir.actor.Context<Station, Msg, u16>) -> Result<kvasir.actor.Next, u16> needs { std.sys.Clock } { do_work(mut s, move e, c) }
+fn do_work(mut s: Station, move e: kvasir.actor.Event<Msg, u16>, c: kvasir.actor.Context<Station, Msg, u16>) -> Result<kvasir.actor.Next, u16> needs { std.sys.Clock } {
+    if s.crew is .Some(w) { return lead(mut s, w, move e, c) }
+    match hear(mut s, move e) { .Ok(stop) => if stop { return .Ok(.Stop) }, .Err(f) => { return .Err(f) } }
+    if s.ins.len() > 0 { if take(mut s) is .Err(f) { return .Err(f) } } else if s.outs.len() > 0 { make(mut s) }
+    for k in 0..s.ins.len() { if s.ins[k].flow(c).is_err() { return .Err(FATAL + 2) } }
+    for k in 0..s.outs.len() { if s.outs[k].flow(c).is_err() { return .Err(FATAL + 2) } }
+    if s.ins.len() == 0 && s.next > s.trap { s.trap = ALL; return .Err(s.how) }
+    s.ends_in.clear()
+    for i in s.ins { s.ends_in.push(i.state()) }
+    if s.outs.len() > 0 { if s.outs[0].state() != Flow.Open { return .Ok(.Stop) } }
+    if s.quits && s.ends_in.all({ f => f != Flow.Open }) { return .Ok(.Stop) }
+    .Ok(.Continue)
+}
+fn lead(mut s: Station, w: Crew, move e: kvasir.actor.Event<Msg, u16>, c: kvasir.actor.Context<Station, Msg, u16>) -> Result<kvasir.actor.Next, u16> {
+    match move e {
+        .Started => {
+            let size = BatchSize(w.size)
+            let from = hire(c, Station { outs: [Outlet.new(OUT, size, if w.stages > 0 { 1 } else { w.ends })], trap: if w.fails { w.n / 2 } else { ALL }, ..maker(w.n, 1) })
+            for k in 0..w.stages { from = hire(c, Station { outs: [Outlet.new(OUT, size, if k + 1 == w.stages { w.ends } else { 1 })], ..passer(from, w.window, 1) }) }
+            for k in 0..w.ends { let _ = hire(c, Station { quits: true, trap: if w.fails { w.n / 3 + k.to_u16() } else { ALL }, ..taker([from], w.window) }) }
+            s.crew = .Some(Crew { open: 1 + w.stages + w.ends, ..w })
+        }
+        .ChildEnded { .. } => { if w.open <= 1 { return .Ok(.Stop) }; s.crew = .Some(Crew { open: w.open - 1, ..w }) }
+        _ => {}
+    }
+    .Ok(.Continue)
+}
+fn hire(c: kvasir.actor.Context<Station, Msg, u16>, move s: Station) -> kvasir.actor.Ref<Msg> {
+    let r: Result<kvasir.actor.Ref<Msg>, kvasir.actor.SpawnRefused<Station>> = c.spawn(move s)
+    match r { .Ok(a) => a, .Err(_) => c.self_ref() }
+}
+
+@derive(Copy) struct Stations {}
+fn verdict(f: u16) -> kvasir.actor.Directive { if f >= FATAL { .Stop } else { .Restart { after: std.time.millis(f.to_i64()) } } }
+fn go_on(move s: Station) -> Station {
+    let s = move s
+    for k in 0..s.outs.len() { s.outs[k].renewed() }
+    for k in 0..s.ins.len() { if s.anew { s.ins[k] = Inlet.new(s.ins[k].key, s.ins[k].from, Window(s.ins[k].window)) } else { s.ins[k].renewed() } }
+    s
+}
+impl kvasir.actor.App<Station, Msg, u16> for Stations {
+    fn handle(_t: Self, now: u64, mut s: Station, move e: kvasir.actor.Event<Msg, u16>, c: kvasir.actor.Context<Station, Msg, u16>) -> Result<kvasir.actor.Next, u16> { provide { kvasir.actor.RehearsalClock(now) } { work(mut s, move e, c) } }
+    fn decide(_t: Self, _s: Station, f: u16, _past: kvasir.actor.Past) -> kvasir.actor.Directive { verdict(f) }
+    fn renew(_t: Self, move s: Station) -> Station { go_on(move s) }
+    fn finish(_t: Self, move _s: Station, _x: kvasir.actor.Exit<u16>) -> Result<(), u16> { .Ok(()) }
+    fn discard(_t: Self, move _m: Msg) {}
+}
