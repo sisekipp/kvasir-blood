@@ -39,11 +39,14 @@ pub fn Inbox.len(i: Inbox) -> u64 { i.all.len() }
 /// Where the sender is or belongs, and whether it is there.
 fn Inbox.find(i: Inbox, name: str) -> (u64, bool) {
     let (lo, hi) = (0u64, i.all.len())
+    // Most receivers have one sender.
+    if hi == 1 && i.all[0].name == name { return (0, true) }
     while lo < hi {
         let mid = lo + (hi - lo) / 2
+        if i.all[mid].name == name { return (mid, true) }
         if i.all[mid].name < name { lo = mid + 1 } else { hi = mid }
     }
-    (lo, lo < i.all.len() && i.all[lo].name == name)
+    (lo, false)
 }
 /// The term of a sender and up to where it is finished. Both are 0 if it is unknown.
 fn Inbox.known(i: Inbox, name: str) -> (u64, u64) { let (k, there) = i.find(name); if there { (i.all[k].term, i.all[k].upto) } else { (0, 0) } }
@@ -54,9 +57,11 @@ fn Inbox.go_to(mut i: Inbox, t: Ticket) -> Option<u64> {
     if !there { let _ = try i.all.insert(k, Sender { name: t.from.clone(), term: 0, upto: 0, refused: [] }) }
     let (term, upto) = (i.all[k].term, i.all[k].upto)
     if t.term < term || (t.term == term && t.number <= upto) { return .None }
-    let kept: Vec<Refusal> = []
-    if t.term == term { for r in i.all[k].refused { if r.number > t.settled { kept.push(r.clone()) } } }
-    i.all[k].refused = move kept
+    if i.all[k].refused.len() > 0 {
+        let kept: Vec<Refusal> = []
+        if t.term == term { for r in i.all[k].refused { if r.number > t.settled { kept.push(r.clone()) } } }
+        i.all[k].refused = move kept
+    }
     i.all[k].term = t.term
     i.all[k].upto = t.number
     .Some(k)
