@@ -1,0 +1,93 @@
+namespace kvasir.persist
+
+/// Records in memory, sorted by name and number.
+@derive(Eq, Hash, Show)
+pub struct Shelf { priv boxes: Vec<Folder> = [] }
+/// All records of a name. There is at least one.
+@derive(Eq, Hash, Show) priv struct Folder { name: str, records: Vec<Record> }
+
+pub fn Shelf.new() -> Shelf { Shelf {} }
+
+/// Where the folder of this name is or belongs.
+priv fn Shelf.place(s: Shelf, name: str) -> (u64, bool) {
+    let (low, high) = (0u64, s.boxes.len())
+    while low < high {
+        let mid = (low + high) / 2
+        match s.boxes[mid].name.cmp(name) { .Less => low = mid + 1, .Greater => high = mid, .Equal => { return (mid, true) } }
+    }
+    (low, false)
+}
+/// The first record with the number `from` or a larger one.
+priv fn first_at(records: Vec<Record>, from: u64) -> u64 {
+    let (low, high) = (0u64, records.len())
+    while low < high { let mid = (low + high) / 2; if records[mid].number < from { low = mid + 1 } else { high = mid } }
+    low
+}
+
+/// What `Store.append` does. False if a change is impossible, and then nothing has changed.
+pub fn Shelf.apply(mut s: Shelf, changes: [Change]) -> bool {
+    // How to undo what was done, the last step first.
+    let undo: Vec<Change> = []
+    for c in changes {
+        if s.change(c, mut undo) { continue }
+        let none: Vec<Change> = []
+        while (try undo.pop()) is .Ok(u) { let _ = s.change(u, mut none) }
+        return false
+    }
+    true
+}
+priv fn Shelf.change(mut s: Shelf, c: Change, mut undo: Vec<Change>) -> bool {
+    match c {
+        .Put { name, record } => {
+            let (at, there) = s.place(name)
+            if !there { let _ = try s.boxes.insert(at, Folder { name: name.clone(), records: [] }) }
+            let i = first_at(s.boxes[at].records, record.number)
+            if i < s.boxes[at].records.len() && s.boxes[at].records[i].number == record.number { return false }
+            let _ = try s.boxes[at].records.insert(i, record.clone())
+            undo.push(.Drop { name: name.clone(), first: record.number, last: record.number })
+        }
+        .Drop { name, first, last } => {
+            let (at, there) = s.place(name)
+            if !there || last < first { return false }
+            let i = first_at(s.boxes[at].records, first)
+            let n = last - first + 1
+            // The numbers are sorted, so the first and the last one are enough.
+            if i + n > s.boxes[at].records.len() || s.boxes[at].records[i].number != first || s.boxes[at].records[i + n - 1].number != last { return false }
+            let kept: Vec<Record> = []
+            for k in 0..s.boxes[at].records.len() {
+                let r = s.boxes[at].records[k].clone()
+                if k < i || k >= i + n { kept.push(move r) } else { undo.push(.Put { name: name.clone(), record: move r }) }
+            }
+            if kept.len() == 0 { let _ = try s.boxes.remove(at) } else { s.boxes[at].records = move kept }
+        }
+    }
+    true
+}
+
+/// What `Store.read` does.
+pub fn Shelf.read(s: Shelf, name: str, from: u64, most: u64) -> Vec<Record> {
+    let (at, there) = s.place(name)
+    let out: Vec<Record> = []
+    if !there { return out }
+    let all = s.boxes[at].records
+    let i = first_at(all, from)
+    while i < all.len() && out.len() < most { out.push(all[i].clone()); i += 1 }
+    out
+}
+
+/// All names, in their order.
+pub fn Shelf.names(s: Shelf) -> Vec<str> {
+    let out: Vec<str> = []
+    for b in s.boxes { out.push(b.name.clone()) }
+    out
+}
+
+/// A store in memory. It forgets everything at the end of the program.
+pub layer Memory: Store {
+    let all: std.sync.Mutex<Shelf> = std.sync.Mutex.new(Shelf.new())
+    defer drop_shelf(move all)
+    fn append(changes: [Change]) fails { StoreError } { if !all.with({ mut s => s.apply(changes) }) { fail StoreError.Failed } }
+    fn read(name: str, from: u64, most: u64) -> Vec<Record> fails { StoreError } { all.with { mut s => s.read(name, from, most) } }
+    fn reopen() fails { StoreError } {}
+}
+priv fn drop_shelf(move m: std.sync.Mutex<Shelf>) { let _ = m.into_inner() }

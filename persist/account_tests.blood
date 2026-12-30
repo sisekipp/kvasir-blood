@@ -1,0 +1,438 @@
+/// Accounts that survive: every scenario of the specification that needs no disk, in rehearsals.
+namespace kvasir.persist
+
+/// What the actors of these tests say to each other.
+@derive(Eq, Hash, Show) enum Bm {
+    /// Pays in, and wants to hear the new balance when it is safe.
+    Pay { cents: u64, reply: kvasir.actor.Reply<Bm> },
+    /// The balance, when everything in it is safe.
+    Balance(kvasir.actor.Reply<Bm>),
+    /// The balance at once.
+    Peek(kvasir.actor.Reply<Bm>),
+    Close(kvasir.actor.Reply<Bm>),
+    Is(u64),
+    Fail,
+    Quit,
+    Ring(u64),
+    Asks(Call<Bm>),
+    Told(Told<Bm>),
+}
+
+impl kvasir.actor.Protocol<Bm> for Bm { fn wrap(move m: Self) -> Bm { move m } }
+impl Messages for Bm {
+    fn call(move c: Call<Self>) -> Self { .Asks(move c) }
+    fn told(move t: Told<Self>) -> Self { .Told(move t) }
+}
+@derive(Eq, Hash, Show, std.Json) struct Purse { cents: u64 }
+@derive(Eq, Hash, Show, std.Json) enum Ev { Paid { cents: u64 } }
+impl Remembers<Ev> for Purse { fn apply(mut p: Self, move e: Ev) { match e { .Paid { cents } => p.cents += cents } } }
+/// An answer that waits.
+@derive(Eq, Hash, Show) struct Due { to: kvasir.actor.Reply<Bm>, cents: u64 }
+@derive(Eq, Hash, Show) struct Acct {
+    saved: Saved<Purse, Ev, Due, Bm>,
+    /// The planted mistake of a scene: answers before anything is safe.
+    hasty: bool = false,
+    /// What it had when it saw its first message.
+    seen: Option<u64> = .None,
+}
+@derive(Eq, Hash, Show) enum Bank { Book(Journal<Bm>), Acct(Acct), Nobody }
+const KEY: u64 = 9
+
+fn acct(mut a: Acct, move e: kvasir.actor.Event<Bm, SaveError>, c: kvasir.actor.Context<Bank, Bm, SaveError>) -> Result<kvasir.actor.Next, SaveError> needs { std.sys.Clock } {
+    if e is .Message(_) && a.seen is .None { a.seen = .Some(a.saved.state().cents) }
+    let ends = false
+    match move e {
+        .Message(.Pay { cents, reply }) => {
+            assert a.saved.is_ready()
+            a.saved.save(Ev.Paid { cents })
+            if a.hasty { let _ = c.answer(reply, Bm.Is(a.saved.state().cents)) }
+            else { a.saved.when_saved(Due { to: move reply, cents: a.saved.state().cents }) }
+        }
+        .Message(.Balance(to)) => a.saved.when_saved(Due { to: move to, cents: a.saved.state().cents })
+        .Message(.Peek(to)) => { let _ = c.answer(to, Bm.Is(a.saved.state().cents)) }
+        .Message(.Close(to)) => { assert a.saved.is_ready(); a.saved.forget(); a.saved.when_saved(Due { to: move to, cents: 0 }) }
+        .Message(.Ring(ms)) => { let _ = c.set_timer(1, std.time.millis(ms.to_i64())) }
+        .Message(.Fail) | .Timer { key: 1 } => return .Err(.TooManyTimers)
+        .Message(.Quit) => ends = true
+        .Answered { ask, msg: .Told(t) } => { assert a.saved.heard(ask, move t) }
+        .Unanswered { ask } => { assert a.saved.missed(ask) }
+        _ => {}
+    }
+    let next = match a.saved.flow(c) { .Ok(n) => n, .Err(f) => { return .Err(f) } }
+    while move a.saved.next_saved() is .Some(d) { let _ = c.answer(d.to, Bm.Is(d.cents)) }
+    .Ok(if ends { .Stop } else { next })
+}
+fn book(mut j: Journal<Bm>, move e: kvasir.actor.Event<Bm, SaveError>, c: kvasir.actor.Context<Bank, Bm, SaveError>) -> Result<kvasir.actor.Next, SaveError> needs { Store } {
+    match move e {
+        .Message(.Asks(m)) => j.called(move m, c)
+        .Message(.Quit) => return .Ok(.Stop)
+        .Message(.Fail) => return .Err(.NoJournal)
+        _ => {}
+    }
+    match j.flow() { .Ok(_) => .Ok(.Continue), .Err(x) => .Err(.Store(x)) }
+}
+fn bank(mut a: Bank, move e: kvasir.actor.Event<Bm, SaveError>, c: kvasir.actor.Context<Bank, Bm, SaveError>) -> Result<kvasir.actor.Next, SaveError> needs { Store, std.sys.Clock } {
+    let me: Bank = .Nobody
+    std.mem.swap(mut a, mut me)
+    match move me {
+        .Book(x) => { let j = move x; let next = book(mut j, move e, c); a = .Book(move j); next }
+        .Acct(x) => { let s = move x; let next = acct(mut s, move e, c); a = .Acct(move s); next }
+        .Nobody => .Ok(.Stop)
+    }
+}
+fn again(move a: Bank) -> Bank { match move a { .Book(j) => .Book(j.renewed()), .Acct(s) => .Acct(Acct { saved: s.saved.renewed(), hasty: s.hasty }), .Nobody => .Nobody } }
+
+@derive(Copy) struct Banks {}
+impl kvasir.actor.App<Bank, Bm, SaveError> for Banks {
+    fn handle(_t: Self, now: u64, mut s: Bank, move e: kvasir.actor.Event<Bm, SaveError>, c: kvasir.actor.Context<Bank, Bm, SaveError>) -> Result<kvasir.actor.Next, SaveError> { provide { kvasir.actor.RehearsalClock(now), NoStore } { bank(mut s, move e, c) } }
+    fn decide(_t: Self, _s: Bank, _f: SaveError, p: kvasir.actor.Past) -> kvasir.actor.Directive { kvasir.actor.Backoff.new(std.time.Duration { ns: 0 }, std.time.millis(100), kvasir.actor.Tries(20)).next(p) }
+    fn renew(_t: Self, move s: Bank) -> Bank { again(move s) }
+    fn finish(_t: Self, move _s: Bank, _x: kvasir.actor.Exit<SaveError>) -> Result<(), SaveError> { .Ok(()) }
+    fn discard(_t: Self, move _m: Bm) {}
+}
+
+/// A bank in a rehearsal. The test is the customer.
+struct Town { r: kvasir.actor.Rehearsal<Banks, Bank, Bm, SaveError>, book: kvasir.actor.Ref<Call<Bm>>, whole: kvasir.actor.Ref<Bm> }
+fn town(shelf: Shelf = Shelf.new(), mailbox: u64 = 32) -> Town { town_with(Journal.memory(shelf), mailbox) }
+fn town_with(move j: Journal<Bm>, mailbox: u64 = 32) -> Town {
+    let r = kvasir.actor.Rehearsal.open<Banks, Bank, Bm, SaveError>(Banks {}, .{ max_actors: 40, mailbox: kvasir.actor.MailboxSize(mailbox) })
+    let whole: kvasir.actor.Ref<Bm> = r.start(Bank.Book(move j))
+    Town { r: move r, book: whole.narrow(), whole }
+}
+fn Town.open(t: Town, name: str, saving: Saving = Saving {}, hasty: bool = false) -> kvasir.actor.Ref<Bm> {
+    t.r.start(Bank.Acct(Acct { saved: Saved.new(KEY, name, t.book, Purse { cents: 0 }, saving), hasty }))
+}
+fn Town.pay(t: Town, to: kvasir.actor.Ref<Bm>, cents: u64) { assert (t.r.ask(to, std.time.seconds(100), { move r: kvasir.actor.Reply<Bm> => Bm.Pay { cents, reply: move r } })).is_ok() }
+fn Town.want(t: Town, to: kvasir.actor.Ref<Bm>, how: (move kvasir.actor.Reply<Bm>) -> Bm) { assert (t.r.ask(to, std.time.seconds(100), how)).is_ok() }
+/// The answers that the customer has got, and `LOST` for each question without one.
+fn Town.heard(t: Town) -> Vec<u64> {
+    let out: Vec<u64> = []
+    while move t.r.next() is .Some(e) { match move e { .Answered { msg: .Is(n), .. } => out.push(n), .Unanswered { .. } => out.push(LOST), _ => {} } }
+    out
+}
+const LOST: u64 = 999_999
+fn Town.shelf(t: Town) -> Shelf { for s in t.r.picture().states() { if s is .Book(j) { return j.shelf() } }; Shelf.new() }
+/// Ends without a farewell, and what was stored then.
+fn Town.crash(move t: Town) -> Shelf { let s = t.shelf(); t.r.close(); s }
+/// The purse that an account has now, and the one before its first message.
+fn Town.has(t: Town, who: kvasir.actor.Ref<Bm>) -> (Option<u64>, Option<u64>) {
+    let p = t.r.picture()
+    if p.of(who.id()) is .Some(s) { if s.state is .Some(.Acct(a)) { return (.Some(a.saved.state().cents), a.seen) } }
+    (.None, .None)
+}
+
+fn Town.batches(t: Town) -> u64 { for s in t.r.picture().states() { if s is .Book(j) { return j.batch } }; 0 }
+/// Records of this name in `bodies`, the first with the number `first`.
+fn shelf_of(name: str, first: u64, whole: bool, bodies: Vec<str>) -> Shelf {
+    let s = Shelf.new()
+    for i in 0..bodies.len() { assert s.apply([.Put { name: name.clone(), record: Record { number: first + i, whole: whole && i == 0, body: bodies[i].clone() } }]) }
+    s
+}
+fn paid(cents: u64) -> str { std.json.encode(Ev.Paid { cents }) }
+/// The numbers under a name.
+fn numbers(s: Shelf, name: str) -> Vec<u64> { let out: Vec<u64> = []; for r in s.read(name, 0, 1_000_000) { out.push(r.number) }; out }
+
+test "saved: a payment is confirmed when it is stored, and the next start knows it" {
+    let t = town()
+    let a = t.open("anna")
+    t.pay(a, 5)
+    t.r.settle()
+    assert t.heard() == [5]
+    let kept = t.crash()
+    assert kept.read("anna", 0, 9) == [Record { number: 1, whole: false, body: "{\"Paid\":{\"cents\":5}}" }]
+    let u = town(kept)
+    let b = u.open("anna")
+    u.pay(b, 100)
+    u.r.settle()
+    assert u.heard() == [105]
+    u.r.close()
+}
+
+test "saved: nobody hears of a payment before it is stored, not even who only reads" {
+    let t = town()
+    let a = t.open("anna")
+    t.r.settle()
+    t.pay(a, 5)
+    t.want(a) { move r: kvasir.actor.Reply<Bm> => Bm.Balance(move r) }
+    t.want(a) { move r: kvasir.actor.Reply<Bm> => Bm.Peek(move r) }
+    while t.r.turn(a.id()) {}
+    // Only who does not mind has an answer.
+    assert t.heard() == [5] && numbers(t.shelf(), "anna").len() == 0
+    t.r.settle()
+    assert t.heard() == [5, 5]
+    // Now there is nothing to wait for.
+    t.want(a) { move r: kvasir.actor.Reply<Bm> => Bm.Balance(move r) }
+    while t.r.turn(a.id()) {}
+    assert t.heard() == [5]
+    t.r.close()
+}
+
+test "saved: work goes on, and what comes meanwhile is stored together" {
+    let t = town()
+    let a = t.open("anna")
+    t.r.settle()
+    let before = t.batches()
+    t.pay(a, 1)
+    while t.r.turn(a.id()) {}
+    for _ in 0..10 { t.pay(a, 1) }
+    while t.r.turn(a.id()) {}
+    // All of them are processed, and nothing is confirmed.
+    let (has, _) = t.has(a)
+    assert has == .Some(11) && t.heard().len() == 0 && t.batches() == before
+    t.r.settle()
+    assert t.heard() == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11] && t.batches() == before + 2
+    assert numbers(t.shelf(), "anna").len() == 11
+    t.r.close()
+}
+
+test "saved: many actors share a batch" {
+    let t = town()
+    let all: Vec<kvasir.actor.Ref<Bm>> = []
+    for i in 0..20 { all.push(t.open("a$i")) }
+    t.r.settle()
+    let before = t.batches()
+    for a in all { t.pay(a, 7) }
+    for a in all { while t.r.turn(a.id()) {} }
+    t.r.settle()
+    assert t.heard().len() == 20 && t.batches() == before + 1
+    t.r.close()
+}
+
+test "saved: a message during the recovery sees the complete state" {
+    let old: Vec<str> = []
+    for _ in 0..3000 { old.push(paid(2)) }
+    let t = town(shelf_of("anna", 1, false, old))
+    let a = t.open("anna")
+    t.pay(a, 1)
+    t.r.settle()
+    let (has, seen) = t.has(a)
+    assert t.heard() == [6001] && has == .Some(6001) && seen == .Some(6000)
+    t.r.close()
+}
+
+test "saved: a page that is exactly full" {
+    for n in [511u64, 512, 513, 1024] {
+        let old: Vec<str> = []
+        for _ in 0..n { old.push(paid(1)) }
+        let t = town(shelf_of("anna", 1, false, old))
+        let a = t.open("anna")
+        t.pay(a, 1)
+        t.r.settle()
+        assert t.heard() == [n + 1]
+        t.r.close()
+    }
+}
+
+test "saved: a failed batch is not confirmed, whether it is stored or not" {
+    for stored in [false, true] {
+        let j: Journal<Bm> = Journal.memory()
+        // The first batch only opens the store.
+        j.fail_later(2, stored)
+        let t = town_with(move j)
+        let (a, b) = (t.open("anna"), t.open("bert"))
+        t.r.settle()
+        t.pay(a, 5)
+        t.r.settle()
+        assert t.heard() == [5]
+        t.pay(a, 100)
+        t.r.settle()
+        assert t.heard().len() == 0
+        t.r.advance(std.time.seconds(1))
+        // Both know now what is there, and go on. Only the one that had something at stake began again.
+        assert t.r.restarts() == 2
+        t.pay(a, 1)
+        t.pay(b, 1)
+        t.r.settle()
+        let heard = t.heard()
+        assert heard.contains(if stored { 106u64 } else { 6 }) && heard.contains(1u64) && heard.len() == 2
+        t.r.advance(std.time.seconds(100))
+        assert t.heard() == [LOST]
+        t.r.close()
+    }
+}
+
+test "saved: no outcome in time" {
+    let t = town()
+    let a = t.open("anna")
+    t.r.settle()
+    t.pay(a, 5)
+    while t.r.turn(a.id()) {}
+    // The journal has the event and does nothing for a long time.
+    while t.r.restarts() == 0 && t.r.tick() { while t.r.turn(a.id()) {} }
+    assert t.r.now() == 30_000_000_000
+    t.want(a) { move r: kvasir.actor.Reply<Bm> => Bm.Balance(move r) }
+    t.r.settle()
+    assert t.heard() == [5]
+    t.r.close()
+}
+
+test "saved: the same name twice" {
+    let t = town()
+    let a = t.open("anna")
+    t.r.settle()
+    let b = t.open("anna")
+    t.r.settle()
+    t.pay(a, 1)
+    t.pay(b, 2)
+    while t.r.turn(a.id()) {}
+    while t.r.turn(b.id()) {}
+    let _ = t.r.turn(t.book.id())
+    let _ = t.r.turn(t.book.id())
+    let _ = t.r.turn(t.book.id())
+    // The first one is refused. The events of the second one are complete.
+    assert t.shelf().read("anna", 0, 9) == [Record { number: 1, whole: false, body: paid(2) }]
+    t.r.settle()
+    assert t.heard() == [2] && t.r.restarts() == 1
+    // It begins again with what is there. Now it is the one that knows everything.
+    t.pay(a, 10)
+    t.pay(b, 100)
+    t.r.settle()
+    assert t.heard() == [12]
+    let kept = t.crash()
+    assert kept.read("anna", 0, 9) == [Record { number: 1, whole: false, body: paid(2) }, Record { number: 2, whole: false, body: paid(10) }]
+}
+
+test "saved: whole states take the place of events" {
+    let t = town()
+    let a = t.open("anna", .{ whole_after: 5 })
+    for k in 1..13u64 {
+        t.pay(a, 1)
+        t.r.settle()
+        assert t.heard() == [k]
+        let want: Vec<u64> = []
+        for n in std.num.max(1u64, k / 5 * 5)..k + 1 { want.push(n) }
+        assert numbers(t.shelf(), "anna") == want
+    }
+    let kept = t.crash()
+    assert kept.read("anna", 0, 1) == [Record { number: 10, whole: true, body: "{\"cents\":10}" }]
+    let u = town(kept)
+    let b = u.open("anna", .{ whole_after: 5 })
+    for k in 13..17u64 { u.pay(b, 1); u.r.settle(); assert u.heard() == [k] }
+    // It has counted the events that it found.
+    assert numbers(u.shelf(), "anna") == [15, 16]
+    u.r.close()
+}
+
+test "saved: more at once than a whole state takes" {
+    let t = town()
+    let a = t.open("anna", .{ whole_after: 3 })
+    for _ in 0..10 { t.pay(a, 1) }
+    t.r.settle()
+    assert t.heard().len() == 10
+    let kept = t.crash()
+    assert kept.read("anna", 0, 9) == [Record { number: 10, whole: true, body: "{\"cents\":10}" }]
+}
+
+test "saved: forgotten, and used again" {
+    let t = town()
+    let a = t.open("anna")
+    t.pay(a, 5)
+    t.pay(a, 6)
+    t.r.settle()
+    t.want(a) { move r: kvasir.actor.Reply<Bm> => Bm.Close(move r) }
+    t.r.settle()
+    assert t.heard() == [5, 11, 0] && t.shelf().names() == [""]
+    // Everything in one piece.
+    t.pay(a, 1)
+    t.want(a) { move r: kvasir.actor.Reply<Bm> => Bm.Close(move r) }
+    t.pay(a, 2)
+    t.pay(a, 3)
+    t.want(a) { move r: kvasir.actor.Reply<Bm> => Bm.Close(move r) }
+    t.pay(a, 4)
+    t.r.settle()
+    assert t.heard() == [1, 0, 2, 5, 0, 4]
+    let u = town(t.crash())
+    let b = u.open("anna")
+    u.pay(b, 1)
+    u.r.settle()
+    assert u.heard() == [5] && numbers(u.shelf(), "anna") == [1, 2]
+    u.r.close()
+}
+
+/// How an actor ends that finds these records, and what it had seen.
+fn trouble_with(old: Shelf) -> (Option<SaveError>, bool) {
+    let r = kvasir.actor.Rehearsal.open<Strict, Bank, Bm, SaveError>(Strict {}, .{ max_actors: 4, mailbox: 8 })
+    let j: Journal<Bm> = Journal.memory(old)
+    let b: kvasir.actor.Ref<Call<Bm>> = r.start(Bank.Book(move j))
+    let a: kvasir.actor.Ref<Bm> = r.start(Bank.Acct(Acct { saved: Saved.new(KEY, "anna", b, Purse { cents: 0 }) }))
+    assert r.me().tell(a, Bm.Fail).is_ok()
+    r.settle()
+    let why: Option<SaveError> = .None
+    while move r.next() is .Some(e) { if e is .ChildEnded { child, exit: .Failed(f) } { if child == a.id() { why = .Some(f) } } }
+    let p = r.picture()
+    let there = p.of(b.id()) is .Some(_)
+    r.close()
+    (why, there)
+}
+/// The same, but every failure is the end.
+@derive(Copy) struct Strict {}
+impl kvasir.actor.App<Bank, Bm, SaveError> for Strict {
+    fn handle(_t: Self, now: u64, mut s: Bank, move e: kvasir.actor.Event<Bm, SaveError>, c: kvasir.actor.Context<Bank, Bm, SaveError>) -> Result<kvasir.actor.Next, SaveError> { provide { kvasir.actor.RehearsalClock(now), NoStore } { bank(mut s, move e, c) } }
+    fn decide(_t: Self, _s: Bank, _f: SaveError, _p: kvasir.actor.Past) -> kvasir.actor.Directive { .Stop }
+    fn renew(_t: Self, move s: Bank) -> Bank { again(move s) }
+    fn finish(_t: Self, move _s: Bank, _x: kvasir.actor.Exit<SaveError>) -> Result<(), SaveError> { .Ok(()) }
+    fn discard(_t: Self, move _m: Bm) {}
+}
+
+test "saved: damaged data is noticed before the first message" {
+    // `Fail` arrives as the first message, so this is how it ends if all is well.
+    assert trouble_with(shelf_of("anna", 1, false, [paid(1), paid(2)])) == (.Some(SaveError.TooManyTimers), true)
+    assert trouble_with(shelf_of("anna", 1, false, [paid(1), "{\"Lent\":{\"cents\":5}}"])) == (.Some(SaveError.Unreadable { number: 2 }), true)
+    assert trouble_with(shelf_of("anna", 7, true, ["no", paid(2)])) == (.Some(SaveError.Unreadable { number: 7 }), true)
+    // The beginning is missing.
+    assert trouble_with(shelf_of("anna", 2, false, [paid(1)])) == (.Some(SaveError.Gap { number: 2 }), true)
+    let hole = shelf_of("anna", 1, false, [paid(1), paid(2), paid(3), paid(4)])
+    assert hole.apply([.Drop { name: "anna", first: 2, last: 3 }])
+    assert trouble_with(hole) == (.Some(SaveError.Gap { number: 4 }), true)
+    // A whole state that is not the first record.
+    let odd = shelf_of("anna", 1, false, [paid(1)])
+    assert odd.apply([.Put { name: "anna", record: Record { number: 2, whole: true, body: "{\"cents\":1}" } }])
+    assert trouble_with(odd) == (.Some(SaveError.Gap { number: 2 }), true)
+}
+
+test "saved: a store of somebody else" {
+    for old in [shelf_of("", 1, true, ["{\"kvasir\":2}"]), shelf_of("", 1, true, ["hello"]), shelf_of("", 1, true, ["{\"kvasir\":1}", "x"])] {
+        // The journal ends, and has not changed anything.
+        assert trouble_with(old) == (.Some(SaveError.Store(.Foreign)), false) || trouble_with(old) == (.Some(SaveError.NoJournal), false)
+    }
+}
+
+/// A later version of `Purse` and `Ev`.
+@derive(Eq, Hash, Show, std.Json) struct Purse2 { cents: u64, notes: Vec<str> = [] }
+@derive(Eq, Hash, Show, std.Json) enum Ev2 { Paid { cents: u64, note: Option<str> }, Closed }
+impl Remembers<Ev2> for Purse2 {
+    fn apply(mut p: Self, move e: Ev2) { match move e { .Paid { cents, note } => { p.cents += cents; if note is .Some(n) { p.notes.push(n.clone()) } }, .Closed => p.cents = 0 } }
+}
+test "saved: a later version reads what an earlier one has written" {
+    let s: Saved<Purse2, Ev2, u64, Bm> = Saved.new(KEY, "anna", nobody(), Purse2 { cents: 0 })
+    s.recover(shelf_of("anna", 4, true, ["{\"cents\":7}", paid(5)]).read("anna", 0, 9))
+    assert s.trouble is .None && s.state == Purse2 { cents: 12, notes: [] }
+}
+fn nobody() -> kvasir.actor.Ref<Call<Bm>> { let t = town(); let b = t.book; t.r.close(); b }
+
+test "saved: names and sizes" {
+    let t = town()
+    let bad = t.open("")
+    let long = t.open("x".repeat(1001))
+    let good = t.open("x".repeat(1000))
+    t.r.settle()
+    t.r.advance(std.time.seconds(1))
+    let (x, _) = t.has(good)
+    // They have tried in vain.
+    assert t.r.restarts() == 40 && t.has(bad) == (.None, .None) && t.has(long) == (.None, .None) && x == .Some(0)
+    t.r.close()
+    assert !is_name("a\u{0}b") && is_name("a/ü")
+}
+
+test "saved: the journal begins again, and nobody notices who has nothing at stake" {
+    let t = town()
+    let a = t.open("anna")
+    t.pay(a, 5)
+    t.r.settle()
+    assert t.r.me().tell(t.whole, Bm.Fail).is_ok()
+    t.r.settle()
+    t.pay(a, 6)
+    t.r.advance(std.time.seconds(1))
+    assert t.heard() == [5, 11] && t.r.restarts() == 1
+    t.r.close()
+}

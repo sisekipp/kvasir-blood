@@ -1,4 +1,4 @@
 Workspace {
-    members: ["actor", "stream", "testkit", "bench", "examples"]
+    members: ["actor", "stream", "persist", "testkit", "bench", "examples"]
     toolchain: "0.0.26"
 }
