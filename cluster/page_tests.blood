@@ -1,0 +1,102 @@
+/// The plan for the slots, and pages and letters from strangers.
+namespace kvasir.cluster
+
+fn some_page(mut t: std.Tape) -> Page {
+    let p = Page { number: 1, cluster: 7, lease: 15000, seats: [Seat { number: 1, name: "n0" }], seats_given: 1 }
+    for i in 0..t.pick(12) { p.members.push(Member { name: "n$i", run: 100 + i, owns: t.pick(8) != 0, leaves: t.pick(8) == 0, can_vote: true, disk: 50 + i }) }
+    for _ in 0..1 + t.pick(300) { p.slots.push(Slot {}) }
+    p
+}
+fn counts(p: Page) -> (u64, u64) {
+    let least = std.u64.MAX
+    let most: u64 = 0
+    for m in p.members { if m.owns && !m.leaves { let n = targets(p, m.run); least = std.num.min(least, n); most = std.num.max(most, n) } }
+    (least, most)
+}
+/// How many slots it has when everything has moved.
+fn targets(p: Page, run: u64) -> u64 { let n: u64 = 0; for s in p.slots { if (if s.next != 0 { s.next } else { s.owner }) == run { n += 1 } }; n }
+fn is_even(p: Page) -> bool { let (least, most) = counts(p); most == 0 || most - least <= 1 }
+
+test "page: the plan is even, stable, and moves no more than necessary" { verify.property(.{ name: "plan", trials: 500 }) { mut t =>
+    let p = some_page(mut t)
+    p.spread()
+    if !is_even(p) { return false }
+    // Everything has moved.
+    let settled = p.clone()
+    for i in 0..settled.slots.len() { let s = settled.slots[i].clone(); if s.next != 0 { settled.slots[i] = Slot { owner: s.next, term: s.term + 1 } } }
+    let again = settled.clone()
+    again.spread()
+    if again != settled { return false }
+    // Somebody joins, or somebody goes.
+    let q = settled.clone()
+    if t.pick(2) == 0 || q.members.len() == 0 {
+        q.members.push(Member { name: "new", run: 999, owns: true })
+        q.spread()
+        let moved: u64 = 0
+        for i in 0..q.slots.len() { if q.slots[i] != settled.slots[i] { moved += 1 } }
+        // Only the new one gets any, and as many as its share.
+        if !is_even(q) || moved != targets(q, 999) { return false }
+        true
+    } else {
+        let gone = q.members[t.pick(q.members.len())].clone()
+        let had = q.owned(gone.run)
+        let rest: Vec<Member> = []
+        for m in q.members { if m.run != gone.run { rest.push(m.clone()) } }
+        q.members = move rest
+        for i in 0..q.slots.len() { if q.slots[i].owner == gone.run { q.slots[i].owner = 0 } }
+        q.spread()
+        let moved: u64 = 0
+        for i in 0..q.slots.len() { if q.slots[i] != settled.slots[i] { moved += 1 }; if q.slots[i].owner != settled.slots[i].owner && q.slots[i].owner != 0 && q.slots[i].term <= settled.slots[i].term { return false } }
+        is_even(q) && moved == had
+    }
+} }
+
+/// A letter that is nearly right.
+fn some_letter(mut t: std.Tape, p: Page) -> Letter {
+    let who: Option<Member> = if t.pick(8) == 0 { .None } else { .Some(Member { name: ["n0", "n1", "n2", "x", ""][t.pick(5)].clone(), run: t.pick(4), start: t.pick(4), disk: t.pick(4), can_vote: t.pick(2) == 0, owns: t.pick(2) == 0, leaves: t.pick(4) == 0 }) }
+    let held: Vec<Held> = []
+    for _ in 0..t.pick(4) { held.push(Held { slot: t.pick(40), term: t.pick(5) }) }
+    let q = p.clone()
+    q.number = t.pick(60)
+    if t.pick(3) == 0 { q.cluster = t.pick(3) }
+    if t.pick(4) == 0 && q.slots.len() > 0 { let _ = try q.slots.pop() }
+    if t.pick(4) == 0 { q.members.push(Member { name: "n1", run: t.pick(3) }) }
+    if t.pick(4) == 0 && q.seats.len() > 0 { q.seats[0] = Seat { number: t.pick(9), name: "n1", disk: t.pick(5) } }
+    let what: Letter_What = match t.pick(5) {
+        0 => .Hello(Hello { founders: ["n0", "n1", "n2"], slots: 16, lease: 15000, disk: t.pick(4), seen: [t.pick(3), t.pick(3), t.pick(3)] }),
+        1 => .Ballot([t.pick(256).to_u8(), t.pick(256).to_u8(), t.pick(256).to_u8()]),
+        2 => .Asking(Asking { who, count: t.pick(5), page: t.pick(50), slots: [16u64, 17][t.pick(2)], given: held.clone(), higher: held.clone(), via: ["", "n1", "x"][t.pick(3)].clone() }),
+        3 => .Answer(Answer { to: ["n0", "n1", "x"][t.pick(3)].clone(), run: t.pick(4), count: t.pick(5), verdict: Verdict.from_i32(t.pick(6).to_i32()), leader: ["", "n1", "x"][t.pick(3)].clone(), page: .Some(q) }),
+        _ => .Page(q),
+    }
+    Letter { cluster: [0u64, p.cluster, 5][t.pick(3)], what: .Some(move what) }
+}
+fn chatter(mut t: std.Tape) {
+    let l = land(["n0", "n1", "n2"], 3, 16, t.pick(1000))
+    l.start_all()
+    l.pass(t.pick(12) * SEC)
+    let .Some(x) = l.dens[0].council else { return }
+    let c = x.clone()
+    for _ in 0..12u64 {
+        let now = l.clock(0) + t.pick(20) * SEC
+        let m = some_letter(mut t, c.page())
+        let bytes = m.encode()
+        if t.pick(4) == 0 && bytes.len() > 0 { let at = t.pick(bytes.len()); bytes[at] = t.pick(256).to_u8() }
+        c.hear(["n0", "n1", "n2", "x"][t.pick(4)], bytes.view_of(), now)
+        let _ = c.work(now)
+        c.tick(now)
+        let w = c.work(now)
+        if w.note is .Some(n) { let _ = Council.new(l.dens[0].rules, .Some(n.clone()), 5, now) }
+    }
+    assert c.page().is_fine() || c.page().number == 0
+}
+test "page: letters from anybody do no harm" (seed: u64, mut tape: std.Tape) { if seed < 1 { assert tape.pick(1) == 0 }; chatter(mut tape) }
+test "page: letters from anybody, many times" { for seed in 0..1500u64 { let t = std.tape.fresh(seed); chatter(mut t) } }
+test "page: a notebook with arbitrary bytes does not vote" (seed: u64, mut tape: std.Tape) {
+    let b: Vec<u8> = []
+    for _ in 0..tape.pick(60) { b.push(tape.pick(256).to_u8()) }
+    let c = Council.new(rules("n0", ["n0"], 16), .Some(b), seed, 1)
+    let _ = c.work(1)
+    c.tick(2)
+    let _ = c.work(2)
+}

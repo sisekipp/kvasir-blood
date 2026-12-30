@@ -49,7 +49,7 @@ pub fn Ballot.added(seat: u64, seed: u64) -> Ballot { start(seat, pact.MemorySto
 
 fn start(seat: u64, move store: pact.MemoryStorage, voters: pact.pb.ConfState, seed: u64) -> Ballot {
     let applied = pact.Storage.first_index(store) - 1
-    let config = pact.Config { id: seat, election_tick: PATIENCE, heartbeat_tick: 1, applied, max_size_per_msg: LONGEST, max_inflight_msgs: 16, check_quorum: true, pre_vote: true, step_down_on_removal: true, disable_proposal_forwarding: true, seed }
+    let config = pact.Config { id: seat, election_tick: PATIENCE, heartbeat_tick: 1, applied, max_size_per_msg: LONGEST, max_inflight_msgs: 16, check_quorum: true, pre_vote: true, disable_proposal_forwarding: true, seed }
     // It only refuses settings that make no sense.
     loop { match try pact.RawNode.new(config, store.clone()) { .Ok(node) => {
         let b = Ballot { node: move node, voters: voters.clone() }
@@ -122,20 +122,29 @@ pub fn Ballot.term(b: Ballot) -> u64 { b.node.raft.term }
 /// Everything up to this place was applied. See `propose`.
 pub fn Ballot.applied(b: Ballot) -> u64 { b.node.raft.raft_log.applied }
 
+/// Whether its vote counts, as far as it knows.
+fn Ballot.is_voter(b: Ballot) -> bool { b.voters.voters.contains(b.seat()) }
+
 /// Call it at regular intervals.
-pub fn Ballot.tick(mut b: Ballot) { b.node.tick() }
+pub fn Ballot.tick(mut b: Ballot) {
+    b.node.tick()
+    // It leads although it was replaced. It must not just stop, because the others may not know yet that the
+    // replacement is complete. So it goes on until one of them has everything and takes over.
+    if b.leads() && !b.is_voter() { b.hand_over() }
+}
 
 /// Proposes a page. It holds as soon as `work` says that the page has turned. The answer is the place in
 /// the log: when `applied` has reached it and the page is another one, then somebody else was faster.
-/// `None` if this one does not lead.
+/// `None` if this one does not lead, or if somebody is being replaced: then nobody may have more in its log
+/// than those who vote afterwards.
 pub fn Ballot.propose(mut b: Ballot, move page: Vec<u8>) -> Option<u64> {
-    if !b.leads() { return .None }
+    if !b.leads() || b.is_between() || !b.is_voter() { return .None }
     if (try b.node.propose(.Some(move page))).is_err() { return .None }
     .Some(b.node.raft.raft_log.last_index())
 }
 /// Proposes a page and that one voter takes the place of another one. Both hold at the same time.
 pub fn Ballot.replace(mut b: Ballot, old: u64, new: u64, move page: Vec<u8>) -> Option<u64> {
-    if !b.leads() || b.is_between() { return .None }
+    if !b.leads() || !b.is_voter() { return .None }
     let change = pact.pb.ConfChangeV2 {
         changes: [pact.pb.ConfChangeSingle { kind: .Some(.ConfChangeRemoveNode), node_id: .Some(old) }, pact.pb.ConfChangeSingle { kind: .Some(.ConfChangeAddNode), node_id: .Some(new) }]
         context: .Some(move page)
@@ -159,8 +168,16 @@ pub fn Ballot.ask(mut b: Ballot) -> Option<u64> {
     .Some(b.asked)
 }
 
-/// Makes another voter the leader, for one that leaves.
-pub fn Ballot.hand_over(mut b: Ballot, to: u64) { if b.leads() && b.voters.voters.contains(to) { b.node.transfer_leader(to) } }
+/// Makes another voter the leader, for one that leaves: the one that has been heard of and has the most.
+pub fn Ballot.hand_over(mut b: Ballot) {
+    let all = b.node.raft.trk.progress
+    let best: Option<(u64, u64)> = .None
+    for i in 0..all.ids.len() {
+        if all.ids[i] == b.seat() || !all.vals[i].recent_active || !b.voters.voters.contains(all.ids[i]) { continue }
+        if best is .None || best is .Some((_, most)) && all.vals[i].matched > most { best = .Some((all.ids[i], all.vals[i].matched)) }
+    }
+    if best is .Some((to, _)) { b.node.transfer_leader(to) }
+}
 
 pub enum Heard {
     Fine

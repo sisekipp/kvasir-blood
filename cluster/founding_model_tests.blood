@@ -1,0 +1,120 @@
+/// Founding as a model: three founders that greet each other, start again, and lose their disks, while
+/// letters are late or lost. There is never a second cluster, whatever is forgotten.
+namespace kvasir.cluster
+
+/// A founder. Its disk has a number that grows when it gets a new one. `set` is the cluster to which it
+/// belongs: the disks of all three when that was founded.
+@derive(Copy, Eq, Hash, Show) struct Father { disk: u8 = 1, set: [u8; 3] = [0, 0, 0], seen: [u8; 3] = [0, 0, 0], said: [[u8; 3]; 3] = [[0, 0, 0], [0, 0, 0], [0, 0, 0]] }
+/// On its way: the disk of the sender and what it has seen, or the cluster that it belongs to.
+@derive(Copy, Eq, Hash, Show) struct Greeting3 { disk: u8 = 0, seen: [u8; 3] = [0, 0, 0], set: [u8; 3] = [0, 0, 0] }
+@derive(Copy, Eq, Hash, Show) struct Birth {
+    all: [Father; 3] = [Father {}, Father {}, Father {}],
+    way: [[Greeting3; 3]; 3] = [[Greeting3 {}, Greeting3 {}, Greeting3 {}], [Greeting3 {}, Greeting3 {}, Greeting3 {}], [Greeting3 {}, Greeting3 {}, Greeting3 {}]],
+    lost: u8 = 0,
+    /// The first cluster that ever had a majority, and whether there was another one.
+    first: [u8; 3] = [0, 0, 0], second: bool = false,
+}
+@derive(Copy, Eq, Hash, Show) enum BirthDeed { Greet(u8, u8), Hear(u8, u8), Lose(u8), Restart(u8) }
+@derive(Copy, Eq) enum BirthSin { None, Majority, NoReports, NewDisk }
+@derive(Copy) struct BirthRules { losses: u8 = 2, restarts: bool = false, sin: BirthSin = BirthSin.None }
+
+/// Whether this founder may begin now.
+fn is_agreed(m: BirthRules, f: Father, me: u64) -> bool {
+    let n: u8 = 0
+    if m.sin != .Majority && whole(f.seen) == [0, 0, 0] { return false }
+    for k: u64 in 0..3 {
+        let ok = f.seen[k] != 0 && (k == me || m.sin == .NoReports || m.sin == .Majority || f.said[k] == f.seen)
+        if ok { n += 1 }
+    }
+    n >= if m.sin == .Majority { 2 } else { 3 }
+}
+fn began(m: BirthRules, w: Birth) -> Birth {
+    let v = w
+    for i: u64 in 0..3 {
+        let f = v.all[i]
+        if f.set == [0, 0, 0] && is_agreed(m, f, i) { f.set = f.seen; f.seen = [0, 0, 0]; f.said = [[0, 0, 0], [0, 0, 0], [0, 0, 0]]; v.all[i] = f; for k: u64 in 0..3 { v.way[k][i] = Greeting3 {} } }
+    }
+    for i: u64 in 0..3 { for k in 0..i { let s = v.all[i].set; if s != [0, 0, 0] && s == v.all[k].set { if v.first == [0, 0, 0] { v.first = s } else if v.first != s { v.second = true } } } }
+    v
+}
+/// Only somebody who has seen all three can make a difference with it.
+fn whole(s: [u8; 3]) -> [u8; 3] { if s[0] == 0 || s[1] == 0 || s[2] == 0 { [0, 0, 0] } else { s } }
+/// The links of this founder begin anew, and what was on its way is gone.
+fn cut_off(w: Birth, i: u64) -> Birth { let v = w; for k: u64 in 0..3 { v.way[i][k] = Greeting3 {}; v.way[k][i] = Greeting3 {} }; v }
+
+impl verify.Named<BirthDeed> for BirthRules { fn action_name(_m: Self, a: BirthDeed) -> str { "$a" } }
+impl verify.Model<Birth, BirthDeed> for BirthRules {
+    fn init(_m: Self, mut out: Vec<Birth>) { let w = Birth {}; for i: u64 in 0..3 { w.all[i].seen[i] = 1 }; out.push(w) }
+    fn actions(m: Self, w: Birth, mut out: Vec<BirthDeed>) {
+        for i: u8 in 0..3 {
+            for k: u8 in 0..3 { for a in [BirthDeed.Greet(i, k), .Hear(i, k)] { if verify.Model.step(m, w, a) is .Some(_) { out.push(a) } } }
+            for a in [BirthDeed.Lose(i), .Restart(i)] { if verify.Model.step(m, w, a) is .Some(_) { out.push(a) } }
+        }
+    }
+    fn step(m: Self, w: Birth, a: BirthDeed) -> Option<Birth> {
+        match a {
+            // A later greeting may overtake nobody, but the one before may get lost.
+            .Greet(a, b) => {
+                let (i, k) = (a.to_u64(), b.to_u64())
+                if i == k { return .None }
+                let f = w.all[i]
+                // Nobody listens who has begun already.
+                if w.all[k].set != [0, 0, 0] { return .None }
+                let v = w
+                v.way[i][k] = if f.set != [0, 0, 0] { Greeting3 { disk: 9, set: f.set } } else { Greeting3 { disk: f.disk, seen: whole(f.seen) } }
+                if v == w { .None } else { .Some(v) }
+            }
+            .Hear(a, b) => {
+                let (i, k) = (a.to_u64(), b.to_u64())
+                let g = w.way[i][k]
+                if g.disk == 0 { return .None }
+                let v = w
+                v.way[i][k] = Greeting3 {}
+                let f = v.all[k]
+                if f.set == [0, 0, 0] {
+                    if g.set != [0, 0, 0] {
+                        // It belongs to this one, if that knows its disk. Otherwise the majority has to accept it anew.
+                        if g.set[k] == f.disk || m.sin == .NewDisk { f.set = g.set; f.seen = [0, 0, 0]; f.said = [[0, 0, 0], [0, 0, 0], [0, 0, 0]]; for x: u64 in 0..3 { v.way[x][k] = Greeting3 {} } }
+                    } else { f.seen[i] = g.disk; f.said[i] = g.seen }
+                }
+                v.all[k] = f
+                .Some(began(m, v))
+            }
+            .Lose(a) => {
+                let i = a.to_u64()
+                // With one loss it does not matter whose disk it is, so it is always the same.
+                if w.lost == m.losses || (m.losses == 1 && i != 2) { return .None }
+                let v = cut_off(w, i)
+                let f = Father { disk: w.all[i].disk + 1 }
+                f.seen[i] = f.disk
+                v.all[i] = f
+                .Some(Birth { lost: w.lost + 1, ..v })
+            }
+            .Restart(a) => {
+                let i = a.to_u64()
+                if !m.restarts { return .None }
+                let v = cut_off(w, i)
+                let f = Father { disk: w.all[i].disk, set: w.all[i].set }
+                if f.set == [0, 0, 0] { f.seen[i] = f.disk }
+                v.all[i] = f
+                if v == w { .None } else { .Some(v) }
+            }
+        }
+    }
+    fn check(_m: Self, w: Birth, mut broken: Vec<verify.FailureId>) { if w.second { broken.push(verify.FailureId.invariant("founding", .Custom("two_clusters"))) }
+        // Whoever has lost its disk has forgotten what it has promised under its number.
+        for i: u64 in 0..3 { if w.all[i].set != [0, 0, 0] && w.all[i].set[i] != w.all[i].disk { broken.push(verify.FailureId.invariant("founding", .Custom("votes_again"))) } }
+    }
+}
+fn birth_spec(m: BirthRules) -> verify.Spec<BirthRules, Birth, BirthDeed, verify.Exact<BirthRules, Birth>> { verify.spec<BirthRules, Birth, BirthDeed>(m) }
+@timeout(ms: 110000) test "founding model: never two clusters" {
+    let s = birth_spec(BirthRules { losses: 1 })
+    let space = s.explore(.{ name: "founding", max_states: .Some(1_500_000) })
+    if space.states_len() < 100000 { std.test.fail_msg("${space.states_len()} states") }
+}
+fn birth_slip(name: str, m: BirthRules) -> verify.BreakVerdict { verify.breaks(name, birth_spec(m).try_explore(.{ name: "slip", max_states: .Some(1_500_000) }).verdict, .{}) }
+@timeout(ms: 110000) test "founding model: planted mistakes" { verify.assert_all_break([
+    birth_slip("a majority is enough", BirthRules { sin: .Majority }),
+    birth_slip("nobody asks what the others have seen", BirthRules { sin: .NoReports }),
+    birth_slip("a new disk is taken for the old one", BirthRules { sin: .NewDisk }),
+]) }

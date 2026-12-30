@@ -1,0 +1,83 @@
+/// The lease of one node as a model, while somebody else shall get its slots and the leader changes. Time
+/// is counted, and the clock of the node may be slower. It is checked completely.
+namespace kvasir.cluster
+
+@derive(Copy, Eq, Hash, Show) struct Lease {
+    /// The node: whether its actors work, whether it stands still, how old its lease is by its own count.
+    /// `waits`: it is on the page, but has not had a lease yet.
+    open: bool = true, waits: bool = false, frozen: bool = false, own: u8 = 0, slow: bool = false, ask_slow: bool = false,
+    /// A question for a longer lease: 0 nothing, 1 on its way, 2 at a leader, 3 answered. Its age by the count of the node, and who has it.
+    ask: u8 = 0, age: u8 = 0, at_old: bool = false,
+    /// A leader that does not know that there is a new one, and how many changes there were.
+    old: bool = false, changes: u8 = 0,
+    /// How old the lease is for the present leader. It has proposed that somebody else gets the slots.
+    quiet: u8 = 0, taking: bool = false,
+    /// The slots were given to somebody else, and that one has begun.
+    given: bool = false, fault: bool = false,
+}
+@derive(Copy, Eq, Hash, Show) enum LeaseDeed { Tick, SlowTick, Ask, Reach(bool), Confirm, Hear, Lose, Elect(bool), StepDown, Propose, Agree, Work, Freeze, Wake }
+@derive(Copy, Eq) enum LeaseSin { None, NoMajority, NoWait, FromAnswer, WorksOn, Revives, Unread }
+@derive(Copy) struct LeaseRules { freezes: bool = false, changes: u8 = 2, sin: LeaseSin = LeaseSin.None }
+/// The node stops after two thirds, and the leader takes its slots at the end.
+const STOPS: u8 = 4
+const ENDS: u8 = 6
+
+impl verify.Named<LeaseDeed> for LeaseRules { fn action_name(_m: Self, a: LeaseDeed) -> str { "$a" } }
+impl verify.Model<Lease, LeaseDeed> for LeaseRules {
+    fn init(_m: Self, mut out: Vec<Lease>) { out.push(Lease {}); out.push(Lease { open: false, waits: true }) }
+    fn actions(m: Self, w: Lease, mut out: Vec<LeaseDeed>) {
+        for a in [LeaseDeed.Tick, .SlowTick, .Ask, .Reach(false), .Reach(true), .Confirm, .Hear, .Lose, .Elect(false), .Elect(true), .StepDown, .Propose, .Agree, .Work, .Freeze, .Wake] { if verify.Model.step(m, w, a) is .Some(_) { out.push(a) } }
+    }
+    fn step(m: Self, w: Lease, a: LeaseDeed) -> Option<Lease> {
+        match a {
+            // Everybody counts. The node stops its actors in time, unless it stands still.
+            .Tick => .Some(in_time(m, Lease { own: std.num.min(w.own + 1, ENDS), age: if w.ask == 0 { 0 } else { std.num.min(w.age + 1, ENDS) }, quiet: std.num.min(w.quiet + 1, ENDS), ..w })),
+            // The clock of the node loses a step, but not more than one of six.
+            .SlowTick => { if w.slow { return .None }; .Some(Lease { slow: true, ask_slow: true, quiet: std.num.min(w.quiet + 1, ENDS), ..w }) }
+            .Ask => { if w.frozen || w.ask != 0 || !(w.open || w.waits) { return .None }; .Some(Lease { ask: 1, age: 0, ask_slow: false, at_old: false, ..w }) }
+            .Reach(old) => { if w.ask != 1 || (old && !w.old) { return .None }; .Some(Lease { ask: 2, at_old: old, ..w }) }
+            .Confirm => {
+                if w.ask != 2 { return .None }
+                // A majority says to a leader that it is still the one. Nobody says that to an old one.
+                if w.at_old { if !w.old || m.sin != .NoMajority { return .None }; return .Some(Lease { ask: 3, at_old: false, ..w }) }
+                // What has ended stays ended, because it may be on its way to somebody else already.
+                if w.given || (w.quiet >= ENDS && m.sin != .Revives) { return .Some(Lease { ask: 0, age: 0, ..w }) }
+                .Some(Lease { ask: 3, quiet: 0, ..w })
+            }
+            // The lease counts from the question, and not from the answer.
+            .Hear => { if w.frozen || w.ask != 3 { return .None }; .Some(in_time(m, Lease { ask: 0, age: 0, open: w.open || w.waits, waits: false, own: if w.waits { if m.sin == .FromAnswer { 0 } else { w.age } } else if !w.open { w.own } else if m.sin == .FromAnswer { 0 } else { std.num.min(w.own, w.age) }, slow: w.ask_slow, ..w })) }
+            .Lose => { if w.ask == 0 { return .None }; .Some(Lease { ask: 0, age: 0, at_old: false, ..w }) }
+            // Whoever is new knows nothing about the leases, so it waits for a whole one. What the old one
+            // has proposed either holds, and the new one has read it before it answers, or it is gone.
+            .Elect(kept) => {
+                if w.changes == m.changes || (kept && !w.taking) { return .None }
+                .Some(Lease { old: true, changes: w.changes + 1, at_old: w.ask == 2, quiet: if m.sin == .NoWait { ENDS } else { 0 }, taking: kept && m.sin == .Unread, given: w.given || (kept && m.sin != .Unread), ..w })
+            }
+            .StepDown => { if !w.old { return .None }; let its = w.ask == 2 && w.at_old; .Some(Lease { old: false, ask: if its { 0 } else { w.ask }, age: if its { 0 } else { w.age }, at_old: false, ..w }) }
+            .Propose => { if w.given || w.taking || w.quiet < ENDS { return .None }; .Some(Lease { taking: true, ..w }) }
+            .Agree => { if !w.taking { return .None }; .Some(Lease { taking: false, given: true, ..w }) }
+            .Work => { if !w.given || !w.open || w.frozen || w.fault { return .None }; .Some(Lease { fault: true, ..w }) }
+            .Freeze => { if !m.freezes || w.frozen || !w.open { return .None }; .Some(Lease { frozen: true, ..w }) }
+            .Wake => { if !w.frozen { return .None }; .Some(Lease { frozen: false, ..w }) }
+        }
+    }
+    fn check(_m: Self, w: Lease, mut broken: Vec<verify.FailureId>) { if w.fault { broken.push(verify.FailureId.invariant("lease", .Custom("two_at_once"))) } }
+}
+fn in_time(m: LeaseRules, w: Lease) -> Lease { if !w.frozen && w.open && w.own >= STOPS && m.sin != .WorksOn { Lease { open: false, ..w } } else { w } }
+fn lease_spec(m: LeaseRules) -> verify.Spec<LeaseRules, Lease, LeaseDeed, verify.Exact<LeaseRules, Lease>> { verify.spec<LeaseRules, Lease, LeaseDeed>(m) }
+
+@timeout(ms: 60000) test "lease model: nobody else begins before the node has stopped" {
+    let s = lease_spec(LeaseRules {})
+    let space = s.explore(.{ name: "lease", max_states: .Some(1_500_000) })
+    if space.states_len() < 5000 { std.test.fail_msg("${space.states_len()} states") }
+}
+fn lease_slip(name: str, m: LeaseRules) -> verify.BreakVerdict { verify.breaks(name, lease_spec(m).try_explore(.{ name: "slip", max_states: .Some(1_500_000) }).verdict, .{}) }
+@timeout(ms: 60000) test "lease model: planted mistakes" { verify.assert_all_break([
+    lease_slip("a leader answers without asking the majority", LeaseRules { sin: .NoMajority }),
+    lease_slip("a new leader does not wait", LeaseRules { sin: .NoWait }),
+    lease_slip("the lease counts from the answer", LeaseRules { sin: .FromAnswer }),
+    lease_slip("goes on without a lease", LeaseRules { sin: .WorksOn }),
+    lease_slip("a lease that has ended is extended", LeaseRules { sin: .Revives }),
+    lease_slip("a new leader answers before it knows the latest page", LeaseRules { sin: .Unread }),
+    lease_slip("frozen, without a store", LeaseRules { freezes: true }),
+]) }

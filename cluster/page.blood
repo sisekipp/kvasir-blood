@@ -11,11 +11,12 @@ const MOST_MEMBERS: u64 = 256
 /// The member with this start.
 pub fn Page.member(p: Page, run: u64) -> Option<Member> { for m in p.members { if m.run == run { return .Some(m.clone()) } }; .None }
 pub fn Page.named(p: Page, name: str) -> Option<Member> { for m in p.members { if m.name == name { return .Some(m.clone()) } }; .None }
-/// The number of the voter with this name, for letters. The one that was replaced last counts as well.
-fn Page.seat_of(p: Page, name: str) -> Option<u64> {
-    for s in p.seats { if s.name == name { return .Some(s.number) } }
-    for s in p.before { if s.name == name { return .Some(s.number) } }
-    .None
+/// The numbers of the voters with this name, for letters. The one that was replaced last counts as well.
+fn Page.seats_of(p: Page, name: str) -> Vec<u64> {
+    let all: Vec<u64> = []
+    for s in p.seats { if s.name == name { all.push(s.number) } }
+    for s in p.before { if s.name == name { all.push(s.number) } }
+    all
 }
 fn Page.name_of(p: Page, seat: u64) -> Option<str> {
     for s in p.seats { if s.number == seat { return .Some(s.name.clone()) } }

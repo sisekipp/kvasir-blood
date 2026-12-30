@@ -285,11 +285,12 @@ pub fn Council.hear(mut c: Council, from: str, bytes: [u8], now: u64) {
     }
 }
 fn Council.hear_ballot(mut c: Council, from: str, b: [u8]) {
-    let .Some(seat) = c.page.seat_of(from) else { return }
     let one = c.take_ballot()
     let .Some(x) = move one else { return }
     let y = move x
-    match y.hear(seat, b) { .Forgotten => c.mute(.Forgotten), _ => c.ballot = .Some(move y) }
+    // One name can stand for two numbers, if a node got a new disk.
+    for seat in c.page.seats_of(from) { match y.hear(seat, b) { .Nonsense => {}, .Fine => break, .Forgotten => { c.mute(.Forgotten); return } } }
+    c.ballot = .Some(move y)
 }
 fn Council.hear_page(mut c: Council, from: str, p: Page, now: u64) {
     if !p.is_fine() || (p.cluster == c.page.cluster && p.number <= c.page.number) { return }
@@ -475,7 +476,8 @@ fn Council.draft(c: Council, h: Chair, now: u64, can_replace: bool) -> (Page, Op
 }
 /// A place among the voters whose owner is away, and somebody who can take it. If that is the same node with
 /// a new disk, then the old one is gone for sure, and nobody has to be patient.
-fn vacant(p: Page, patient: bool) -> Option<(u64, Member)> {
+fn vacant(p: Page, patient: bool) -> Option<(u64, Member)> { match vacant_for(p, true) { .Some(x) => .Some(x), .None => if patient { .None } else { vacant_for(p, false) } } }
+fn vacant_for(p: Page, same: bool) -> Option<(u64, Member)> {
     for s in p.seats {
         let is_there = false
         for m in p.members { if m.name == s.name && m.disk == s.disk && m.can_vote && !m.leaves { is_there = true } }
@@ -484,7 +486,7 @@ fn vacant(p: Page, patient: bool) -> Option<(u64, Member)> {
         for m in p.members {
             let votes = false
             for x in p.seats { if x.name == m.name && x.disk == m.disk { votes = true } }
-            if m.can_vote && !m.leaves && !votes && (!patient || m.name == s.name) && (best is .None || m.name == s.name) { best = .Some(m.clone()) }
+            if m.can_vote && !m.leaves && !votes && (!same || m.name == s.name) && best is .None { best = .Some(m.clone()) }
         }
         if best is .Some(m) { return .Some((s.number, m.clone())) }
     }
@@ -527,7 +529,7 @@ fn Council.turn_once(mut c: Council, now: u64) -> bool {
                 } else { h.wishes = [] }
             }
             // Somebody who has left should not go on leading.
-            if c.leaves && c.until == 0 { for s in c.page.seats { if s.name != c.rules.me && c.page.named(s.name) is .Some(_) { b.hand_over(s.number); break } } }
+            if c.leaves && c.until == 0 { b.hand_over() }
             c.chair = .Some(move h)
         }
         let out = b.work()
