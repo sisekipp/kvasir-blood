@@ -96,10 +96,10 @@ pub fn Seat.upcoming<A, M: std.Show, F: std.Show>(s: Seat<A, M, F>) -> str {
     }
     if s.ended.len() > 0 { let x = s.ended[s.ended.len() - 1]; return "ChildEnded(${x.0}, ${x.1})" }
     if s.watches.gone.len() > 0 { return "WatchedEnded(${s.watches.gone[s.watches.gone.len() - 1]})" }
-    if s.asks is .Some(k) { if k.missed.len() > 0 { return "Unanswered" }; if k.rung.len() > 0 && !(k.yields && s.mail.len() > 0) { return "Timer(${k.rung[0]})" } }
+    if s.asks is .Some(k) { if k.missed.len() > 0 { return "Unanswered" }; if k.rung.len() > 0 && !(k.yields && if s.mood.todo == 3 { k.told.len() > 0 } else { s.mail.len() > 0 }) { return "Timer(${k.rung[0]})" } }
     if s.mail.len() == 0 { return "nothing" }
-    if s.asks is .Some(k) { if k.told.len() > 0 { if k.told[0].1 == 0 { return "Answered(${s.mail[0]})" } } }
-    "${s.mail[0]}"
+    if s.asks is .Some(k) { if s.mood.todo == 3 && k.told.len() > 0 { return "Answered(${s.mail[k.told[0].1]})" }; if k.told.len() > 0 { if k.told[0].1 == 0 { return "Answered(${s.mail[0]})" } } }
+    if s.mood.todo == 3 { "nothing" } else { "${s.mail[0]}" }
 }
 
 /// Looks at the actors between two turns.
@@ -122,7 +122,7 @@ priv fn seat_of<A: std.Portable + std.Storable + std.Clone, M: std.Portable + st
         id, state: if s.state is .Some(a) { .Some(a.clone()) } else { .None }, mail, ready: ready.contains(id),
         mood: Mood {
             phase: match s.phase { .Free => 0, .Running => 1, .Stopping => 2, .Closed => 3, .Restarting => 4, .Waiting => 5 },
-            todo: match s.todo { .Nothing => 0, .Start => 1, .News => 2 },
+            todo: match s.todo { .Nothing => 0, .Start => 1, .News => 2, .Held => 3 },
         },
         shutdown: s.shutdown, parent: s.parent, kids: [], ended: [], watches: Watches { by: [], of: [], gone: [] }, asks: .None, trouble: .None,
     }

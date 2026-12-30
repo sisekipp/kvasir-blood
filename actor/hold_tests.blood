@@ -1,0 +1,249 @@
+/// `Next.Await`: messages wait until a question has an outcome. Every scenario of the requirement
+/// "Messages can wait for an outcome", and the same with real threads.
+namespace kvasir.actor
+
+/// Numbers from 1 to 99 are messages. A clerk writes down what it hears.
+@derive(Eq, Hash, Show) enum Hm { Say(u64), Query(u64, Reply<Hm>), Price(u64), Look { shop: Ref<Hm>, asks: u8 }, Ring(u64), Hire, Fail, Quit }
+impl Protocol<Hm> for Hm { fn wrap(move m: Self) -> Hm { move m } }
+@derive(Eq, Hash, Show) struct Hs {
+    heard: Vec<u64> = [],
+    /// Questions that a shop has not answered yet.
+    open: Vec<Reply<Hm>> = [],
+    /// Outcomes that the clerk waits for.
+    left: u8 = 0,
+    lives: u8 = 0,
+}
+const NONE: u64 = 1000
+const RANG: u64 = 2000
+const BORN: u64 = 3000
+const LOST: u64 = 4000
+
+fn clerk(mut s: Hs, move e: Event<Hm, u8>, c: Context<Hs, Hm, u8>) -> Result<Next, u8> needs { std.sys.Clock } {
+    match move e {
+        .Started => s.heard.push(BORN)
+        .Message(.Say(k)) => s.heard.push(k)
+        .Message(.Query(_, r)) => s.open.push(move r)
+        // For a shop: answer the oldest question.
+        .Message(.Price(k)) => { if s.open.len() > 0 { if (try s.open.remove(0)) is .Ok(r) { let _ = c.answer(r, Hm.Price(k)) } } }
+        .Message(.Look { shop, asks }) => {
+            for k in 0..asks { if (c.ask(shop, std.time.seconds(5), { move r: Reply<Hm> => Hm.Query(k.to_u64(), move r) })).is_ok() { s.left += 1 } }
+        }
+        .Message(.Ring(ms)) => { let _ = c.set_timer(ms, std.time.millis(ms.to_i64())) }
+        .Message(.Hire) => { let kid: Result<Ref<Hm>, SpawnRefused<Hs>> = c.spawn(Hs {}); if kid is .Ok(k) { let _ = c.tell(k, Hm.Quit) } }
+        .Message(.Fail) => return .Err(1)
+        .Message(.Quit) => return .Ok(.Stop)
+        .Answered { msg: .Price(k), .. } => { s.heard.push(100 + k); s.left -= 1 }
+        .Unanswered { .. } => { s.heard.push(NONE); s.left -= 1 }
+        .Timer { key } => { s.heard.push(RANG); if key == 25 { return .Err(2) }; if key == 40 { return .Err(1) } }
+        .ChildEnded { .. } => s.heard.push(LOST)
+        _ => {}
+    }
+    .Ok(if s.left > 0 { .Await } else { .Continue })
+}
+@derive(Copy) struct Clerks {}
+impl App<Hs, Hm, u8> for Clerks {
+    fn handle(_t: Self, now: u64, mut s: Hs, move e: Event<Hm, u8>, c: Context<Hs, Hm, u8>) -> Result<Next, u8> { provide { RehearsalClock(now) } { clerk(mut s, move e, c) } }
+    fn decide(_t: Self, _s: Hs, f: u8, _p: Past) -> Directive { if f == 2 { .Resume } else { .Restart { after: std.time.Duration { ns: 0 } } } }
+    fn renew(_t: Self, move s: Hs) -> Hs { Hs { lives: s.lives + 1 } }
+    fn finish(_t: Self, move _s: Hs, _x: Exit<u8>) -> Result<(), u8> { .Ok(()) }
+    fn discard(_t: Self, move _m: Hm) {}
+}
+
+/// A clerk and a shop. The clerk has heard `BORN`.
+fn parlour(mailbox: MailboxSize) -> (Rehearsal<Clerks, Hs, Hm, u8>, Ref<Hm>, Ref<Hm>) {
+    let r = Rehearsal.open<Clerks, Hs, Hm, u8>(Clerks {}, .{ max_actors: 5, mailbox })
+    let a: Ref<Hm> = r.start(Hs {})
+    let b: Ref<Hm> = r.start(Hs {})
+    r.settle()
+    (move r, a, b)
+}
+fn put_in(r: Rehearsal<Clerks, Hs, Hm, u8>, to: Ref<Hm>, all: Vec<Hm>) { for m in all { assert r.me().tell(to, m.clone()).is_ok() } }
+fn heard(r: Rehearsal<Clerks, Hs, Hm, u8>, who: Ref<Hm>) -> Vec<u64> { if r.picture().of(who.id()) is .Some(s) { if s.state is .Some(x) { return x.heard.clone() } }; [] }
+
+test "await: the answer comes first, then the messages in their order" {
+    let (r, a, b) = parlour(8)
+    put_in(r, a, [.Say(1), .Look { shop: b, asks: 1 }, .Say(2), .Say(3), .Say(4)])
+    r.settle()
+    assert heard(r, a) == [BORN, 1]
+    // It has messages, but nothing to do.
+    assert !r.picture().busy() && r.ready().len() == 0
+    put_in(r, b, [.Price(7)])
+    r.settle()
+    assert heard(r, a) == [BORN, 1, 107, 2, 3, 4]
+    r.close()
+}
+
+test "await: two answers come before the next message, whatever is between them" {
+    let (r, a, b) = parlour(8)
+    put_in(r, a, [.Look { shop: b, asks: 2 }, .Say(1)])
+    r.settle()
+    put_in(r, b, [.Price(7)])
+    let _ = r.turn(b.id())
+    put_in(r, a, [.Say(2)])
+    put_in(r, b, [.Price(8)])
+    let _ = r.turn(b.id())
+    put_in(r, a, [.Say(3)])
+    // Both answers are there, with messages before, between and after them.
+    let p = r.picture()
+    assert p.of(a.id()) is .Some(s) && s.mail == [Hm.Say(1), .Price(7), .Say(2), .Price(8), .Say(3)] && s.upcoming() == "Answered(${Hm.Price(7)})"
+    r.settle()
+    assert heard(r, a) == [BORN, 107, 108, 1, 2, 3]
+    r.close()
+}
+
+test "await: no answer, and then the messages" {
+    let (r, a, b) = parlour(8)
+    put_in(r, a, [.Look { shop: b, asks: 1 }, .Say(1)])
+    r.advance(std.time.millis(4999))
+    assert heard(r, a) == [BORN]
+    r.advance(std.time.millis(1))
+    assert heard(r, a) == [BORN, NONE, 1]
+    r.close()
+}
+
+test "await: a full mailbox gives messages back and accepts the answer" {
+    let (r, a, b) = parlour(2)
+    put_in(r, a, [.Look { shop: b, asks: 1 }])
+    r.settle()
+    put_in(r, a, [.Say(1), .Say(2)])
+    assert r.me().tell(a, Hm.Say(3)) is .Err(.Full { msg: .Say(3) })
+    put_in(r, b, [.Price(7)])
+    r.settle()
+    assert heard(r, a) == [BORN, 107, 1, 2]
+    r.close()
+}
+
+test "await: stopping does not wait, and the messages are discarded" {
+    let (r, a, b) = parlour(8)
+    put_in(r, a, [.Look { shop: b, asks: 1 }, .Say(1), .Say(2)])
+    r.settle()
+    assert r.me().stop(a.id()).is_ok()
+    r.settle()
+    assert r.picture().of(a.id()) is .None && r.next() is .Some(.ChildEnded { .. })
+    r.close()
+}
+
+test "await: a restarted actor does not wait" {
+    let (r, a, b) = parlour(8)
+    put_in(r, a, [.Ring(40), .Look { shop: b, asks: 1 }, .Say(1)])
+    r.advance(std.time.millis(39))
+    assert heard(r, a) == [BORN]
+    r.advance(std.time.millis(1))
+    assert r.restarts() == 1 && heard(r, a) == [BORN, 1]
+    // The answer to the old question goes back.
+    put_in(r, b, [.Price(7)])
+    r.settle()
+    assert heard(r, a) == [BORN, 1]
+    r.close()
+}
+
+test "await: timers, children and failures that are forgiven change nothing about it" {
+    let (r, a, b) = parlour(8)
+    // The timer 25 fails, and the actor goes on. It still waits.
+    put_in(r, a, [.Ring(10), .Ring(20), .Ring(25), .Hire, .Look { shop: b, asks: 1 }, .Say(1)])
+    r.advance(std.time.millis(30))
+    assert r.restarts() == 0 && heard(r, a) == [BORN, LOST, RANG, RANG, RANG]
+    put_in(r, b, [.Price(7)])
+    r.settle()
+    assert heard(r, a) == [BORN, LOST, RANG, RANG, RANG, 107, 1]
+    r.close()
+}
+
+test "await: timers and the answer take turns, and messages come last" {
+    let (r, a, b) = parlour(8)
+    put_in(r, a, [.Ring(1), .Ring(2), .Ring(3), .Look { shop: b, asks: 1 }, .Say(1), .Say(2)])
+    r.settle()
+    put_in(r, b, [.Price(7)])
+    let _ = r.turn(b.id())
+    for _ in 0..3 { let _ = r.tick() }
+    r.settle()
+    assert heard(r, a) == [BORN, RANG, 107, RANG, 1, RANG, 2]
+    r.close()
+}
+
+test "await: pictures tell whether an actor waits" {
+    let (r, a, b) = parlour(8)
+    put_in(r, a, [.Look { shop: b, asks: 1 }])
+    r.settle()
+    let one = r.picture()
+    let v = r.sys.slots.view_linear()
+    v[a.id().slot.to_u64()].with { mut s => s.todo = .News }
+    assert one != r.picture() && one.hash() != r.picture().hash()
+    r.close()
+}
+
+test "await: any order of messages, answers and time gives the same as a list" (seed: u64, mut t: std.Tape) {
+    // A clerk that waits for `asks` answers hears them in their order and then its messages.
+    for _ in 0..200 {
+        let (r, a, b) = parlour(16)
+        let asks = 1 + t.pick(3).to_u8()
+        put_in(r, a, [.Look { shop: b, asks }])
+        r.settle()
+        let (first, later, given, said) = (Vec.new<u64>(), Vec.new<u64>(), 0u8, 0u64)
+        for _ in 0..t.pick(14) {
+            match t.pick(4) {
+                0 => if given < asks { given += 1; put_in(r, b, [.Price(given.to_u64())]); first.push(100 + given.to_u64()); let _ = r.turn(b.id()) }
+                1 => { let _ = r.turn(a.id()) }
+                _ => { said += 1; put_in(r, a, [.Say(said)]); later.push(said) }
+            }
+        }
+        while given < asks { given += 1; first.push(NONE) }
+        r.advance(std.time.seconds(5))
+        let want: Vec<u64> = [BORN]
+        for x in first { want.push(x) }
+        for x in later { want.push(x) }
+        assert heard(r, a) == want
+        r.close()
+    }
+}
+
+/// Every clerk asks again and again, and others send it numbers meanwhile.
+@timeout(ms: 60000)
+test "await: with threads, no message comes between a question and its outcome" {
+    for workers in [Workers(1), Workers(4)] {
+        let (wrong, asked) = (std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64))
+        let out = provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock = std.sys.Clock.Live } { busy_counter(workers, wrong, asked) }
+        assert out is .Stopped
+        assert wrong.load(.Acquire) == 0 && asked.load(.Acquire) == 4 * 3000
+    }
+}
+/// The root is the shop. Its children look for a price 3,000 times each.
+@derive(Copy) struct Buyer { shop: Ref<Hm>, left: u64, waits: bool, last: u64, next: Ref<Hm> }
+enum Hb { Shop { open: u64 }, Buyer(Buyer) }
+fn busy_counter(workers: Workers, wrong: std.sync.Atomic<u64>, asked: std.sync.Atomic<u64>) -> Exit<u8> needs { std.tasks.Tasks, std.sys.Clock } {
+    let o = run<Hb, Hm, u8>(.Shop { open: 4 }, .{ workers, max_actors: 8, mailbox: 64 },
+        { (mut a: Hb, move e: Event<Hm, u8>, c: Context<Hb, Hm, u8>) -> Result<Next, u8> => match a {
+            .Shop { open } => {
+                match move e {
+                    .Started => for _ in 0..4 { let me: Ref<Hm> = c.self_ref(); let _: Result<Ref<Hm>, SpawnRefused<Hb>> = c.spawn(Hb.Buyer(Buyer { shop: me, left: 3000, waits: false, last: 0, next: me })) }
+                    .Message(.Query(k, r)) => { let _ = c.answer(move r, Hm.Price(k)) }
+                    .ChildEnded { .. } => { a = .Shop { open: open - 1 }; if open == 1 { return .Ok(.Stop) } }
+                    _ => {}
+                }
+                .Ok(.Continue)
+            }
+            .Buyer(b) => {
+                let me: Ref<Hm> = c.self_ref()
+                let x = b
+                match move e {
+                    // It always has a message of its own in its mailbox.
+                    .Started => { let _ = c.tell(me, Hm.Say(1)) }
+                    .Message(.Say(k)) => {
+                        if x.waits || k != x.last + 1 { let _ = wrong.fetch_add(1, .AcqRel) }
+                        let _ = c.tell(me, Hm.Say(k + 1))
+                        let _ = c.tell(me, Hm.Ring(0))
+                        x.last = k
+                        if (c.ask(x.shop, std.time.seconds(60), { move r: Reply<Hm> => Hm.Query(k, move r) })).is_ok() { x.waits = true; let _ = asked.fetch_add(1, .AcqRel) }
+                    }
+                    .Answered { msg: .Price(k), .. } => { if !x.waits || k != x.last { let _ = wrong.fetch_add(1, .AcqRel) }; x.waits = false; x.left -= 1 }
+                    .Message(_) => { if x.waits { let _ = wrong.fetch_add(1, .AcqRel) } }
+                    _ => { let _ = wrong.fetch_add(1, .AcqRel) }
+                }
+                let next: Next = if x.left == 0 { .Stop } else if x.waits { .Await } else { .Continue }
+                a = .Buyer(x)
+                .Ok(next)
+            }
+        } },
+        { (move _a: Hb, _x: Exit<u8>) -> Result<(), u8> => .Ok(()) }, { move _m: Hm => () })
+    o.exit
+}

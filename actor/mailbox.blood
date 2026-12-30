@@ -60,6 +60,17 @@ priv fn mail_split<M: ?Discard + std.Portable + std.Storable>(mut b: Mailbox<M>,
     move out
 }
 
+/// Takes out the message behind `ahead` others. The others stay in their order.
+priv fn mail_pluck<M: ?Discard + std.Portable + std.Storable>(mut b: Mailbox<M>, ahead: u64) -> Option<M> {
+    let one = mail_pop(mut b)
+    // What was taken out goes one place further each time.
+    for i in 0..ahead {
+        let at = (b.head.to_u64() + i) & (b.cells.len_linear() - 1)
+        std.mem.swap(mut b.cells[at], mut one)
+    }
+    move one
+}
+
 /// Hands over everything that is left, oldest first, and answers how many there were.
 priv fn mail_drain<M: ?Discard + std.Portable + std.Storable>(move b: Mailbox<M>, discard: (move M) -> ()) -> u64 {
     let n: u64 = 0

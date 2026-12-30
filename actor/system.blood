@@ -127,7 +127,7 @@ priv fn take_turn<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.P
                     .Some(a) => {
                         let st = move a
                         halt = match move handle(mut st, .Message(move m), Context<A, M, F> { sys, worker: me, me: Id { slot: i, gen } }) {
-                            .Ok(n) => n == Next.Stop
+                            .Ok(n) => { if n == Next.Await { slots[place].with { mut s => s.todo = .Held } }; n == Next.Stop }
                             .Err(f) => { fail_actor(sys, me, Id { slot: i, gen }, st, move f, decide, discard, now); false }
                         }
                         mine = .Some(move st)
@@ -170,7 +170,9 @@ priv fn rare_step<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.P
     now: () -> u64,
 ) -> (After, Option<A>) {
     let slots = sys.slots.view_linear()
-    let (chore, state) = slots[id.slot.to_u64()].with { mut s => slot_rare(mut s, move held, halt, shutting) }
+    let place = id.slot.to_u64()
+    // Whether it takes messages is known here, so that this needs the lock again only if it changes.
+    let (chore, state, waits) = slots[place].with { mut s => let (x, y) = slot_rare(mut s, move held, halt, shutting); (move x, move y, s.todo == Todo.Held) }
     match move chore {
         .Rest => (.Done, move state)
         .Close => { close_actor(sys, me, id.slot, discard); (.Free, move state) }
@@ -178,7 +180,7 @@ priv fn rare_step<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.P
             let .Some(a) = move state else { stuck(move event); return (.Done, .None) }
             let st = move a
             let stops = match move handle(mut st, move event, Context<A, M, F> { sys, worker: me, me: id }) {
-                .Ok(n) => n == Next.Stop
+                .Ok(n) => { if n != Next.Stop && (n == Next.Await) != waits { slots[place].with { mut s => s.todo = if waits { .News } else { .Held } } }; n == Next.Stop }
                 .Err(f) => { fail_actor(sys, me, id, st, move f, decide, discard, now); false }
             }
             (.Event { stops }, .Some(move st))

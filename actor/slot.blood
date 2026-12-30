@@ -66,6 +66,8 @@ priv enum Todo {
     /// A child or a watched actor has ended, a question has an outcome or a timer has rung, and the
     /// handler may not know yet.
     News,
+    /// The same, and the actor takes no messages. Only the worker that runs it begins or ends this.
+    Held,
 }
 
 /// No parent.
@@ -151,12 +153,16 @@ priv fn slot_rare<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.P
     if slot_news(mut s) is .Some(id) { return (.Handle(.WatchedEnded { id }), move mine) }
     if slot_missed(mut s) is .Some(number) { return (.Handle(.Unanswered { ask: AskId { number } }), move mine) }
     if slot_rung(mut s) is .Some(key) { return (.Handle(.Timer { key }), move mine) }
-    s.todo = if has_rung(s) { .News } else { .Nothing }
+    let waits = s.todo == Todo.Held
+    if !waits { s.todo = if has_rung(s) { .News } else { .Nothing } }
     match s.phase {
-        .Running => match move mail_pop(mut s.mail) {
+        .Running => if waits { match move slot_pluck(mut s) {
+            .Some(x) => { let (number, m) = move x; (.Handle(.Answered { ask: AskId { number }, msg: move m }), move mine) }
+            .None => { s.rest(mut mine); (.Rest, move mine) }
+        } } else { match move mail_pop(mut s.mail) {
             .Some(m) => (.Handle(match slot_asked(mut s) { .Some(number) => .Answered { ask: AskId { number }, msg: move m }, .None => .Message(move m) }), move mine)
             .None => { s.rest(mut mine); (.Rest, move mine) }
-        }
+        } }
         .Restarting | .Waiting => { s.rest(mut mine); (.Rest, move mine) }
         .Stopping => {
             s.phase = .Closed

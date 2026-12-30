@@ -1,6 +1,7 @@
 /// Asking as a model: one actor asks up to two questions, and somebody answers them, more than once
 /// or never. One step is one critical section, or one entry in the scheduler. The question is
-/// whether every accepted question has exactly one outcome.
+/// whether every accepted question has exactly one outcome. The asker may also let its messages wait
+/// for the outcomes, and one message stands for all of them.
 namespace kvasir.actor
 
 /// One question, from the asker's point of view.
@@ -35,13 +36,17 @@ struct Desk {
     armed: u8 = 0, bell1: u8 = 0, bell2: u8 = 0,
     /// A worker that is about to enter the next deadline.
     rearm: u8 = 0,
+    /// It takes no messages until it has heard all outcomes.
+    held: bool = false,
+    /// The message: 0 is not sent, 1 is waiting behind `behind` answers, 2 is handled or gone.
+    note: u8 = 0, behind: u8 = 0, slipped: bool = false,
     renewed: bool = false, over: bool = false, wrong: bool = false, unfair: bool = false,
 }
 @derive(Copy, Eq, Hash)
-enum Quill { Ask(u8), Go, Refuse, Answer(u8), Ring(u8), Rearm, Purge(u8), Read, Renew, End, Tick }
-@derive(Copy, Eq) enum Blot { None, EnterLater, SecondAnswer, StaysOpen, NoRearm, KeepsOnRenew, KeepsRefused, IgnoresEarlier,
+enum Quill { Ask(u8), Go, Refuse, Answer(u8), Ring(u8), Rearm, Purge(u8), Read, Renew, End, Tick, Note, Await }
+@derive(Copy, Eq) enum Blot { None, EnterLater, SecondAnswer, StaysOpen, NoRearm, KeepsOnRenew, KeepsRefused, IgnoresEarlier, Slips, WaitsAfterRenew,
     /// Not mistakes, but the code does something else.
-    AnswersFirst, Disarms }
+    AnswersFirst, Disarms, NotesFirst }
 @derive(Copy) struct Asker { blot: Blot = Blot.None }
 
 fn quest(d: Desk, q: u8) -> Quest { if q == 0 { d.q0 } else { d.q1 } }
@@ -64,30 +69,34 @@ fn enter(m: Asker, d: Desk, q: u8) -> (Desk, bool) {
 fn more_bells(d: Desk, due: u8) -> Desk { with_bell(d, due, bell(d, due) + 1) }
 fn less_bells(d: Desk, due: u8) -> Desk { with_bell(d, due, bell(d, due) - 1) }
 /// What the handler is told next: first the questions without an answer, by their limits, then the
-/// answers in their order. 2 if there is nothing.
+/// answers in their order, and the message where it stands among them. 2 if there is nothing, 3 is
+/// the message.
 fn next_news(d: Desk) -> u8 {
     let (a, b) = (d.q0, d.q1)
     if a.ready == 2 && b.ready == 2 { return if b.due < a.due { 1 } else { 0 } }
     if a.ready == 2 { return 0 }
     if b.ready == 2 { return 1 }
+    if d.note == 1 && d.behind == 0 && !d.held { return 3 }
     if a.ready == 1 && b.ready == 1 { return d.first }
     if a.ready == 1 { 0 } else if b.ready == 1 { 1 } else { 2 }
 }
 /// `first` only means something while two answers wait.
 fn settled(d: Desk) -> Desk { if d.q0.ready == 1 && d.q1.ready == 1 { d } else { Desk { first: 0, ..d } } }
+/// How many answers wait.
+fn answers_in(d: Desk) -> u8 { (if d.q0.ready == 1 { 1 } else { 0 }) + if d.q1.ready == 1 { 1 } else { 0 } }
 fn expire(d: Desk, q: u8) -> Desk {
     let x = quest(d, q)
     if x.open && x.due <= d.time { with_quest(d, q, Quest { open: false, ready: 2, ..x }) } else { d }
 }
 
 impl verify.Named<Quill> for Asker {
-    fn action_name(_m: Self, a: Quill) -> str { match a { .Ask(l) => "ask for $l", .Go => "go on", .Refuse => "refuse", .Answer(q) => "answer $q", .Ring(l) => "ring $l", .Rearm => "enter the next deadline", .Purge(l) => "purge $l", .Read => "read", .Renew => "restart", .End => "end", .Tick => "tick" } }
+    fn action_name(_m: Self, a: Quill) -> str { match a { .Ask(l) => "ask for $l", .Go => "go on", .Refuse => "refuse", .Answer(q) => "answer $q", .Ring(l) => "ring $l", .Rearm => "enter the next deadline", .Purge(l) => "purge $l", .Read => "read", .Renew => "restart", .End => "end", .Tick => "tick", .Note => "send a message", .Await => "let messages wait" } }
 }
 impl verify.Model<Desk, Quill> for Asker {
     fn init(_m: Self, mut out: Vec<Desk>) { out.push(Desk {}) }
     fn actions(m: Self, d: Desk, mut out: Vec<Quill>) {
         for a in [Quill.Ask(1), Quill.Ask(2), Quill.Go, Quill.Refuse, Quill.Answer(0), Quill.Answer(1), Quill.Ring(1), Quill.Ring(2), Quill.Rearm,
-            Quill.Purge(1), Quill.Purge(2), Quill.Read, Quill.Renew, Quill.End, Quill.Tick] {
+            Quill.Purge(1), Quill.Purge(2), Quill.Read, Quill.Renew, Quill.End, Quill.Tick, Quill.Note, Quill.Await] {
             if verify.Model.step(m, d, a) is .Some(_) { out.push(a) }
         }
     }
@@ -138,29 +147,37 @@ impl verify.Model<Desk, Quill> for Asker {
             .Rearm => if d.rearm != 0 { .Some(Desk { rearm: 0, ..more_bells(d, d.rearm) }) } else { .None }
             .Purge(due) => if bell(d, due) > 0 && d.armed != due { .Some(less_bells(d, due)) } else { .None }
             .Read => {
-                let q = if m.blot == Blot.AnswersFirst && d.q0.ready == 2 && d.q1.ready == 1 { 1 } else { next_news(d) }
+                let slips = d.note == 1 && ((m.blot == Blot.Slips && d.held) || (m.blot == Blot.NotesFirst && !d.held))
+                let q = if m.blot == Blot.AnswersFirst && d.q0.ready == 2 && d.q1.ready == 1 { 1 } else if slips { 3 } else { next_news(d) }
                 if d.pen != Pen.Rest || d.over || q == 2 { return .None }
+                if q == 3 { return .Some(Desk { note: 2, behind: 0, slipped: d.slipped || d.held, ..d }) }
                 let x = quest(d, q)
-                .Some(settled(Desk { wrong: d.wrong || !x.owed, ..with_quest(d, q, Quest { ready: 0, owed: false, told: x.told + 1, ..x }) }))
+                let y = settled(Desk { wrong: d.wrong || !x.owed, behind: if d.behind > 0 && x.ready == 1 { d.behind - 1 } else { d.behind }, ..with_quest(d, q, Quest { ready: 0, owed: false, told: x.told + 1, ..x }) })
+                .Some(Desk { held: d.held && (y.q0.owed || y.q1.owed), ..y })
             }
             // Drops the list. Answers that wait go to `discard`.
             .Renew => {
                 if d.pen != Pen.Rest || d.renewed || d.over { return .None }
                 let one = Quest { owed: false, ..d.q0 }
                 let two = Quest { owed: false, ..d.q1 }
-                let x = Desk { q0: one, q1: two, renewed: true, ..d }
+                let x = Desk { q0: one, q1: two, renewed: true, held: d.held && m.blot == Blot.WaitsAfterRenew, ..d }
                 if m.blot == Blot.KeepsOnRenew { return .Some(x) }
-                .Some(Desk { q0: Quest { open: false, ready: 0, ..one }, q1: Quest { open: false, ready: 0, ..two }, armed: 0, first: 0, ..x })
+                .Some(Desk { q0: Quest { open: false, ready: 0, ..one }, q1: Quest { open: false, ready: 0, ..two }, armed: 0, first: 0, behind: 0, ..x })
             }
             .End => {
                 if d.pen != Pen.Rest || d.over { return .None }
-                .Some(Desk { q0: Quest { open: false, ready: 0, owed: false, ..d.q0 }, q1: Quest { open: false, ready: 0, owed: false, ..d.q1 }, armed: 0, first: 0, over: true, ..d })
+                .Some(Desk { q0: Quest { open: false, ready: 0, owed: false, ..d.q0 }, q1: Quest { open: false, ready: 0, owed: false, ..d.q1 }, armed: 0, first: 0, over: true, held: false, note: if d.note == 1 { 2 } else { d.note }, behind: 0, ..d })
             }
             .Tick => if d.time < 2 { .Some(Desk { time: d.time + 1, ..d }) } else { .None }
+            .Note => if d.note == 0 && !d.over { .Some(Desk { note: 1, behind: answers_in(d), ..d }) } else { .None }
+            // What the handler answers after an event.
+            .Await => if d.pen == Pen.Rest && !d.held && (d.q0.owed || d.q1.owed) { .Some(Desk { held: true, ..d }) } else { .None }
         }
     }
     fn check(_m: Self, d: Desk, mut broken: Vec<verify.FailureId>) {
         if d.wrong { flag(mut broken, "an_outcome_nobody_waits_for") }
+        if d.slipped { flag(mut broken, "a_message_did_not_wait") }
+        if d.held && d.pen == Pen.Rest && !d.q0.owed && !d.q1.owed { flag(mut broken, "it_waits_for_nothing") }
         if d.unfair { flag(mut broken, "an_answer_in_time_went_back") }
         for q: u8 in 0..2 {
             let x = quest(d, q)
@@ -174,9 +191,9 @@ impl verify.Model<Desk, Quill> for Asker {
     }
 }
 
-@derive(Copy, Eq, Hash) enum Hope { Owed, Quiet }
+@derive(Copy, Eq, Hash) enum Hope { Owed, Quiet, Noted, Handled }
 impl verify.Temporal<Desk, Quill, Hope, Fair> for Asker {
-    fn holds(_m: Self, h: Hope, d: Desk) -> bool { let owed = d.q0.owed || d.q1.owed; match h { .Owed => owed, .Quiet => !owed } }
+    fn holds(_m: Self, h: Hope, d: Desk) -> bool { let owed = d.q0.owed || d.q1.owed; match h { .Owed => owed, .Quiet => !owed, .Noted => d.note == 1, .Handled => d.note == 2 } }
     /// Time goes on, and workers do their work. Nobody has to answer.
     fn law(_m: Self, a: Quill) -> Option<Fair> {
         match a { .Go => .Some(Fair { who: 0 }), .Tick => .Some(Fair { who: 1 }), .Ring(l) => .Some(Fair { who: 1 + l }), .Rearm => .Some(Fair { who: 4 }), .Read => .Some(Fair { who: 5 }), _ => .None }
@@ -184,6 +201,7 @@ impl verify.Temporal<Desk, Quill, Hope, Fair> for Asker {
     fn law_bit(_m: Self, l: Fair) -> u8 { l.who }
     fn properties(_m: Self, mut props: Vec<verify.Property<Hope>>, mut fair: Vec<verify.Fairness<Fair>>) {
         props.push(.LeadsTo { trigger: .Owed, response: .Quiet })
+        props.push(.LeadsTo { trigger: .Noted, response: .Handled })
         for i: u8 in 0..6 { fair.push(.Weak(Fair { who: i })) }
     }
 }
@@ -192,7 +210,7 @@ fn asker(b: Blot) -> verify.Spec<Asker, Desk, Quill, verify.Exact<Asker, Desk>> 
 test "asking: every accepted question has exactly one outcome" {
     let sp = asker(.None)
     let space = sp.explore(.{ name: "asking" })
-    assert space.states_len() > 1000
+    assert space.states_len() > 10_000
     sp.liveness(space, .{ name: "asking" })
 }
 
@@ -207,5 +225,7 @@ test "asking: planted mistakes are caught" {
         blots("a list that survives a restart", .KeepsOnRenew),
         blots("a refused question that stays in the list", .KeepsRefused),
         blots("a new question with an earlier limit that nobody notices", .IgnoresEarlier),
+        blots("a message that does not wait", .Slips),
+        blots("an actor that waits after its restart, without a question", .WaitsAfterRenew),
     ])
 }
