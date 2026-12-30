@@ -1,7 +1,7 @@
 # kvasir.stream
 
 Many elements from one actor to another, at the pace of the slower one. This is the guide. The
-[design](../openspec/changes/streams/design.md) explains why it is built this way. You should know
+[design](../openspec/changes/archive/2026-12-30-streams/design.md) explains why it is built this way. You should know
 [actors](../actor/README.md) first.
 
 [A stream](#a-stream) · [The handler](#the-handler) · [Connecting them](#connecting-them) · [How it ends](#how-it-ends) ·
