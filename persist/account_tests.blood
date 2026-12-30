@@ -35,7 +35,11 @@ impl Remembers<Ev> for Purse { fn apply(mut p: Self, move e: Ev) { match e { .Pa
     /// What it had when it saw its first message.
     seen: Option<u64> = .None,
 }
-@derive(Eq, Hash, Show) enum Bank { Book(Journal<Bm>), Acct(Acct), Nobody }
+@derive(Eq, Hash, Show) enum Bank {
+    Book(Journal<Bm>), Acct(Acct), Nobody,
+    /// Pays in once, or lets it fail if `cents` is 0, and remembers what it hears: the balance, or `None` if there was no answer.
+    Payer { to: kvasir.actor.Ref<Bm>, cents: u64, heard: Option<Option<u64>> },
+}
 const KEY: u64 = 9
 
 fn acct(mut a: Acct, move e: kvasir.actor.Event<Bm, SaveError>, c: kvasir.actor.Context<Bank, Bm, SaveError>) -> Result<kvasir.actor.Next, SaveError> needs { std.sys.Clock } {
@@ -77,10 +81,22 @@ fn bank(mut a: Bank, move e: kvasir.actor.Event<Bm, SaveError>, c: kvasir.actor.
     match move me {
         .Book(x) => { let j = move x; let next = book(mut j, move e, c); a = .Book(move j); next }
         .Acct(x) => { let s = move x; let next = acct(mut s, move e, c); a = .Acct(move s); next }
+        .Payer { to, cents, heard } => {
+            let now = heard
+            match move e {
+                .Started if cents == 0 => { let _ = c.tell(to, Bm.Fail); now = .Some(.None) }
+                .Started => { if (c.ask(to, std.time.seconds(1000), { move r: kvasir.actor.Reply<Bm> => Bm.Pay { cents, reply: move r } })).is_err() { now = .Some(.None) } }
+                .Answered { msg: .Is(n), .. } => now = .Some(.Some(n))
+                .Unanswered { .. } => now = .Some(.None)
+                _ => {}
+            }
+            a = .Payer { to, cents, heard: now }
+            .Ok(.Continue)
+        }
         .Nobody => .Ok(.Stop)
     }
 }
-fn again(move a: Bank) -> Bank { match move a { .Book(j) => .Book(j.renewed()), .Acct(s) => .Acct(Acct { saved: s.saved.renewed(), hasty: s.hasty }), .Nobody => .Nobody } }
+fn again(move a: Bank) -> Bank { match move a { .Book(j) => .Book(j.renewed()), .Acct(s) => .Acct(Acct { saved: s.saved.renewed(), hasty: s.hasty }), .Payer { to, cents, heard } => .Payer { to, cents, heard }, .Nobody => .Nobody } }
 
 @derive(Copy) struct Banks {}
 impl kvasir.actor.App<Bank, Bm, SaveError> for Banks {

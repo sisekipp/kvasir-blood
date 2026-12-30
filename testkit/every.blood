@@ -77,7 +77,10 @@ pub fn tell_course<S: Scene<T, A, M, F> + std.Clone, T: kvasir.actor.App<A, M, F
     let out: Vec<str> = []
     for s in steps {
         out.push(match s {
-            .Turn(id) => if r.picture().of(id) is .Some(seat) { line_of(seat) } else { "$s" }
+            .Turn(id) => {
+                let now = r.picture()
+                if now.of(id) is .Some(seat) { line_of(seat) } else { "$s" }
+            }
             .Time => "the time passes until the next deadline"
         })
         let _ = take_step(r, s)
