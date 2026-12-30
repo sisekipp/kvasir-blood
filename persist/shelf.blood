@@ -28,6 +28,8 @@ priv fn first_at(records: Vec<Record>, from: u64) -> u64 {
 pub fn Shelf.apply(mut s: Shelf, changes: [Change]) -> bool {
     // How to undo what was done, the last step first.
     let undo: Vec<Change> = []
+    let .Some(terms) = s.claims(changes) else { return false }
+    for c in terms { let _ = s.change(c, mut undo) }
     for c in changes {
         if s.change(c, mut undo) { continue }
         let none: Vec<Change> = []
@@ -36,6 +38,15 @@ pub fn Shelf.apply(mut s: Shelf, changes: [Change]) -> bool {
     }
     true
 }
+/// See `claims`. `None` if the batch comes from somebody who was replaced.
+priv fn Shelf.claims(s: Shelf, changes: [Change]) -> Option<Vec<Change>> {
+    let latest: Vec<u64> = []
+    for n in groups_in(changes) { let r = s.read(n, 0, 1); latest.push(if r.len() > 0 { r[0].number } else { 0 }) }
+    claims(changes, latest)
+}
+/// `apply` with the reason if it was refused.
+pub fn Shelf.append(mut s: Shelf, changes: [Change]) -> Option<StoreError> { if s.apply(changes) { .None } else if s.claims(changes) is .None { .Some(.Outdated) } else { .Some(.Failed) } }
+
 priv fn Shelf.change(mut s: Shelf, c: Change, mut undo: Vec<Change>) -> bool {
     match c {
         .Put { name, record } => {
@@ -60,6 +71,7 @@ priv fn Shelf.change(mut s: Shelf, c: Change, mut undo: Vec<Change>) -> bool {
             }
             if kept.len() == 0 { let _ = try s.boxes.remove(at) } else { s.boxes[at].records = move kept }
         }
+        .Claim { .. } | .Under { .. } => {}
     }
     true
 }
@@ -86,8 +98,9 @@ pub fn Shelf.names(s: Shelf) -> Vec<str> {
 pub layer Memory: Store {
     let all: std.sync.Mutex<Shelf> = std.sync.Mutex.new(Shelf.new())
     defer drop_shelf(move all)
-    fn append(changes: [Change]) fails { StoreError } { if !all.with({ mut s => s.apply(changes) }) { fail StoreError.Failed } }
+    fn append(changes: [Change]) fails { StoreError } { if all.with({ mut s => s.append(changes) }) is .Some(e) { fail e } }
     fn read(name: str, from: u64, most: u64) -> Vec<Record> fails { StoreError } { all.with { mut s => s.read(name, from, most) } }
     fn reopen() fails { StoreError } {}
+    fn shares() -> bool { false }
 }
 fn drop_shelf(move m: std.sync.Mutex<Shelf>) { let _ = m.into_inner() }

@@ -14,6 +14,7 @@ pub layer Sqlite(path: str): kvasir.persist.Store needs { std.sys.Fs } {
         match move box.with({ mut c => c.read(name, from, most) }) { .Ok(v) => move v, .Err(e) => fail e }
     }
     fn reopen() fails { kvasir.persist.StoreError } { if box.with({ mut c => c.reopen() }) is .Some(e) { fail e } }
+    fn shares() -> bool { false }
 }
 
 /// Each commit waits until the disk has it. SQLite does not notice when a byte has changed. So each
@@ -90,18 +91,28 @@ priv fn count(mut db: bsqlite.Database, mut all: bsqlite.Statement) -> Total nee
 }
 priv fn what(e: bsqlite.Error) -> kvasir.persist.StoreError { match e { .Corrupt | .Truncated | .InvalidHeader => .Damaged, .Unsupported => .Foreign, _ => .Failed } }
 
+/// What takes the place of every `Claim`. Nobody else can change a term meanwhile.
+priv fn Cabinet.claims(mut c: Cabinet, changes: [kvasir.persist.Change]) -> Result<Vec<kvasir.persist.Change>, kvasir.persist.StoreError> needs { std.sys.Fs } {
+    let latest: Vec<u64> = []
+    for name in kvasir.persist.groups_in(changes) {
+        match move c.read(name, 0, 1) { .Ok(r) => latest.push(if r.len() > 0 { r[0].number } else { 0 }), .Err(e) => { return .Err(e) } }
+    }
+    match move kvasir.persist.claims(changes, latest) { .Some(v) => .Ok(move v), .None => .Err(.Outdated) }
+}
 priv fn Cabinet.append(mut c: Cabinet, changes: [kvasir.persist.Change]) -> Option<kvasir.persist.StoreError> needs { std.sys.Fs } {
+    let terms = match move c.claims(changes) { .Ok(v) => move v, .Err(e) => { return .Some(e) } }
     let .Some(x) = move c.change(.None) else { return .Some(.Failed) }
     let o = move x
-    match try write(mut o.db, o.total, changes) { .Ok(t) => o.total = t, .Err(_) => { shut(.Some(move o)); return .Some(.Failed) } }
+    match try write(mut o.db, o.total, terms, changes) { .Ok(t) => o.total = t, .Err(_) => { shut(.Some(move o)); return .Some(.Failed) } }
     shut(c.change(.Some(move o)))
     .None
 }
-priv fn write(mut db: bsqlite.Database, before: Total, changes: [kvasir.persist.Change]) -> Total needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn write(mut db: bsqlite.Database, before: Total, terms: Vec<kvasir.persist.Change>, changes: [kvasir.persist.Change]) -> Total needs { std.sys.Fs } fails { bsqlite.Error } {
     let _ = db.exec("BEGIN IMMEDIATE")?
     // A failure closes the database, which takes back everything.
     let put = db.prepare("INSERT INTO kvasir_record(name, number, whole, body, checksum) VALUES (?, ?, ?, ?, ?)")?
-    let r = try write_all(mut db, mut put, before, changes)
+    let first = try write_all(mut db, mut put, before, terms[0..])
+    let r = if first is .Ok(t) { try write_all(mut db, mut put, t, changes) } else { first }
     end(move put, mut db)?
     let total = match r { .Ok(t) => t, .Err(e) => fail e }
     let _ = db.exec_params("UPDATE kvasir_total SET records = ?, checksum = ?", [.Int(total.records), .Int(total.checksum)])?
@@ -128,6 +139,7 @@ priv fn write_all(mut db: bsqlite.Database, mut put: bsqlite.Statement, before: 
                 let gone = db.returning_params("DELETE FROM kvasir_record WHERE name = ? AND number BETWEEN ? AND ? RETURNING checksum", [bsqlite.OwnedVal.text(name), .Int(first.to_i64()), .Int(last.to_i64())])?
                 for i in 0..gone.len() { if gone.cell(i, 0) is .Some(.Int(sum)) { t = Total { records: t.records - 1, checksum: t.checksum ^ sum } } }
             }
+            .Claim { .. } | .Under { .. } => {}
         }
     }
     t

@@ -30,12 +30,12 @@ fn members(sum: u16) -> u8 { let m: u8 = 0; for e: u8 in 0..8 { if (sum >> (2 * 
     /// What it will promise when the answer comes: the events in it, and those that are gone.
     tied: u16 = 0, gone: u8 = 0, tied_gone: u8 = 0,
 }
-@derive(Copy, Eq, Hash, Show) struct Title { who: u8 = 9, last: u8 = 0, next: bool = false }
+@derive(Copy, Eq, Hash, Show) struct Right { who: u8 = 9, last: u8 = 0, next: bool = false }
 @derive(Eq, Hash, Show) struct Office {
     a: Party, b: Party,
     open: bool = false, marked: u8 = 0,
     mail: Vec<Letter> = [],
-    titles: Vec<Title> = [Title {}, Title {}],
+    titles: Vec<Right> = [Right {}, Right {}],
     /// The next batch and who waits for it.
     batch: Vec<(u8, Pack)> = [],
     waits: Vec<(u8, bool)> = [],
@@ -166,7 +166,7 @@ fn commit(m: Plan, mut o: Office, end: End) -> bool {
     }
     if end != End.Lost { o.seen = after.clone() }
     if end == End.Good { o.safe = after }
-    for t in 0..2u64 { o.titles[t] = Title { next: false, ..o.titles[t] } }
+    for t in 0..2u64 { o.titles[t] = Right { next: false, ..o.titles[t] } }
     let waits = o.waits.clone()
     if m.sin == Sin.Repeats && end != End.Good { return true }
     o.waits.clear()
@@ -204,7 +204,7 @@ fn run(m: Plan, o: Office, end: End) -> Option<Office> {
             let n = x.party(who).name.to_u64()
             if x.titles[n].next && m.sin != Sin.ReadsEarly { stores = x.waits.len() > 0; good = commit(m, mut x, end) }
             if good {
-                x.titles[n] = Title { who, last: x.seen[n].last(), next: false }
+                x.titles[n] = Right { who, last: x.seen[n].last(), next: false }
                 say(mut x, who, live, .Page(x.seen[n].clone()))
             } else { say(mut x, who, live, .Refused) }
         }
@@ -212,7 +212,7 @@ fn run(m: Plan, o: Office, end: End) -> Option<Office> {
             let n = x.party(who).name.to_u64()
             let t = x.titles[n]
             if m.sin != Sin.NoOwner && (t.who != who || t.last != pack.before) { say(mut x, who, live, .Taken) } else {
-                x.titles[n] = Title { who: t.who, last: pack.last, next: true }
+                x.titles[n] = Right { who: t.who, last: pack.last, next: true }
                 x.batch.push((n.to_u8(), pack.clone()))
                 if m.sin == Sin.Hasty { say(mut x, who, live, .Kept); x.waits.push((who, false)) } else { x.waits.push((who, live)) }
                 if x.marked == 0 && m.sin != Sin.NoMark {

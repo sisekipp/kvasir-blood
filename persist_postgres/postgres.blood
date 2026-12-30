@@ -9,11 +9,11 @@ namespace kvasir.persist.postgres
 ///
 /// Anything that takes longer than 30 seconds has failed.
 pub layer Postgres(url: str): kvasir.persist.Store needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, crypto.Crypto, tls.Tls } {
-    let line: std.sync.Mutex<Line> = line_new(url)
+    let line: std.sync.Mutex<Line> = line_new(url, false)
     defer line_drop(move line)
     fn append(changes: [kvasir.persist.Change]) fails { kvasir.persist.StoreError } {
-        let done: Option<bool> = try { with_timeout(PATIENCE) { line.with({ mut l => l.append(changes) }) } }
-        if done != .Some(true) { fail kvasir.persist.StoreError.Failed }
+        let wrong: Option<Option<kvasir.persist.StoreError>> = try { with_timeout(PATIENCE) { line.with({ mut l => l.append(changes) }) } }
+        if (wrong ?? .Some(.Failed)) is .Some(e) { fail e }
     }
     fn read(name: str, from: u64, most: u64) -> Vec<kvasir.persist.Record> fails { kvasir.persist.StoreError } {
         let got: Option<Option<Vec<kvasir.persist.Record>>> = try { with_timeout(PATIENCE) { line.with({ mut l => l.read(name, from, most) }) } }
@@ -23,14 +23,35 @@ pub layer Postgres(url: str): kvasir.persist.Store needs { std.sys.Net, std.sys.
         let wrong: Option<Option<kvasir.persist.StoreError>> = try { with_timeout(PATIENCE) { line.with({ mut l => l.reopen() }) } }
         if (wrong ?? .Some(.Failed)) is .Some(e) { fail e }
     }
+    fn shares() -> bool { false }
+}
+/// The same for several programs at a time, for example the nodes of a cluster. Every actor needs a
+/// `Title`, so that the database can refuse the ones that were replaced. `Postgres` cannot be open
+/// for the same schema meanwhile.
+pub layer Shared(url: str): kvasir.persist.Store needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, crypto.Crypto, tls.Tls } {
+    let line: std.sync.Mutex<Line> = line_new(url, true)
+    defer line_drop(move line)
+    fn append(changes: [kvasir.persist.Change]) fails { kvasir.persist.StoreError } {
+        let wrong: Option<Option<kvasir.persist.StoreError>> = try { with_timeout(PATIENCE) { line.with({ mut l => l.append(changes) }) } }
+        if (wrong ?? .Some(.Failed)) is .Some(e) { fail e }
+    }
+    fn read(name: str, from: u64, most: u64) -> Vec<kvasir.persist.Record> fails { kvasir.persist.StoreError } {
+        let got: Option<Option<Vec<kvasir.persist.Record>>> = try { with_timeout(PATIENCE) { line.with({ mut l => l.read(name, from, most) }) } }
+        if move got is .Some(.Some(v)) { move v } else { fail kvasir.persist.StoreError.Failed }
+    }
+    fn reopen() fails { kvasir.persist.StoreError } {
+        let wrong: Option<Option<kvasir.persist.StoreError>> = try { with_timeout(PATIENCE) { line.with({ mut l => l.reopen() }) } }
+        if (wrong ?? .Some(.Failed)) is .Some(e) { fail e }
+    }
+    fn shares() -> bool { true }
 }
 /// The same with less patience, for tests.
 layer Hasty(url: str): kvasir.persist.Store needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, crypto.Crypto, tls.Tls } {
-    let line: std.sync.Mutex<Line> = line_new(url)
+    let line: std.sync.Mutex<Line> = line_new(url, false)
     defer line_drop(move line)
     fn append(changes: [kvasir.persist.Change]) fails { kvasir.persist.StoreError } {
-        let done: Option<bool> = try { with_timeout(std.time.millis(300)) { line.with({ mut l => l.append(changes) }) } }
-        if done != .Some(true) { fail kvasir.persist.StoreError.Failed }
+        let wrong: Option<Option<kvasir.persist.StoreError>> = try { with_timeout(std.time.millis(300)) { line.with({ mut l => l.append(changes) }) } }
+        if (wrong ?? .Some(.Failed)) is .Some(e) { fail e }
     }
     fn read(name: str, from: u64, most: u64) -> Vec<kvasir.persist.Record> fails { kvasir.persist.StoreError } {
         let got: Option<Option<Vec<kvasir.persist.Record>>> = try { with_timeout(std.time.millis(300)) { line.with({ mut l => l.read(name, from, most) }) } }
@@ -40,20 +61,22 @@ layer Hasty(url: str): kvasir.persist.Store needs { std.sys.Net, std.sys.Dns, st
         let wrong: Option<Option<kvasir.persist.StoreError>> = try { with_timeout(std.time.seconds(5)) { line.with({ mut l => l.reopen() }) } }
         if (wrong ?? .Some(.Failed)) is .Some(e) { fail e }
     }
+    fn shares() -> bool { false }
 }
 
 /// The lock ends with the connection, and the server notices a dead connection within two minutes.
 /// A commit waits until it is safe on the server's disk, also if the server's own setting is less.
 priv const LOCK: str = "SELECT pg_try_advisory_lock(1802924915, hashtext(current_schema()))"
-priv const SETUP: str = "SET client_min_messages = warning; SET tcp_keepalives_idle = 30; SET tcp_keepalives_interval = 10; SET tcp_keepalives_count = 6; SET tcp_user_timeout = 90000; SET standard_conforming_strings = on; SELECT set_config('synchronous_commit', CASE WHEN current_setting('synchronous_commit') = 'off' THEN 'on' ELSE current_setting('synchronous_commit') END, false); CREATE TABLE IF NOT EXISTS kvasir_record(name text COLLATE \"C\" NOT NULL, number bigint NOT NULL, whole boolean NOT NULL, body text NOT NULL, PRIMARY KEY(name, number))"
+priv const LOCK_SHARED: str = "SELECT pg_try_advisory_lock_shared(1802924915, hashtext(current_schema()))"
+priv const SETUP: str = "SELECT pg_advisory_lock(1802924916, hashtext(current_schema())); SET client_min_messages = warning; SET tcp_keepalives_idle = 30; SET tcp_keepalives_interval = 10; SET tcp_keepalives_count = 6; SET tcp_user_timeout = 90000; SET standard_conforming_strings = on; SELECT set_config('synchronous_commit', CASE WHEN current_setting('synchronous_commit') = 'off' THEN 'on' ELSE current_setting('synchronous_commit') END, false); CREATE TABLE IF NOT EXISTS kvasir_record(name text COLLATE \"C\" NOT NULL, number bigint NOT NULL, whole boolean NOT NULL, body text NOT NULL, PRIMARY KEY(name, number)); SELECT pg_advisory_unlock(1802924916, hashtext(current_schema()))"
 
 /// How long a write or a read may take. Without a limit, a server that disappears without a word
 /// would hold up the journal for good.
 const PATIENCE: std.time.Duration = std.time.seconds(30)
 /// `None` before the first connection and after a failure.
-priv linear struct Line { url: str, now: Option<pg.Conn> }
+priv linear struct Line { url: str, shared: bool, now: Option<pg.Conn> }
 
-priv fn line_new(url: str) -> std.sync.Mutex<Line> { std.sync.Mutex.new(Line { url: url.clone(), now: .None }) }
+priv fn line_new(url: str, shared: bool) -> std.sync.Mutex<Line> { std.sync.Mutex.new(Line { url: url.clone(), shared, now: .None }) }
 priv fn line_drop(move l: std.sync.Mutex<Line>) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     let Line { now, .. } = l.into_inner()
     hang_up(move now)
@@ -70,7 +93,7 @@ priv fn Line.reopen(mut l: Line) -> Option<kvasir.persist.StoreError> needs { st
             .Err(_) => .Some(.Failed)
             .Ok(x) => {
                 let db = move x
-                let alone = match try db.simple_query(LOCK) { .Ok(r) => cell(r, 0, 0) == .Some("t"), .Err(_) => { hang_up(.Some(move db)); return .Some(.Failed) } }
+                let alone = match try db.simple_query(if l.shared { LOCK_SHARED } else { LOCK }) { .Ok(r) => cell(r, 0, 0) == .Some("t"), .Err(_) => { hang_up(.Some(move db)); return .Some(.Failed) } }
                 if !alone { hang_up(.Some(move db)); return .Some(.Locked) }
                 if (try db.simple_query(SETUP)).is_err() { hang_up(.Some(move db)); return .Some(.Failed) }
                 hang_up(l.change(.Some(move db)))
@@ -87,21 +110,41 @@ priv fn cell(all: Vec<pg.QueryResult>, row: u64, column: u64) -> Option<str> {
     if rows[row][column] is .Some(b) { (try std.text.from_utf8(b.clone())).ok() } else { .None }
 }
 
-priv fn Line.append(mut l: Line, changes: [kvasir.persist.Change]) -> bool needs { std.sys.Net, std.sys.Poll, tls.Tls } {
-    let .Some(x) = move l.change(.None) else { return false }
+priv fn Line.append(mut l: Line, changes: [kvasir.persist.Change]) -> Option<kvasir.persist.StoreError> needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let .Some(x) = move l.change(.None) else { return .Some(.Failed) }
     let db = move x
-    if (try write(mut db, changes)).is_err() { hang_up(.Some(move db)); return false }
-    hang_up(l.change(.Some(move db)))
-    true
+    let wrong: Option<kvasir.persist.StoreError> = match try write(mut db, changes) {
+        .Ok(_) => .None
+        // Only the check of the terms divides by zero. The connection is fine after that.
+        .Err(.Server(e)) => if e.code == "22012" { if (try db.simple_query("ROLLBACK")).is_ok() { .Some(.Outdated) } else { .Some(.Failed) } } else { .Some(.Failed) }
+        .Err(_) => .Some(.Failed)
+    }
+    if wrong == .Some(.Failed) { hang_up(.Some(move db)) } else { hang_up(l.change(.Some(move db))) }
+    wrong
 }
 /// Records in a row go in with one `COPY`, which is the fastest way. It is a transaction of its own
 /// if there is nothing else.
 priv fn write(mut db: pg.Conn, changes: [kvasir.persist.Change]) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
     let mixed = false
-    for x in changes { if x is .Drop { .. } { mixed = true } }
+    for x in changes { if !(x is .Put { .. }) { mixed = true } }
     let orders = if mixed { "BEGIN;" } else { "" }
     let rows: Vec<u8> = []
+    // The terms that have to hold, as rows of SQL.
+    let terms = ""
+    let many: u64 = 0
+    let seen: std.Map<str, bool> = std.Map.new()
     for x in changes {
+        if x is .Under { group, term } {
+            let one = "(${pg.quote_literal(kvasir.persist.term_name(group))?},$term)"
+            // The same one twice would be found only once.
+            if seen.lookup_str(one) is .Some(_) { continue }
+            let _ = seen.insert(one.clone(), true)
+            if many > 0 { terms.push(",") }
+            terms.push(one)
+            many += 1
+            continue
+        }
+        if many > 0 { orders.push(under(terms, many)); terms = ""; many = 0; seen = std.Map.new() }
         match x {
             .Put { name, record } => {
                 if orders.len() > 0 { let _ = db.simple_query(orders)?; orders = "" }
@@ -111,10 +154,26 @@ priv fn write(mut db: pg.Conn, changes: [kvasir.persist.Change]) needs { std.sys
                 copy(mut db, mut rows)?
                 orders.push("DELETE FROM kvasir_record WHERE name = ${pg.quote_literal(name)?} AND number BETWEEN $first AND $last;")
             }
+            .Claim { group, term } => {
+                copy(mut db, mut rows)?
+                orders.push(claim(pg.quote_literal(kvasir.persist.term_name(group))?, term))
+            }
+            .Under { .. } => {}
         }
     }
     copy(mut db, mut rows)?
+    if many > 0 { orders.push(under(terms, many)) }
     if mixed { orders.push("COMMIT"); let _ = db.simple_query(orders)? }
+}
+/// Keeps everybody from claiming these groups until the batch is stored. In one order, so that two
+/// programs cannot wait for each other.
+priv fn under(terms: str, many: u64) -> str {
+    "SELECT 1 / (CASE WHEN count(*) = $many THEN 1 ELSE 0 END) FROM (SELECT 1 FROM kvasir_record WHERE (name, number) IN ($terms) ORDER BY name FOR KEY SHARE) AS held;"
+}
+/// The first lock is for two that claim a new group at the same time. `DELETE` waits for a batch of
+/// the owner before that is just being stored.
+priv fn claim(name: str, term: u64) -> str {
+    "SELECT pg_advisory_xact_lock(1802924917, hashtext($name)); SELECT 1 / (CASE WHEN EXISTS (SELECT 1 FROM kvasir_record WHERE name = $name AND number > $term) THEN 0 ELSE 1 END); DELETE FROM kvasir_record WHERE name = $name AND number < $term; INSERT INTO kvasir_record(name, number, whole, body) VALUES ($name, $term, true, '{}') ON CONFLICT DO NOTHING;"
 }
 priv fn copy(mut db: pg.Conn, mut rows: Vec<u8>) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
     if rows.len() == 0 { return }

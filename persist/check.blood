@@ -18,15 +18,16 @@ pub struct Trial {
     /// How often a failed batch was not there afterwards, and how often it was.
     pub lost: u64,
     pub kept: u64,
-    /// How many batches were stored.
+    /// How many batches were stored, and how many were refused because a term was over.
     pub batches: u64,
+    pub refused: u64 = 0,
 }
 pub fn Trial.new() -> Trial { Trial { may: [Shelf.new()], lost: 0, kept: 0, batches: 0 } }
 
 /// Some of them are parts of others, and some have what may need care in a file or a query.
-priv const NAMES: u64 = 10
+priv const NAMES: u64 = 13
 priv fn name_at(i: u64) -> str {
-    match i { 1 => "a", 2 => "a\u{1}", 3 => "ab", 4 => "a/b", 5 => "b's \"x\"\\", 6 => "tab\tline\nend\r\\.", 7 => "ü€😀", 8 => "x".repeat(MAX_NAME), 9 => LOG, _ => "" }
+    match i { 1 => "a", 2 => "a\u{1}", 3 => "ab", 4 => "a/b", 5 => "b's \"x\"\\", 6 => "tab\tline\nend\r\\.", 7 => "ü€😀", 8 => "x".repeat(MAX_NAME), 9 => LOG, 10 => term_name("g"), 11 => term_name("g'\\ \""), 12 => term_name("gg"), _ => "" }
 }
 priv fn body_at(mut t: std.Tape) -> str {
     let some = ["{\"a\":1}", "", "\\N", "\\.", "a\tb\nc\r\n\\n\\", "'; DROP TABLE x; --", "ü€😀", "null", " ", "\"\""]
@@ -57,9 +58,20 @@ pub fn Trial.life(mut t: Trial, mut tape: std.Tape, steps: u64) -> Option<str> n
             _ => {
                 let after = now.clone()
                 let batch: Vec<Change> = []
+                let outdated = terms(now, mut batch, mut tape)
+                let _ = after.apply(batch[0..])
                 for _ in 0..1 + tape.pick(4) { grow(mut after, mut batch, mut tape) }
-                if !t.store(batch, after) { return .None }
-                now = move after
+                if outdated {
+                    match try Store.append(batch[0..]) {
+                        .Ok(_) => { return .Some("somebody whose term is over could store") }
+                        // The store goes on, and nothing has changed.
+                        .Err(.Outdated) => t.refused += 1
+                        .Err(.Failed) => { return .None }
+                        .Err(e) => { return .Some("somebody whose term is over got $e") }
+                    }
+                    continue
+                }
+                match try t.store(batch, after) { .Ok(true) => now = move after, .Ok(false) => { return .None }, .Err(e) => { return .Some("a batch from the owner got $e") } }
             }
         }
     }
@@ -67,9 +79,30 @@ pub fn Trial.life(mut t: Trial, mut tape: std.Tape, steps: u64) -> Option<str> n
 }
 
 /// Stores a batch. `after` is what is there then. False if it has failed.
-priv fn Trial.store(mut t: Trial, batch: Vec<Change>, after: Shelf) -> bool needs { Store } {
-    if (try Store.append(batch[0..])).is_ok() { t.may = [after.clone()]; t.batches += 1; return true }
+priv fn Trial.store(mut t: Trial, batch: Vec<Change>, after: Shelf) -> bool needs { Store } fails { StoreError } {
+    let done = try Store.append(batch[0..])
+    if done.is_ok() { t.may = [after.clone()]; t.batches += 1; return true }
+    if done == .Err(.Outdated) { fail StoreError.Outdated }
     t.may.push(after.clone())
+    false
+}
+/// Begins some batches with a claim, with the terms of their groups, or with both. Answers whether
+/// the store has to refuse the batch.
+priv fn terms(now: Shelf, mut batch: Vec<Change>, mut tape: std.Tape) -> bool {
+    if tape.pick(3) > 0 { return false }
+    for _ in 0..1 + tape.pick(3) {
+        let group = ["g", "g'\\ \"", "gg"][tape.pick(3)].clone()
+        let s = now.clone()
+        let _ = s.apply(batch[0..])
+        let r = s.read(term_name(group), 0, 1)
+        let term = if r.len() > 0 { r[0].number } else { 0 }
+        // Mostly the right one.
+        let some = if tape.pick(8) == 0 { term.saturating_sub(1) + 2 * tape.pick(2) } else { term }
+        if tape.pick(2) == 0 { batch.push(.Claim { group: move group, term: std.num.max(some, term.saturating_sub(1)) + 1 }) }
+        else if some > 0 { batch.push(.Under { group: move group, term: some }) }
+        let s = now.clone()
+        if !s.apply(batch[0..]) { return true }
+    }
     false
 }
 
@@ -99,12 +132,13 @@ priv fn Trial.arrive(mut t: Trial) -> Result<Option<Shelf>, str> needs { Store }
     let batch: Vec<Change> = [.Put { name: "", record: Record { number: last + 1, whole: true, body: "{}" } }]
     if last > 0 { batch.push(.Drop { name: "", first: last, last }) }
     let _ = now.apply(batch[0..])
-    .Ok(if t.store(batch, now) { .Some(now) } else { .None })
+    match try t.store(batch, now) { .Ok(true) => .Ok(.Some(now)), .Ok(false) => .Ok(.None), .Err(e) => .Err("a batch without a group got $e") }
 }
 
 /// Adds the changes of one actor.
 priv fn grow(mut now: Shelf, mut batch: Vec<Change>, mut tape: std.Tape) {
-    let name = name_at(1 + tape.pick(NAMES - 1))
+    // The terms are changed by claims only.
+    let name = name_at(1 + tape.pick(NAMES - 4))
     let all = now.read(name, 0, MAX_RECORD)
     let first = if all.len() > 0 { all[0].number } else { 0 }
     let last = if all.len() > 0 { all[all.len() - 1].number } else { 0 }
@@ -129,11 +163,11 @@ priv fn Trial.limits(mut t: Trial) -> Option<str> needs { Store } {
     for i in 0..5000u64 { large.push(.Put { name: "many", record: Record { number: i + 1, whole: false, body: "$i" } }) }
     let after = now.clone()
     let _ = after.apply(large[0..])
-    if !t.store(large, after) { return .Some("a batch with two records of $MAX_RECORD bytes and 5000 others is refused") }
+    if (try t.store(large, after)) != .Ok(true) { return .Some("a batch with two records of $MAX_RECORD bytes and 5000 others is refused") }
     if (try Store.read("large", 0, 2)).ok() != .Some(after.read("large", 0, 2)) { return .Some("a record of $MAX_RECORD bytes comes back differently") }
     if (try Store.read("many", 2000, 1000)).ok() != .Some(after.read("many", 2000, 1000)) { return .Some("a thousand records come back differently") }
     let gone: Vec<Change> = [.Drop { name: "large", first: 1, last: 1 }, .Drop { name: "larger", first: 1, last: 1 }, .Drop { name: "many", first: 1, last: 5000 }]
-    if !t.store(gone, now) { return .Some("removing is refused") }
+    if (try t.store(gone, now)) != .Ok(true) { return .Some("removing is refused") }
     if (try Store.read("many", 0, 1)).ok() != .Some([]) { return .Some("a removed record is still there") }
     .None
 }

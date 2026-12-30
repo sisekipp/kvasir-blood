@@ -101,3 +101,63 @@ test "postgres: a server that does not answer is given up" {
         }
     }
 }
+
+fn put(name: str, number: u64) -> kvasir.persist.Change { .Put { name: name.clone(), record: kvasir.persist.Record { number, whole: false, body: "1" } } }
+
+test "postgres: shared, it keeps every promise" {
+    provide { std.sys.Host, std.tasks.PoolTasks, crypto.Unaudited, tls.Unaudited } {
+    let .Some(url) = place("shared") else { return }
+    let wrong = provide { Shared(url) } { kvasir.persist.check_store(2) }
+    if wrong is .Some(x) { std.test.fail_msg(x) }
+    }
+}
+
+test "postgres: shared by two programs, and one takes over from the other" {
+    provide { std.sys.Host, std.tasks.PoolTasks, crypto.Unaudited, tls.Unaudited } {
+    let .Some(url) = place("two") else { return }
+    provide { Shared(url) } {
+        kvasir.persist.Store.reopen()?
+        kvasir.persist.Store.append([.Claim { group: "a", term: 3 }, .Claim { group: "b", term: 1 }])?
+        kvasir.persist.Store.append([.Under { group: "a", term: 3 }, put("a1", 1)])?
+        provide { Shared(url) } {
+            kvasir.persist.Store.reopen()?
+            assert (try kvasir.persist.Store.append([.Claim { group: "a", term: 2 }])) == .Err(.Outdated)
+            kvasir.persist.Store.append([.Claim { group: "a", term: 4 }])?
+            assert kvasir.persist.Store.read("a1", 0, 9)?.len() == 1
+            provide { Postgres(url) } { assert (try kvasir.persist.Store.reopen()) == .Err(.Locked) }
+        }
+        // The first one learns it, nothing of its batch is there, and the rest goes on.
+        assert (try kvasir.persist.Store.append([.Under { group: "a", term: 3 }, .Under { group: "b", term: 1 }, put("a1", 2), put("b1", 1)])) == .Err(.Outdated)
+        assert kvasir.persist.Store.read("b1", 0, 9)?.len() == 0 && kvasir.persist.Store.read("a1", 0, 9)?.len() == 1
+        kvasir.persist.Store.append([.Under { group: "b", term: 1 }, put("b1", 1)])?
+        assert kvasir.persist.Store.read(kvasir.persist.term_name("a"), 0, 9)?[0].number == 4
+    }
+    provide { Postgres(url) } { provide { Shared(url) } { kvasir.persist.Store.reopen()? }; assert (try kvasir.persist.Store.reopen()) == .Ok(()) }
+    }
+}
+
+test "postgres: whoever claims waits for a batch that is just being stored" {
+    provide { std.sys.Host, std.tasks.PoolTasks, crypto.Unaudited, tls.Unaudited } {
+    let .Some(url) = place("claims") else { return }
+    provide { Shared(url) } { kvasir.persist.Store.reopen()?; kvasir.persist.Store.append([.Claim { group: "a", term: 1 }])? }
+    // What the owner before does, up to the moment before it is safe.
+    let c = pg.Config.from_url(url)?
+    let other = pg.connect(c)?
+    let _ = try other.simple_query("BEGIN; ${under("('${kvasir.persist.term_name("a")}',1)", 1)} INSERT INTO kvasir_record VALUES ('a1', 1, false, 'late')")
+    let seen: std.sync.Atomic<u64> = std.sync.Atomic.new(9u64)
+    scope {
+        let next = fork {
+            provide { Shared(url) } {
+                let got = try kvasir.persist.Store.reopen()
+                if got.is_ok() && (try kvasir.persist.Store.append([.Claim { group: "a", term: 2 }])).is_ok() { if (try kvasir.persist.Store.read("a1", 0, 9)) is .Ok(r) { seen.store(r.len(), .Release) } }
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(300))
+        assert seen.load(.Acquire) == 9
+        let _ = try other.simple_query("COMMIT")
+        next.join_ok()
+    }
+    assert seen.load(.Acquire) == 1
+    pg.Conn.close(move other)
+    }
+}

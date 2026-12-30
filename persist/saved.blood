@@ -14,6 +14,11 @@ pub enum SaveError {
     NoAnswer,
     /// The journal has ended.
     NoJournal,
+    /// Somebody else owns the group of this actor now, and `term` is the latest one. Do not start this
+    /// actor again under the old title.
+    Lost { term: u64 },
+    /// Several programs use this store, so every actor needs a `Title`.
+    NoTitle,
     /// Somebody else has recovered under this name since. Two living actors must not have the same.
     Taken,
     /// The record with this number does not fit the types of the application.
@@ -51,6 +56,7 @@ pub struct Saving {
 pub struct Saved<S, E, X, M> {
     priv key: u64,
     priv name: str,
+    priv title: Option<Title>,
     priv journal: kvasir.actor.Ref<Call<M>>,
     priv saving: Saving,
     priv blank: S,
@@ -89,16 +95,17 @@ pub struct Saved<S, E, X, M> {
 @derive(Copy, Eq, Hash, Show) priv enum Phase { Reading { from: u64 }, Ready }
 
 /// Stores under `name`, which no other living actor uses, and begins with `blank` if there is
-/// nothing. `key` is the number of a timer that nothing else in this actor uses.
-pub fn Saved.new<S: std.Clone, E, X, M>(key: u64, name: str, journal: kvasir.actor.Ref<Call<M>>, blank: S, saving: Saving = Saving {}) -> Saved<S, E, X, M> {
+/// nothing. `key` is the number of a timer that nothing else in this actor uses. An actor of a cluster
+/// passes on the `title` that it was given.
+pub fn Saved.new<S: std.Clone, E, X, M>(key: u64, name: str, journal: kvasir.actor.Ref<Call<M>>, blank: S, saving: Saving = Saving {}, title: Option<Title> = .None) -> Saved<S, E, X, M> {
     Saved {
-        key, name: name.clone(), journal, saving, blank: blank.clone(), state: blank.clone(), term: 0, phase: .Reading { from: 0 }, line: [], forgets: false,
+        key, name: name.clone(), title: title.clone(), journal, saving, blank: blank.clone(), state: blank.clone(), term: 0, phase: .Reading { from: 0 }, line: [], forgets: false,
         first: 0, last: 0, since: 0, piece: .None, made: 0, sent: 0, safe: 0, waits: [], free: [], asked: .None, trouble: if is_name(name) { .None } else { .Some(.BadName) }, logs: false, must: false, read: .None, events: [],
     }
 }
 
 /// For `renew`: the same again. It forgets the state and gets it back from the journal.
-pub fn Saved.renewed<S: std.Clone, E, X, M>(s: Saved<S, E, X, M>) -> Saved<S, E, X, M> { Saved.new(s.key, s.name, s.journal, s.blank, s.saving) }
+pub fn Saved.renewed<S: std.Clone, E, X, M>(s: Saved<S, E, X, M>) -> Saved<S, E, X, M> { Saved.new(s.key, s.name, s.journal, s.blank, s.saving, s.title) }
 
 /// The state, with all events. While the actor recovers, it is not complete.
 pub fn Saved.state<S, E, X, M>(s: Saved<S, E, X, M>) -> view S from { s } { s.state }
@@ -166,6 +173,8 @@ pub fn Saved.heard<S: Remembers<E> + std.Json + std.Storable, E: std.Json + std.
     match move what {
         .Kept => s.safe = s.sent
         .Taken => s.trouble = .Some(.Taken)
+        .Lost { term } => s.trouble = .Some(.Lost { term })
+        .NoTitle => s.trouble = .Some(.NoTitle)
         .Refused(e) => s.trouble = .Some(.Store(e))
         .Page { term, records, more, logs } => {
             s.term = term
@@ -174,7 +183,7 @@ pub fn Saved.heard<S: Remembers<E> + std.Json + std.Storable, E: std.Json + std.
             s.phase = if more { .Reading { from: s.last + 1 } } else { .Ready }
         }
         // Answers to a `Reader`.
-        .News { .. } | .Later | .NoLog | .Missing => {}
+        .News { .. } | .Later | .NoLog | .Missing | .Claimed => {}
     }
     true
 }
@@ -250,7 +259,7 @@ pub fn Saved.flow<S: std.Json, E, X, A: ?Discard + std.Portable + std.Storable, 
 ) -> Result<kvasir.actor.Next, SaveError> needs { std.sys.Clock } {
     if s.asked is .None && s.trouble is .None {
         match s.phase {
-            .Reading { from } => s.send(.Read { name: s.name.clone(), term: s.term, from }, c)
+            .Reading { from } => s.send(.Read { name: s.name.clone(), term: s.term, from, title: s.title.clone() }, c)
             .Ready => {
                 if s.piece is .None && s.sent != s.made { s.piece = .Some(s.pack()) }
                 if s.trouble is .None { if move std.mem.take(mut s.piece) is .Some(p) { s.send(.Store(move p), c) } }

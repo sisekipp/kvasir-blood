@@ -1,0 +1,156 @@
+/// Two journals that use one store, as two programs do, and groups of accounts that change their
+/// owner while the old one goes on.
+namespace kvasir.persist
+
+/// A store that both journals see. `at` is its place outside of the actors.
+layer Common(at: u64): Store {
+    fn append(changes: [Change]) fails { StoreError } { if (std.hot.with_box_mut<Shelf, Option<StoreError>>(at) { mut s => s.append(changes) }) is .Some(e) { fail e } }
+    fn read(name: str, from: u64, most: u64) -> Vec<Record> fails { StoreError } { std.hot.with_box_mut<Shelf, Vec<Record>>(at) { mut s => s.read(name, from, most) } }
+    fn reopen() fails { StoreError } {}
+    fn shares() -> bool { true }
+}
+@derive(Copy) struct Towns { at: u64 }
+impl kvasir.actor.App<Bank, Bm, SaveError> for Towns {
+    fn handle(t: Self, now: u64, mut s: Bank, move e: kvasir.actor.Event<Bm, SaveError>, c: kvasir.actor.Context<Bank, Bm, SaveError>) -> Result<kvasir.actor.Next, SaveError> { provide { kvasir.actor.RehearsalClock(now), Common(t.at) } { bank(mut s, move e, c) } }
+    fn decide(_t: Self, _s: Bank, f: SaveError, _p: kvasir.actor.Past) -> kvasir.actor.Directive { if f is .Lost { .. } || f is .NoTitle || f is .Store(.Shared) { .Stop } else { .Restart { after: std.time.Duration { ns: 0 } } } }
+    fn renew(_t: Self, move s: Bank) -> Bank { again(move s) }
+    fn finish(_t: Self, move _s: Bank, _x: kvasir.actor.Exit<SaveError>) -> Result<(), SaveError> { .Ok(()) }
+    fn discard(_t: Self, move _m: Bm) {}
+}
+struct Twins { r: kvasir.actor.Rehearsal<Towns, Bank, Bm, SaveError>, at: u64, books: Vec<kvasir.actor.Ref<Bm>> }
+fn twins(logged: bool = false) -> Twins {
+    let at = std.hot.box_new<Shelf>(Shelf.new())
+    let r = kvasir.actor.Rehearsal.open<Towns, Bank, Bm, SaveError>(Towns { at }, .{ max_actors: 200, mailbox: kvasir.actor.MailboxSize(64) })
+    let books: Vec<kvasir.actor.Ref<Bm>> = []
+    for _ in 0..2 { let j: Journal<Bm> = Journal.new(); books.push(r.start(Bank.Book(if logged { Journal.logged(move j) } else { move j }))) }
+    Twins { r: move r, at, books: move books }
+}
+fn twins_close(move t: Twins) { let Twins { r, at, .. } = move t; r.close(); std.hot.box_drop<Shelf>(at) }
+fn Twins.open(t: Twins, node: u64, name: str, title: Option<Title>) -> kvasir.actor.Ref<Bm> {
+    t.r.start(Bank.Acct(Acct { saved: Saved.new(KEY, name, t.books[node].narrow(), Purse { cents: 0 }, .{ whole_after: 4 }, title) }))
+}
+fn Twins.pay(t: Twins, to: kvasir.actor.Ref<Bm>) -> Option<kvasir.actor.AskId> { (t.r.ask(to, std.time.seconds(100), { move r: kvasir.actor.Reply<Bm> => Bm.Pay { cents: 1, reply: move r } })).ok() }
+fn Twins.heard(t: Twins) -> Vec<(kvasir.actor.AskId, u64)> {
+    let out: Vec<(kvasir.actor.AskId, u64)> = []
+    while move t.r.next() is .Some(e) { match move e { .Answered { ask, msg: .Is(n) } => out.push((ask, n)), .Unanswered { ask } => out.push((ask, LOST)), _ => {} } }
+    out
+}
+fn Twins.has(t: Twins, name: str) -> u64 {
+    let n: u64 = 0
+    for r in (std.hot.with_box_mut<Shelf, Vec<Record>>(t.at) { mut s => s.read(name, 0, 999) }) { n = if r.whole { sum_in(r.body).to_u64() } else { n + 1 } }
+    n
+}
+fn Twins.lives(t: Twins, who: kvasir.actor.Ref<Bm>) -> bool { let p = t.r.picture(); p.of(who.id()) is .Some(_) }
+fn title(group: str, term: u64) -> Option<Title> { .Some(Title { group: group.clone(), term }) }
+
+test "terms: the old owner is refused, and its other groups go on" {
+    let t = twins()
+    let a = t.open(0, "a", title("g", 3))
+    let b = t.open(0, "b", title("h", 1))
+    let _ = t.pay(a); let _ = t.pay(b)
+    t.r.settle()
+    assert t.heard().len() == 2
+    let next = t.open(1, "a", title("g", 4))
+    t.r.settle()
+    // Both arrive in one batch.
+    let (x, y) = (t.pay(a), t.pay(b))
+    t.r.advance(std.time.seconds(200))
+    let got = t.heard()
+    assert x is .Some(p) && y is .Some(q) && got.contains((q, 2)) && got.contains((p, LOST))
+    assert !t.lives(a) && t.lives(b)
+    let _ = t.pay(next)
+    t.r.settle()
+    assert t.heard()[0].1 == 2 && t.has("a") == 2 && t.has("b") == 2
+    twins_close(move t)
+}
+
+test "terms: a title that is too old is refused before anything is read" {
+    let t = twins()
+    let a = t.open(0, "a", title("g", 57))
+    t.r.settle()
+    let b = t.open(1, "a", title("g", 1))
+    t.r.settle()
+    assert t.lives(a) && !t.lives(b)
+    let _ = t.pay(a)
+    t.r.settle()
+    assert t.heard()[0].1 == 1
+    twins_close(move t)
+}
+
+test "terms: without a title nobody stores in a shared store, and it takes no log" {
+    let t = twins()
+    let a = t.open(0, "a", .None)
+    t.r.settle()
+    assert !t.lives(a)
+    twins_close(move t)
+    let u = twins(true)
+    u.r.settle()
+    assert !u.lives(u.books[0])
+    twins_close(move u)
+}
+
+/// How often the interesting situations came up.
+struct Count { moves: u64 = 0, heard: u64 = 0, late: u64 = 0 }
+fn relay(mut tape: std.Tape, mut n: Count) -> Option<str> {
+    let t = twins()
+    // Two groups with two accounts each. All who were ever started, with their account.
+    let terms: Vec<u64> = [1, 1]
+    let all: Vec<(kvasir.actor.Ref<Bm>, u64)> = []
+    let asked: Vec<(kvasir.actor.AskId, u64)> = []
+    let known: Vec<Vec<u64>> = [[], [], [], []]
+    for i in 0..4u64 { all.push((t.open(0, "a$i", title("g${i / 2}", 1)), i)) }
+    let wrong: Option<str> = .None
+    for _ in 0..60 {
+        match tape.pick(12) {
+            0 => {
+                let g = tape.pick(2)
+                terms[g] += 1
+                n.moves += 1
+                let node = tape.pick(2)
+                for i in 2 * g..2 * g + 2 { all.push((t.open(node, "a$i", title("g$g", terms[g])), i)) }
+            }
+            1 => { let _ = t.r.me().tell(all[tape.pick(all.len())].0, Bm.Fail) }
+            2 => { let _ = t.r.me().tell(t.books[tape.pick(2)], Bm.Fail) }
+            3 => t.r.settle()
+            4 | 5 | 6 => { let who = t.books[tape.pick(2)].id(); for _ in 0..tape.pick(4) { let _ = t.r.turn(who) } }
+            7 | 8 => { let who = all[tape.pick(all.len())].0.id(); for _ in 0..tape.pick(4) { let _ = t.r.turn(who) } }
+            // The latest owners and all others.
+            _ => { let (to, i) = all[tape.pick(all.len())]; if t.pay(to) is .Some(q) { asked.push((q, i)) } }
+        }
+        if check_relay(t, asked, mut known, mut n) is .Some(x) { wrong = .Some(x) }
+    }
+    t.r.advance(std.time.seconds(300))
+    if check_relay(t, asked, mut known, mut n) is .Some(x) { wrong = .Some(x) }
+    for i in 0..4u64 {
+        let best: u64 = 0
+        for k in known[i] { best = std.num.max(best, k) }
+        if t.has("a$i") < best { wrong = .Some("a$i has ${t.has("a$i")}, but $best were safe") }
+    }
+    n.late += t.r.picture().states().len().saturating_sub(6)
+    twins_close(move t)
+    wrong
+}
+fn check_relay(t: Twins, asked: Vec<(kvasir.actor.AskId, u64)>, mut known: Vec<Vec<u64>>, mut n: Count) -> Option<str> {
+    for (q, k) in t.heard() {
+        if k == LOST { continue }
+        for (a, i) in asked { if a == q {
+            // Every payment is one cent, so two with the same balance are two owners.
+            if known[i].contains(k) { return .Some("payment $k of a$i was confirmed twice") }
+            known[i].push(k)
+            n.heard += 1
+        } }
+    }
+    .None
+}
+test "terms: one course" (seed: u64, mut tape: std.Tape) {
+    let n = Count {}
+    if relay(mut tape, mut n) is .Some(x) { std.test.fail_msg("seed $seed: $x") }
+}
+test "terms: random courses with owners that come and go" {
+    let n = Count {}
+    for seed in 0..400u64 {
+        let tape = std.tape.fresh(seed)
+        if relay(mut tape, mut n) is .Some(x) { std.test.fail_msg("seed $seed: $x") }
+    }
+    if n.moves < 1000 || n.heard < 1000 { std.test.fail_msg("moves ${n.moves} heard ${n.heard} late ${n.late}") }
+}

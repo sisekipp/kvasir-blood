@@ -17,14 +17,20 @@ enum Flaw {
     Cuts,
     /// Mixes up names that begin alike.
     Prefix,
+    /// Does not look at the term, or loses it.
+    Anybody, NoTerm,
 }
 /// Refuses every tenth batch.
 layer Bad(flaw: Flaw): Store {
     let all: std.sync.Mutex<(Shelf, Shelf, u64)> = new_bad()
     defer drop_bad(move all)
-    fn append(changes: [Change]) fails { StoreError } { if !all.with({ mut s => bad_append(flaw, mut s, changes) }) { fail StoreError.Failed } }
+    fn append(changes: [Change]) fails { StoreError } {
+        let done = all.with({ mut s => let copy = s.0.clone(); let old = !(flaw is .Anybody) && copy.append(changes) == .Some(.Outdated); if old { 2u8 } else if bad_append(flaw, mut s, changes) { 0u8 } else { 1u8 } })
+        if done == 1 { fail StoreError.Failed } else if done == 2 { fail StoreError.Outdated }
+    }
     fn read(name: str, from: u64, most: u64) -> Vec<Record> fails { StoreError } { all.with { mut s => bad_read(flaw, s.0, name, from, most) } }
     fn reopen() fails { StoreError } { if flaw is .Early { all.with { mut s => s.0 = s.1.clone() } } }
+    fn shares() -> bool { false }
 }
 fn new_bad() -> std.sync.Mutex<(Shelf, Shelf, u64)> { std.sync.Mutex.new((Shelf.new(), Shelf.new(), 0u64)) }
 fn drop_bad(move m: std.sync.Mutex<(Shelf, Shelf, u64)>) { let _ = m.into_inner() }
@@ -40,6 +46,7 @@ fn bad_append(flaw: Flaw, mut s: (Shelf, Shelf, u64), changes: [Change]) -> bool
         .Keeps => { let some: Vec<Change> = []; for c in changes { if c is .Put { .. } { some.push(c.clone()) } }; for c in some { let _ = s.0.apply([c.clone()]) }; true }
         .Wipes => { for c in changes { if c is .Drop { name, .. } { for r in s.0.read(name, 0, 9999) { let _ = s.0.apply([.Drop { name: name.clone(), first: r.number, last: r.number }]) } } else { let _ = s.0.apply([c.clone()]) } }; true }
         .Cuts => { for c in changes { let _ = s.0.apply([match c { .Put { name, record } if record.body.len() > 50_000 => .Put { name: name.clone(), record: Record { body: "cut", ..record.clone() } }, _ => c.clone() }]) }; true }
+        .Anybody | .NoTerm => { let some: Vec<Change> = []; for c in changes { if !(c is .Under { .. }) && !(flaw is .NoTerm && c is .Claim { .. }) { some.push(c.clone()) } }; s.0.apply(some[0..]) || flaw is .Anybody }
         _ => s.0.apply(changes)
     }
 }
@@ -52,6 +59,7 @@ fn bad_read(flaw: Flaw, s: Shelf, name: str, from: u64, most: u64) -> Vec<Record
 test "check: the store in memory is one" (seed: u64) { assert provide { Memory } { check_store(seed) } == .None }
 
 test "check: failures alone are no reason" {
+    let refused: u64 = 0
     // The last part does not allow any, so this takes only the lives.
     for seed in 0..20u64 {
         let tape = std.tape.fresh(seed)
@@ -59,12 +67,14 @@ test "check: failures alone are no reason" {
         provide { Bad(.None) } { for _ in 0..8 { assert t.life(mut tape, 40) == .None } }
         // A batch that changes nothing in the end counts as kept.
         assert t.batches > 20 && t.lost > 0 && t.kept < t.lost
+        refused += t.refused
     }
+    assert refused > 10
 }
 
 test "check: every flaw is found" {
     let left: Vec<str> = []
-    for (name, flaw) in [("half", Flaw.Half), ("half and a failure", .HalfFailed), ("keeps", .Keeps), ("wipes", .Wipes), ("early", .Early), ("few", .Few), ("turned", .Turned), ("cuts", .Cuts), ("prefix", .Prefix)] {
+    for (name, flaw) in [("half", Flaw.Half), ("half and a failure", .HalfFailed), ("keeps", .Keeps), ("wipes", .Wipes), ("early", .Early), ("few", .Few), ("turned", .Turned), ("cuts", .Cuts), ("prefix", .Prefix), ("anybody", .Anybody), ("no term", .NoTerm)] {
         let found = false
         for seed in 0..10u64 {
             let tape = std.tape.fresh(seed)
