@@ -24,8 +24,11 @@ There is no language of its own for flows. `map` and `filter` are a line in a lo
 ```rust
 Package {
     name: "my.app"
-    deps: [Dep { name: "kvasir.actor", source: .Path { path: "../kvasir-blood/actor" }, caps: [] }, Dep { name: "kvasir.stream", source: .Path { path: "../kvasir-blood/stream" }, caps: [] }]
-    caps: [.Scheduler, .Clock]
+    deps: [
+        Dep { name: "kvasir.actor", source: .Git { url: "https://github.com/sisekipp/kvasir-blood.git", tag: "v0.1.0", path: "actor" }, caps: [.Clock, .Scheduler] },
+        Dep { name: "kvasir.stream", source: .Git { url: "https://github.com/sisekipp/kvasir-blood.git", tag: "v0.1.0", path: "stream" }, caps: [.Clock, .Scheduler] },
+    ]
+    caps: [.Scheduler, .Clock, .Stdio]
 }
 ```
 

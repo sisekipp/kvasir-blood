@@ -5,7 +5,7 @@
   <img src="docs/assets/banner-light.svg" alt="Kvasir. Actors for the Blood language. One blood, many vessels." width="860">
 </picture>
 
-[**Start here**](docs/guide/index.md) · [Actors](actor/README.md) · [Streams](stream/README.md) · [Persistence](persist/README.md) · [Views](persist/README.md#the-events-of-all-actors) · [Remoting](remote/README.md) · [Reliable delivery](delivery/README.md) · [Cluster](cluster/README.md) · [Plan](#the-plan) · [How fast](#how-fast) · [Design](openspec/changes/archive/2026-12-29-actor-core/design.md) · [Working on it](#working-on-it)
+[**Start here**](docs/guide/index.md) · [Actors](actor/README.md) · [Streams](stream/README.md) · [Persistence](persist/README.md) · [Views](persist/README.md#the-events-of-all-actors) · [Remoting](remote/README.md) · [Reliable delivery](delivery/README.md) · [Cluster](cluster/README.md) · [Plan](#the-plan) · [Add it](#add-it) · [How fast](#how-fast) · [Design](openspec/changes/archive/2026-12-29-actor-core/design.md) · [Working on it](#working-on-it)
 
 </div>
 
@@ -69,8 +69,23 @@ fn receive(mut a: Account, m: Msg) -> kvasir.actor.Next fails { Overdrawn } {
 }
 ```
 
-`run` starts it and returns when it has ended. New to actors? [Start here](docs/guide/index.md). [The guide](actor/README.md) has all the details, and [`examples`](examples) has whole
-programs. You need Blood 0.0.28:
+`run` starts it and returns when it has ended. New to actors? [Start here](docs/guide/index.md). [The guide](actor/README.md) has all the
+details, and [`examples`](examples) has whole programs.
+
+## Add it
+
+You need Blood 0.0.28. In a new project:
+
+```sh
+blood pkg add github:sisekipp/kvasir-blood@v0.1.0 --path actor --name kvasir.actor --caps .Clock,.Scheduler
+```
+
+The other packages are added in the same way. Each guide says under "Add it" what its package needs:
+[streams](stream/README.md#add-it), [persistence](persist/README.md#add-it), [remoting](remote/README.md#add-it),
+[reliable delivery](delivery/README.md#add-it), [cluster](cluster/README.md#add-it) and, for your tests, [the testkit](actor/README.md#every-order).
+What changes from version to version is in the [changelog](CHANGELOG.md).
+
+To look around first, fetch this repository and start an example:
 
 ```sh
 blood run kvasir.examples.account.main
@@ -190,6 +205,7 @@ checks/deliver.py                               # two programs that both store a
 checks/town.py                                  # a cluster whose programs are killed, stopped and cut off
 checks/run.sh                                   # programs that must not compile, or must end in a certain way
 python3 checks/docs.py                          # the code in the documentation is the code of the examples
+python3 checks/use.py                           # every package can be added to a new project, as the guides say
 ```
 
 The tests of PostgreSQL need a server with an empty database. Without `KVASIR_POSTGRES=postgres://…` they are skipped, and the
@@ -205,3 +221,10 @@ openspec validate --all --strict
 ```
 
 With a coding agent, start with `/openspec-explore` or `/openspec-propose`.
+
+## License
+
+Copyright 2026 The Kvasir Authors. [Apache License 2.0](LICENSE). Kvasir takes ideas from Pekko, but no code.
+
+A program with `kvasir.cluster` also contains [Blood Pact](https://github.com/thevilledev/blood-pact), which has the same license and wants you to
+pass on [its notice](cluster/README.md#licenses). The font in the film is JetBrains Mono, under the [SIL Open Font License](docs/film/jetbrains-mono-OFL.txt).

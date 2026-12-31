@@ -36,44 +36,26 @@ The first start takes a while, because Blood compiles everything once. [Several 
 
 ## Add it to your project
 
-Kvasir becomes a folder in your own workspace. Blood wants all folders of a workspace inside of it, so add the repository as a Git submodule:
+Each part of Kvasir is a package of its own. For your first program you need the one with the actors:
 
 ```sh
-mkdir my-project && cd my-project && git init
-git submodule add https://github.com/sisekipp/kvasir-blood kvasir
-mkdir app
+blood new office && cd office
+blood pkg add github:sisekipp/kvasir-blood@v0.1.0 --path actor --name kvasir.actor --caps .Clock,.Scheduler
 ```
 
-Name the packages that you use in `workspace.blood`:
+`--caps` is what the package may use at most. Actors need the time (`.Clock`) and threads (`.Scheduler`). They cannot open a file or a connection, and the
+compiler checks that.
 
-```rust
-Workspace {
-    members: ["app", "kvasir/actor", "kvasir/testkit"]
-    toolchain: "0.0.28"
-}
-```
-
-And in `app/package.blood`, say that your program may use them:
-
-```rust
-Package {
-    name: "app"
-    entry: "app.main"
-    deps: [Dep { name: "kvasir.actor", source: .Path { path: "../kvasir/actor" }, caps: [] }]
-    test_deps: [Dep { name: "kvasir.testkit", source: .Path { path: "../kvasir/testkit" }, caps: [] }]
-    caps: [.Scheduler, .Clock, .Stdio]
-}
-```
-
-`caps` is what your program is allowed to do. Actors need threads (`.Scheduler`) and the time (`.Clock`), and `.Stdio` lets you print
-something. A package with `caps: []` gets nothing by itself. It cannot open a file or a connection, and the compiler checks that.
-
-Copy [`examples/seats.blood`](../../examples/seats.blood) to `app/main.blood`, and change its line `namespace kvasir.examples.seats` to `namespace app`. Then:
+For your tests, add the part that [plays them in every order](testing-actors.md#every-order):
 
 ```sh
-blood pkg lock     # writes down the exact versions of everything
-blood check        # does it compile?
-blood run app.main
+blood pkg add github:sisekipp/kvasir-blood@v0.1.0 --path testkit --name kvasir.testkit --caps .Clock,.Scheduler --test
+```
+
+Copy [`examples/seats.blood`](../../examples/seats.blood) to `main.blood`, and change its line `namespace kvasir.examples.seats` to `namespace office`. Then:
+
+```sh
+blood run
 ```
 
 ```text
@@ -84,30 +66,28 @@ blood run app.main
 
 That is [your first actor](first-actor.md).
 
-> [!NOTE]
-> `blood pkg add github:…` does not work for Kvasir yet. Its packages refer to each other by folder, and Blood 0.0.28 refuses that in a package it
-> has downloaded.
-
 ## More packages
 
-Every other package works the same way: one more folder in `members`, one more line in `deps`, and `blood pkg lock`. If it needs something from
-outside, you allow it in its line and in your own `caps`.
+| Package | Folder | For |
+| --- | --- | --- |
+| `kvasir.stream` | `stream` | [Many small things between actors](../../stream/README.md#add-it) |
+| `kvasir.persist` and a store | `persist`, `persist_files`, … | [State that stays](../../persist/README.md#add-it) |
+| `kvasir.remote` | `remote` | [Two programs](../../remote/README.md#add-it) |
+| `kvasir.delivery` | `delivery` | [Messages that are kept](../../delivery/README.md#add-it) |
+| `kvasir.cluster` | `cluster` | [Several programs as one](../../cluster/README.md#add-it) |
 
-| Package | Folder | Also needs these folders | `caps` in its line |
-| --- | --- | --- | --- |
-| `kvasir.stream` | `stream` | `actor` | `[]` |
-| `kvasir.persist` | `persist` | `actor` | `[]` |
-| `kvasir.persist.files` | `persist_files` | `persist` | `[.Fs]` |
-| `kvasir.remote` | `remote` | `actor` | `[.Clock, .Net, .Random]` |
-| `kvasir.delivery` | `delivery` | `actor` | `[.Clock]` |
+The links lead to what you have to write into `package.blood` for each of them. Three rules:
 
-Each [guide](index.md#the-packages) has the whole entry under "Add it", also for SQLite, PostgreSQL and the cluster.
+- **Name every package that you use**, also if another one brings it along. All of them need the same version.
+- **Run `blood pkg lock`** after you have changed `package.blood` by hand. It writes down the exact versions.
+- **A store needs a `Grant`** as well, because it uses a package of Blood that opens files or connections. Without it, Blood says what is missing.
 
 ## Update
 
+Put the new version into each line of `package.blood`, and then:
+
 ```sh
-git -C kvasir pull origin main
 blood pkg lock && blood check && blood test
 ```
 
-Read what has changed before you do that. As long as there is no version 1.0, a new version can break your program.
+Read the [changelog](../../CHANGELOG.md) before. Until version 1.0, a new version can break your program.

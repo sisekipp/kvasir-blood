@@ -121,7 +121,7 @@ Note the last case. An actor that does not answer in time becomes a 503, and not
 time in which the actor works on it counts. For long work, answer at once and let the visitor ask again later.
 
 > [!NOTE]
-> A program with `http` needs one more permission in its `workspace.blood`. [This one](../../workspace.blood) has it.
+> `blood pkg add http` prints the lines that your `package.blood` needs, also the permissions that `http` wants.
 
 ## End properly with Ctrl-C
 

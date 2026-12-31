@@ -23,7 +23,7 @@ Blood's compiler refuses a lot, and usually says what to do. These are the messa
 | `no Json impl` for a `Ref` or a `Reply` | You want to send it to another program | Send a name instead. An address only means something in its own program |
 | `cannot be captured by a par_map / parallel task closure` | A service that handlers use must be fit for several threads | Declare it as a [`shareable service`](https://github.com/anomalyco/blood/blob/v0.0.28/docs/guide/concurrency.md) |
 | `external dependency … needs blood pkg lock` | You have added a package | `blood pkg lock` |
-| `external package dependencies must use locked names, not paths` | You have added Kvasir with `blood pkg add` | [Add it as a folder](installation.md#add-it-to-your-project) |
+| `needs std.sys.Clock (.Clock), which its external package was not granted` | The line of a Kvasir package allows too little | `caps: [.Clock, .Scheduler]` in that line. Each guide says it under [Add it](../../actor/README.md#add-it) |
 
 ## It stands still
 
