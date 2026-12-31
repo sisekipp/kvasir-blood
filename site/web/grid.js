@@ -226,6 +226,7 @@ export async function grid(story) {
   const fleet = new Worker(new URL('fleet.js', import.meta.url), { type: 'module' });
   const heardOut = story.querySelector('[data-heard]'), powerOut = story.querySelectorAll('[data-power]');
   let kw = 0, heard = 0, shown = 0;
+  const wayOut = story.querySelector('[data-way]');
   fleet.onmessage = ({ data }) => {
     if (data.failed) { document.documentElement.classList.add('no-live'); return; }
     for (let i = 0; i < N; i++) want[i] = data.seen[i];
@@ -382,7 +383,9 @@ export async function grid(story) {
       wave = to >= R ? -1 : to;
     }
     shown = still ? kw : mix(shown, kw, 1 - Math.exp(-dt * 4));
-    powerOut.forEach((p) => { p.textContent = (shown / 1000).toFixed(1); });
+    // Homes that fill up take more than the others give.
+    powerOut.forEach((p) => { p.textContent = Math.abs(shown / 1000).toFixed(1); });
+    wayOut.textContent = shown < 0 ? 'from the grid' : 'to the grid';
 
     const soft = still ? 1 : 1 - Math.exp(-dt * 5);
     for (const [i, m] of mood.entries()) {
