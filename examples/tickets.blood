@@ -1,0 +1,142 @@
+/// The second program of the tutorial: customers hold a seat, and pay for it in time or lose it.
+///
+///     blood run kvasir.examples.tickets.main
+namespace kvasir.examples.tickets
+
+/// What the hall can be told.
+@derive(Eq, Hash, Show)
+enum HallMsg {
+    /// Keeps a seat for a moment.
+    Hold { seat: u64, reply: kvasir.actor.Reply<Answer> },
+    /// Pays for a seat. `hold` is the number that came with it.
+    Pay { seat: u64, hold: u64, reply: kvasir.actor.Reply<Answer> },
+}
+/// What the hall answers.
+@derive(Copy, Eq, Hash, Show) enum Answer { Held { hold: u64 }, Taken, Ticket, TooLate }
+
+/// All messages of the program.
+@derive(Eq, Hash, Show) enum Msg { Hall(HallMsg), Answer(Answer) }
+impl kvasir.actor.Protocol<Msg> for HallMsg { fn wrap(move m: Self) -> Msg { .Hall(move m) } }
+impl kvasir.actor.Protocol<Msg> for Answer { fn wrap(move a: Self) -> Msg { .Answer(a) } }
+
+@derive(Copy, Eq, Hash, Show) enum Seat { Free, Held { hold: u64 }, Sold }
+@derive(Copy, Eq, Hash, Show) enum Mood { Waits, Thinks { hold: u64 }, Pays, Happy, Unlucky }
+@derive(Copy, Eq, Hash, Show) enum Failure { NoPlace }
+
+/// All kinds of actors, with what each of them knows.
+@derive(Eq, Hash, Show)
+enum Actor {
+    /// Starts the hall and a customer for each wish, and stays until the end.
+    Manager { seats: u64, wishes: Vec<Wish> },
+    Hall { seats: Vec<Seat>, holds: u64 },
+    Customer { hall: kvasir.actor.Ref<HallMsg>, wish: Wish, mood: Mood },
+}
+/// Which seat somebody wants, and how long they think before they pay. In milliseconds.
+@derive(Copy, Eq, Hash, Show) struct Wish { seat: u64, thinks: i64 }
+
+/// How long a seat is kept without a payment.
+const PATIENCE: i64 = 100
+/// The number of the customer's timer. The hall has one for each seat, with the number of the seat.
+const DECIDED: u64 = 0
+
+fn hall(mut seats: Vec<Seat>, mut holds: u64, move e: kvasir.actor.Event<Msg, Failure>, c: kvasir.actor.Context<Actor, Msg, Failure>) needs { std.sys.Clock } {
+    match move e {
+        .Message(.Hall(.Hold { seat, reply })) => {
+            if seat >= seats.len() || seats[seat] != Seat.Free { let _ = c.answer(move reply, Answer.Taken); return }
+            holds += 1
+            seats[seat] = .Held { hold: holds }
+            let _ = c.set_timer(seat, std.time.millis(PATIENCE))
+            let _ = c.answer(move reply, Answer.Held { hold: holds })
+        }
+        .Message(.Hall(.Pay { seat, hold, reply })) => {
+            // Somebody else may hold the seat by now. The number tells them apart.
+            if seat >= seats.len() || seats[seat] != (Seat.Held { hold }) { let _ = c.answer(move reply, Answer.TooLate); return }
+            seats[seat] = .Sold
+            let _ = c.cancel_timer(seat)
+            let _ = c.answer(move reply, Answer.Ticket)
+        }
+        // Nobody has paid in time.
+        .Timer { key } => seats[key] = .Free
+        _ => {}
+    }
+}
+
+fn customer(to: kvasir.actor.Ref<HallMsg>, wish: Wish, mood: Mood, move e: kvasir.actor.Event<Msg, Failure>, c: kvasir.actor.Context<Actor, Msg, Failure>) -> Mood needs { std.sys.Clock } {
+    let seat = wish.seat
+    match move e {
+        .Started => {
+            if (c.ask(to, std.time.seconds(1), { move reply: kvasir.actor.Reply<Answer> => HallMsg.Hold { seat, reply: move reply } })).is_err() { return .Unlucky }
+            .Waits
+        }
+        .Answered { msg: .Answer(.Held { hold }), .. } => {
+            let _ = c.set_timer(DECIDED, std.time.millis(wish.thinks))
+            .Thinks { hold }
+        }
+        .Timer { .. } => {
+            let .Thinks { hold } = mood else { return mood }
+            if (c.ask(to, std.time.seconds(1), { move reply: kvasir.actor.Reply<Answer> => HallMsg.Pay { seat, hold, reply: move reply } })).is_err() { return .Unlucky }
+            .Pays
+        }
+        .Answered { msg: .Answer(.Ticket), .. } => .Happy
+        .Answered { .. } | .Unanswered { .. } => .Unlucky
+        _ => mood
+    }
+}
+
+fn handle(mut a: Actor, move e: kvasir.actor.Event<Msg, Failure>, c: kvasir.actor.Context<Actor, Msg, Failure>) -> Result<kvasir.actor.Next, Failure> needs { std.sys.Clock } {
+    match a {
+        .Manager { seats, wishes } => if e is .Started {
+            let opened: Result<kvasir.actor.Ref<HallMsg>, kvasir.actor.SpawnRefused<Actor>> = c.spawn(empty_hall(seats))
+            let .Ok(to) = opened else { return .Err(.NoPlace) }
+            for wish in wishes {
+                let came: Result<kvasir.actor.Ref<Answer>, kvasir.actor.SpawnRefused<Actor>> = c.spawn(Actor.Customer { hall: to, wish, mood: .Waits })
+                if came.is_err() { return .Err(.NoPlace) }
+            }
+        }
+        .Hall { seats, holds } => {
+            let (now, count) = (seats.clone(), holds)
+            hall(mut now, mut count, move e, c)
+            a = .Hall { seats: now, holds: count }
+        }
+        .Customer { hall, wish, mood } => {
+            let now = customer(hall, wish, mood, move e, c)
+            a = .Customer { hall, wish, mood: now }
+        }
+    }
+    .Ok(.Continue)
+}
+
+fn empty_hall(seats: u64) -> Actor {
+    let all: Vec<Seat> = []
+    for _ in 0..seats { all.push(.Free) }
+    .Hall { seats: move all, holds: 0 }
+}
+
+@derive(Copy, Eq, Show) struct Evening { sold: u64, happy: u64, unlucky: u64 }
+
+/// Lets the customers in, and counts after `open`.
+fn evening(places: u64, wishes: Vec<Wish>, open: std.time.Duration) -> Evening needs { std.tasks.Tasks, std.sys.Clock } {
+    let sum = std.sync.Mutex.new(Evening { sold: 0, happy: 0, unlucky: 0 })
+    let _ = kvasir.actor.run_beside<Actor, Msg, Failure>(Actor.Manager { seats: places, wishes: wishes.clone() }, .{ workers: 2 },
+        { (mut a: Actor, move e: kvasir.actor.Event<Msg, Failure>, c: kvasir.actor.Context<Actor, Msg, Failure>) -> Result<kvasir.actor.Next, Failure> => handle(mut a, move e, c) },
+        // Every state comes by here once, when its actor has ended.
+        { (move a: Actor, _why: kvasir.actor.Exit<Failure>) -> Result<(), Failure> => {
+            match a {
+                .Hall { seats, .. } => for x in seats { if x == Seat.Sold { sum.with { mut n => n.sold += 1 } } }
+                .Customer { mood, .. } => if mood == Mood.Happy { sum.with { mut n => n.happy += 1 } } else { sum.with { mut n => n.unlucky += 1 } }
+                .Manager { .. } => {}
+            }
+            .Ok(())
+        } },
+        { move _m: Msg => () },
+        { sys: kvasir.actor.System<Actor, Msg, Failure> => let _ = try std.tasks.sleep(open); sys.shutdown() })
+    sum.into_inner()
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Clock } {
+    // Two want the first seat, and the third customer thinks for too long.
+    let wishes: Vec<Wish> = [Wish { seat: 0, thinks: 20 }, Wish { seat: 0, thinks: 20 }, Wish { seat: 1, thinks: 200 }]
+    let e = provide { std.tasks.PoolTasks } { evening(2, wishes, std.time.millis(400)) }
+    std.sys.Stdio.eprintln("${e.sold} sold, ${e.happy} happy, ${e.unlucky} unlucky")
+    0
+}

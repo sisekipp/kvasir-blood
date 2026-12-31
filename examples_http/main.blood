@@ -1,0 +1,100 @@
+/// An actor behind a web server: requests come in from outside, and one actor sells the seats.
+///
+///     blood run kvasir.examples.http.main
+///     curl localhost:8080/seats
+///     curl localhost:8080/seats -d '{"seats": 2}'
+namespace kvasir.examples.http
+
+struct Office { free: u64 }
+enum Msg {
+    Buy { seats: u64, reply: kvasir.actor.Reply<Msg> },
+    Look(kvasir.actor.Reply<Msg>),
+    Left(u64),
+    SoldOut,
+}
+impl kvasir.actor.Protocol<Msg> for Msg { fn wrap(move m: Self) -> Msg { move m } }
+
+fn handle(mut o: Office, move e: kvasir.actor.Event<Msg, ()>, c: kvasir.actor.Context<Office, Msg, ()>) -> kvasir.actor.Next {
+    match move e {
+        .Message(.Look(reply)) => { let _ = c.answer(move reply, Msg.Left(o.free)) }
+        .Message(.Buy { seats, reply }) => {
+            if seats > o.free { let _ = c.answer(move reply, Msg.SoldOut); return .Continue }
+            o.free -= seats
+            let _ = c.answer(move reply, Msg.Left(o.free))
+        }
+        _ => {}
+    }
+    .Continue
+}
+
+/// What goes over HTTP.
+@derive(std.Json) struct Left { left: u64 }
+@derive(std.Json) struct Wish { seats: u64 }
+
+/// Answers one request. Whatever changes something is a question to the actor.
+fn respond(sys: kvasir.actor.System<Office, Msg, ()>, method: http.Method, path: str, body: str) -> http.Response {
+    if path != "/seats" { return http.Response.status(404) }
+    let office: kvasir.actor.Ref<Msg> = sys.root()
+    let outcome = match method {
+        .Get => sys.ask(office, std.time.seconds(1), { move reply: kvasir.actor.Reply<Msg> => Msg.Look(move reply) })
+        .Post => {
+            let .Ok(wish) = try std.json.decode<Wish>(body) else { return http.Response.status(400) }
+            sys.ask(office, std.time.seconds(1), { move reply: kvasir.actor.Reply<Msg> => Msg.Buy { seats: wish.seats, reply: move reply } })
+        }
+        _ => { return http.Response.status(405) }
+    }
+    match move outcome {
+        .Ok(.Left(left)) => http.Response.json(200, Left { left })
+        .Ok(.SoldOut) => http.Response.status(409)
+        // Too much to do, or the program is about to end.
+        _ => http.Response.status(503)
+    }
+}
+
+/// Connects `respond` with the web server of Blood.
+struct Door { sys: view kvasir.actor.System<Office, Msg, ()> }
+impl http.Handler for Door {
+    fn check_head(mut _d: Self, _head: http.RequestHead, _rx: [u8], _date: [u8], mut _tx: std.bytes.Bytes) -> bool { true }
+    fn handle(mut d: Self, req: http.WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
+        let body = std.bytes.to_str(rx[req.body.off..req.body.off + req.body.len]) ?? ""
+        http.write_response(mut tx, respond(d.sys, req.head.method, http.path(rx, req.head), body), date, close, .Full)
+    }
+}
+
+/// Runs the actor, and calls `serve` beside it. The office closes when that returns.
+fn open_office(free: u64, serve: (kvasir.actor.System<Office, Msg, ()>) -> ()) needs { std.tasks.Tasks, std.sys.Clock } {
+    let _ = kvasir.actor.run_beside<Office, Msg, ()>(Office { free }, .{ workers: 2 },
+        { (mut o: Office, move e: kvasir.actor.Event<Msg, ()>, c: kvasir.actor.Context<Office, Msg, ()>) -> Result<kvasir.actor.Next, ()> => .Ok(handle(mut o, move e, c)) },
+        { (move _o: Office, _why: kvasir.actor.Exit<()>) -> Result<(), ()> => .Ok(()) },
+        { move _m: Msg => () },
+        { sys: kvasir.actor.System<Office, Msg, ()> => serve(sys); sys.shutdown() })
+}
+
+/// Answers requests until the work around it is cancelled.
+fn serve(sys: kvasir.actor.System<Office, Msg, ()>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let listener = http.listen(8080)?
+    defer { std.sys.Net.close(move listener) ?? () }
+    let door = Door { sys }
+    http.serve_handler(listener, mut door, http.Config {}, 256)?
+}
+
+/// Everything there is, until Ctrl-C or `SIGTERM`.
+fn work(signals: std.sys.SignalWatcher) needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio } {
+    scope {
+        let office = fork { open_office(100, { sys => try { serve(sys)? } catch { e => std.sys.Stdio.eprintln("the server has failed: $e") } }) }
+        while !office.is_finished() { if (try std.sys.Signals.wait(signals, .Some(200_000_000))) is .Ok(.Some(_)) { break } }
+        // The server stops, and the actor finishes what it is doing.
+        office.cancel()
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // Before anything else, because a thread that is there already would be ended by the signal.
+        let signals = match try std.sys.Signals.open([.Int, .Term]) { .Ok(w) => move w, .Err(e) => { std.sys.Stdio.eprintln("cannot wait for signals: $e"); return 1 } }
+        std.sys.Stdio.eprintln("http://localhost:8080/seats")
+        work(signals)
+        let _ = try std.sys.Signals.close(move signals)
+        0
+    }
+}

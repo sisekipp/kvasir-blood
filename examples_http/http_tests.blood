@@ -1,0 +1,20 @@
+namespace kvasir.examples.http
+
+/// What a visitor sees who wants 3, 3 and 2 seats.
+fn visit(sys: kvasir.actor.System<Office, Msg, ()>) -> Vec<str> {
+    let seen: Vec<str> = []
+    for wish in [3u64, 3, 2] {
+        let r = respond(sys, .Post, "/seats", "{\"seats\": $wish}")
+        seen.push("${r.status} ${std.bytes.to_str(r.body.as_bytes()) ?? ""}")
+    }
+    seen.push(std.bytes.to_str(respond(sys, .Get, "/seats", "").body.as_bytes()) ?? "")
+    seen.push("${respond(sys, .Post, "/seats", "two").status}")
+    seen
+}
+
+test "requests reach the actor, and it never sells too much" (seed: u64) {
+    let _ = seed
+    let seen: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } { open_office(5, { sys => let v = visit(sys); seen.with { mut s => s = v.clone() } }) }
+    assert seen.into_inner() == ["200 {\"left\":2}", "409 Conflict\n", "200 {\"left\":0}", "{\"left\":0}", "400"]
+}

@@ -1,0 +1,6 @@
+Package {
+    name: "kvasir.examples.http"
+    entry: "kvasir.examples.http.main"
+    deps: [Dep { name: "kvasir.actor", source: .Path { path: "../actor" }, caps: [] }, Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }]
+    caps: [.Scheduler, .Stdio, .Clock, .Fs, .Net, .Random, .Process, .Env]
+}
