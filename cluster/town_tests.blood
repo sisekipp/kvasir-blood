@@ -318,3 +318,38 @@ test "town: a look at the cluster" {
     for o in m.owners { assert o == .Some("n1") || o == .Some("n2") }
     r.close()
 }
+
+/// Three founders with disks, of which `broken` fail before a fourth node wants to join. Whether it is in, and how
+/// often a disk has refused something.
+fn with_broken(broken: Vec<str>) -> (bool, u64, Vec<News>) {
+    let at = std.hot.box_new<Disks>(Disks {})
+    let r = kvasir.actor.Rehearsal.open<Labs, Ua, Um, Uf>(Labs { disks: at }, kvasir.actor.Config { max_actors: 256 })
+    let hub = add_hub(r)
+    for i in 1..4 { let _ = add(r, Settings { note: .None, ..settings("n$i", 3, 8) }, hub) }
+    r.advance(secs(10))
+    assert news_of(r, "n1").contains(News.Joined)
+    std.hot.with_box_mut<Disks, ()>(at) { mut d => d.broken = broken.clone() }
+    let _ = add(r, Settings { note: .None, ..settings("n4", 3, 8) }, hub)
+    r.advance(secs(8))
+    // Whoever knows a page with it was told by a majority that it holds.
+    let is_in = false
+    for s in r.picture().states() { if s is .Part { part, .. } { if part.one is .Hall(b) { let h = b.view(); if h.council is .Some(c) { for m in c.page().members { if m.name == "n4" { is_in = true } } } } } }
+    let news = if broken.len() > 0 { news_of(r, broken[0]) } else { [] }
+    r.close()
+    let refused = std.hot.with_box_mut<Disks, u64>(at) { mut d => d.refused }
+    std.hot.box_drop<Disks>(at)
+    (is_in, refused, news)
+}
+test "town: a voter promises nothing that it could not write down" {
+    let (calm, none, _) = with_broken([])
+    assert calm && none == 0
+    // One disk is broken: its voter falls silent and says so, and the others go on.
+    let (one, refused, news) = with_broken(["n2"])
+    assert one && refused > 0 && news.contains(News.Mute(.CannotWrite))
+    // With two of three, nothing can be agreed on any more. A promise that is sent all the same would let the node in.
+    let pairs: Vec<Vec<str>> = [["n1", "n2"], ["n2", "n3"], ["n1", "n3"]]
+    for pair in pairs {
+        let (two, _, _) = with_broken(pair)
+        assert !two
+    }
+}

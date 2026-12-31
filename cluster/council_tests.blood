@@ -10,7 +10,7 @@ struct Den {
     /// Its clock shows this much more than the real time.
     ahead: u64, frozen: bool = false, side: u64 = 0, last: u64 = 0, rules: Rules,
     /// The slots that are open: slot, term, and when they will have ended, or 0.
-    open: Vec<(u64, u64, u64)> = [], news: Vec<News> = [], writes: u64 = 0, holds: bool = false, left: bool = false,
+    open: Vec<(u64, u64, u64)> = [], news: Vec<News> = [], writes: u64 = 0, holds: bool = false, left: bool = false, until: u64 = 0,
 }
 struct Flying { from: u64, to: u64, at: u64, body: Vec<u8> }
 struct Land {
@@ -59,6 +59,7 @@ fn Land.settle(mut l: Land, i: u64) {
     let c = x.clone()
     let t = l.clock(i)
     let w = c.work(t)
+    l.note_read(i, c)
     if w.note is .Some(n) { l.dens[i].note = .Some(n.clone()); l.dens[i].writes += 1 }
     for (to, body) in w.letters {
         if l.place(to) is .Some(k) {
@@ -108,7 +109,7 @@ fn Land.pass(mut l: Land, time: u64) {
         for f in sky {
             if f.at > l.now || l.dens[f.to].frozen { l.sky.push(f.clone()); continue }
             if l.dens[f.from].side != l.dens[f.to].side { continue }
-            if l.dens[f.to].council is .Some(c) { let d = c.clone(); let before = d.until(); d.hear(l.dens[f.from].name, f.body.view_of(), l.clock(f.to)); l.note_read(f.to, d, before); l.dens[f.to].council = .Some(move d); l.settle(f.to) }
+            if l.dens[f.to].council is .Some(c) { let d = c.clone(); d.hear(l.dens[f.from].name, f.body.view_of(), l.clock(f.to)); l.dens[f.to].council = .Some(move d); l.settle(f.to) }
         }
         for i in 0..l.dens.len() {
             if l.dens[i].frozen || l.dens[i].council is .None { continue }
@@ -132,8 +133,9 @@ fn Land.pass(mut l: Land, time: u64) {
 /// Whether this node runs with the start that is on the page, or with a later one.
 fn Land.is_alive(l: Land, m: Member) -> bool { if l.place(m.name) is .Some(i) { if l.dens[i].council is .Some(c) { return !l.dens[i].left && c.disk == m.disk && c.start >= m.start } }; false }
 /// A lease that got longer was the answer to a question. Its end says when that was asked.
-fn Land.note_read(mut l: Land, i: u64, c: Council, before: u64) {
-    if c.until() <= before { return }
+fn Land.note_read(mut l: Land, i: u64, c: Council) {
+    if c.until() <= l.dens[i].until { l.dens[i].until = c.until(); return }
+    l.dens[i].until = c.until()
     l.note_pages(c)
     let asked = c.until() - c.length() / 3 * 2 - l.dens[i].ahead - SEC
     l.calls.push(verify.Call.completed<Leaf>(l.calls.len().to_u16(), asked * 2, l.now * 2 + 1, 0, Leaf.Read(c.page().number)))
@@ -476,10 +478,12 @@ fn reading(seed: u64) -> (Land, u64) {
     for _ in 0..25 {
         l.pass((1 + t.pick(5)) * SEC)
         let i = t.pick(5)
-        match t.pick(6) {
+        match t.pick(7) {
+            // The leader sleeps for less than its lease, and meanwhile another one changes the page.
+            6 => { let k = l.lead(); if k < 5 { l.dens[k].frozen = true; if i != k { l.kill(i); l.pass(SEC); l.start(i) }; l.pass((4 + t.pick(5)) * SEC); l.dens[k].frozen = false; l.dens[k].open = [] } }
             0 => l.kill(i)
             1 => if l.dens[i].council is .Some(_) { l.dens[i].frozen = true }
-            2 => l.dens[i].side = 1
+            2 | 3 => { l.dens[i].side = 1; if t.pick(2) == 0 { l.dens[l.lead() % 5].side = 1 } }
             _ => for k in 0..5u64 { l.dens[k].side = 0; if l.dens[k].frozen { l.dens[k].frozen = false; l.dens[k].open = [] }; if l.dens[k].council is .None { l.start(k) } }
         }
         if l.dens[0].council is .Some(c) { let x = c.leader(); if leaders.len() == 0 || leaders[leaders.len() - 1] != x { leaders.push(x) } }

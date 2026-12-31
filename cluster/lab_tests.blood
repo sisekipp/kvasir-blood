@@ -100,8 +100,23 @@ fn Book.begins(mut b: Book, node: str, name: str, term: u64) {
 fn Book.ends(mut b: Book, node: str, name: str) { b.alive.retain { x => x.0 != node || x.1 != name } }
 fn Book.gets(mut b: Book, n: u64) { if b.got.contains(n) { b.wrong.push("$n was processed twice") }; b.got.push(n) }
 
-/// `at` is the place of a `Book`, or 0. One of `fails` events of the parts of the cluster fails, or none.
-@derive(Copy) struct Labs { at: u64 = 0, fails: u64 = 0 }
+/// The disks of all nodes: the latest note of each, and those that cannot be written any more.
+struct Disks { notes: Vec<(str, Vec<u8>)> = [], broken: Vec<str> = [], refused: u64 = 0 }
+layer DiskOf(at: u64, node: str): Notebook {
+    fn keeps() -> bool { true }
+    fn read() -> Option<Vec<u8>> fails { NotebookError } { std.hot.with_box_mut<Disks, Option<Vec<u8>>>(at) { mut d => { for x in d.notes { if x.0 == node { return .Some(x.1.clone()) } }; .None } } }
+    fn write(note: [u8]) fails { NotebookError } {
+        let is_written = std.hot.with_box_mut<Disks, bool>(at) { mut d => {
+            if d.broken.contains(node) { d.refused += 1; return false }
+            d.notes.retain { x => x.0 != node }
+            d.notes.push((node.clone(), note.to_vec()))
+            true
+        } }
+        if !is_written { fail NotebookError.Failed }
+    }
+}
+/// `at` is the place of a `Book`, or 0, and `disks` that of the `Disks`. One of `fails` events of the parts of the cluster fails, or none.
+@derive(Copy) struct Labs { at: u64 = 0, fails: u64 = 0, disks: u64 = 0 }
 impl kvasir.actor.App<Ua, Um, Uf> for Labs {
     fn handle(t: Self, now: u64, mut a: Ua, move e: kvasir.actor.Event<Um, Uf>, c: kvasir.actor.Context<Ua, Um, Uf>) -> Result<kvasir.actor.Next, Uf> {
         if t.at != 0 {
@@ -111,7 +126,8 @@ impl kvasir.actor.App<Ua, Um, Uf> for Labs {
             }
             if a is .Part { .. } { if t.fails != 0 && mixed(now ^ c.id().hash()) % t.fails == 0 { std.hot.with_box_mut<Book, ()>(t.at) { mut b => b.trips += 1 }; return .Err(.Asked) } }
         }
-        let r = provide { kvasir.actor.RehearsalClock(now), kvasir.remote.NoCable, NoNotebook } { step(mut a, move e, c) }
+        let owner = match a { .Part { node, .. } => node.clone(), .Node(n) => n.settings.node.clone(), _ => "" }
+        let r = if t.disks != 0 { provide { kvasir.actor.RehearsalClock(now), kvasir.remote.NoCable, DiskOf(t.disks, owner) } { step(mut a, move e, c) } } else { provide { kvasir.actor.RehearsalClock(now), kvasir.remote.NoCable, NoNotebook } { step(mut a, move e, c) } }
         if t.at != 0 { if a is .Part { node, part, news } { if news.len() > 0 { std.hot.with_box_mut<Book, ()>(t.at) { mut b => for n in news { b.news.push((node.clone(), n.clone())); if !(n is .In(_) || n is .WaitsFor(_)) { b.log.push("${now / MS} $node $n\n") } } }; a = .Part { node: node.clone(), part: part.clone(), news: [] } } } }
         r
     }
