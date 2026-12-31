@@ -60,12 +60,12 @@ fn Hall.handle<A: std.Portable + std.Storable, M: std.Portable + std.Storable + 
     match move e {
         .Timer { .. } => council.tick(now)
         .Message(m) => if Settles.unsettle(move m) is .Some(s) {
-            match move s.what {
+            match move Box.into_inner(move s.what) {
                 .Letter { from, bytes } => council.hear(from, bytes.view_of(), now)
                 .Leave => council.leave(now)
-                .Look(reply) => { let _ = c.answer(move reply, Say<M> { what: .Seen(map_from(council)) }) }
+                .Look(reply) => { let _ = c.answer(move reply, Say<M> { what: Box.new(What<M>.Seen(map_from(council))) }) }
                 .Heed { slot, number, open, waits, higher, reply } => if slot < h.places.len() {
-                    if h.places[slot].reply is .Some(old) { let _ = c.answer(old.clone(), Say<M> { what: .Never }) }
+                    if h.places[slot].reply is .Some(old) { let _ = c.answer(old.clone(), Say<M> { what: Box.new(What<M>.Never) }) }
                     h.places[slot].seen = number
                     h.places[slot].open = open
                     h.places[slot].waits = waits
@@ -77,7 +77,7 @@ fn Hall.handle<A: std.Portable + std.Storable, M: std.Portable + std.Storable + 
                 .Reach { number, gone, peers, reply } => {
                     h.gone = gone
                     h.heard = number
-                    if h.gate is .Some(old) { let _ = c.answer(old.clone(), Say<M> { what: .Never }) }
+                    if h.gate is .Some(old) { let _ = c.answer(old.clone(), Say<M> { what: Box.new(What<M>.Never) }) }
                     h.gate = .Some(move reply)
                     if !are_same(peers, h.peers) { h.peers = move peers; h.version = 0 }
                     h.wanted = true
@@ -163,7 +163,7 @@ fn Hall.direct<A: std.Portable + std.Storable, M: std.Portable + std.Storable + 
     let number = h.places[slot].number + 1
     h.places[slot].number = number
     h.places[slot].order = order.clone()
-    let _ = c.answer(move r, Say<M> { what: .Order { number, order: move order } })
+    let _ = c.answer(move r, Say<M> { what: Box.new(What<M>.Order { number, order: move order }) })
 }
 
 /// Tells the gate to whom there should be links.
@@ -182,7 +182,7 @@ fn Hall.want<A: std.Portable + std.Storable, M: std.Portable + std.Storable + Se
     h.wants = all.clone()
     h.wants_end = over
     h.told += 1
-    let _ = c.answer(move r, Say<M> { what: .Wants { number: h.told, over, all: move all } })
+    let _ = c.answer(move r, Say<M> { what: Box.new(What<M>.Wants { number: h.told, over, all: move all }) })
 }
 /// Both sides have to decide the same: whoever is no founder calls the founders. Otherwise the smaller name
 /// calls, unless nobody can call the other one.
@@ -238,11 +238,11 @@ fn Gate.handle<A: std.Portable + std.Storable, M: std.Portable + std.Storable + 
         .Answered { ask, msg } => {
             if g.asked == .Some(ask) {
                 g.asked = .None
-                if Settles.unsettle(move msg) is .Some(s) { if s.what is .Wants { number, over, all } { g.number = number; g.over = over; g.wants = all.clone(); if over { g.end(c) } } }
+                if Settles.unsettle(move msg) is .Some(s) { if s.what.view() is .Wants { number, over, all } { g.number = number; g.over = over; g.wants = all.clone(); if over { g.end(c) } } }
             } else if g.porch is .Some(p) { if kvasir.remote.Carries.open(move msg) is .Some(w) { let q = p.clone(); names = q.told(ask, w); g.porch = .Some(move q) } }
         }
         .Message(m) => if Settles.unsettle(move m) is .Some(s) {
-            if s.what is .Notice { from, notice } {
+            if s.what.view() is .Notice { from, notice } {
                 for i in 0..g.links.len() { if g.links[i].want.name == from {
                     let ok = notice is .Met
                     if g.over || g.links[i].can_reach == .Some(ok) || !(notice is .Met || notice is .Parted(_)) { continue }
@@ -274,7 +274,7 @@ fn Gate.handle<A: std.Portable + std.Storable, M: std.Portable + std.Storable + 
         // Whatever is for the others waits, and maybe goes to somebody else.
         for t in g.links { if t.can_reach == .Some(true) { peers.push((t.want.name.clone(), t.peer.clone())) } }
         let (number, gone) = (g.number, g.over && g.links.len() == 0)
-        g.asked = c.ask(g.hall, FOREVER, { move r: kvasir.actor.Reply<Say<M>> => Say<M> { what: .Reach { number, gone, peers: peers.clone(), reply: move r } } }).ok()
+        g.asked = c.ask(g.hall, FOREVER, { move r: kvasir.actor.Reply<Say<M>> => Say<M> { what: Box.new(What<M>.Reach { number, gone, peers: peers.clone(), reply: move r }) } }).ok()
     }
     if !g.armed {
         g.armed = true
@@ -340,7 +340,7 @@ fn Cord.handle<A: std.Portable + std.Storable, M: std.Portable + std.Storable + 
     }
     if l.left.len() > 0 {
         let rest: Vec<kvasir.remote.Notice> = []
-        for n in l.left { if rest.len() > 0 || c.tell(l.gate, Say<M> { what: .Notice { from: l.name.clone(), notice: n.clone() } }) is .Err(.Full { .. }) { rest.push(n.clone()) } }
+        for n in l.left { if rest.len() > 0 || c.tell(l.gate, Say<M> { what: Box.new(What<M>.Notice { from: l.name.clone(), notice: n.clone() }) }) is .Err(.Full { .. }) { rest.push(n.clone()) } }
         l.left = move rest
     }
     match r { .Ok(n) => .Ok(n), .Err(t) => .Err(.Link(t)) }

@@ -95,7 +95,7 @@ impl kvasir.cluster.Settles for Msg {
     fn settle(move s: kvasir.cluster.Say<Self>) -> Self { .Town(move s) }
     fn unsettle(move m: Self) -> Option<kvasir.cluster.Say<Self>> { match move m { .Town(s) => .Some(move s), _ => .None } }
     fn rest() -> Self { .Rest }
-    fn write(m: Self, mut out: std.bytes.Bytes) { if m is .Told(x) { kvasir.remote.Wire.write(x.msg, mut out) } }
+    fn mail(m: Self, mut docket: kvasir.remote.Docket) { if m is .Told(x) { x.fill(mut docket) } }
 }
 impl kvasir.cluster.Takes<ToBook, FromBook> for Msg { fn take(move m: kvasir.remote.Mail<ToBook, FromBook>) -> Self { .Told(move m) } }
 
@@ -142,7 +142,7 @@ fn Account.handle(mut b: Account, move e: kvasir.actor.Event<Msg, Wrong>, c: kva
     match move e {
         .Message(.Rest) => b.rests = true
         .Message(.Told(m)) => {
-            let kvasir.remote.Mail { msg, reply } = move m
+            let kvasir.remote.Mail { msg, reply, .. } = move m
             if move reply is .Some(to) { match move msg { .Parcel(p) => b.desk.arrived(p, move to), .HowMuch => b.curious.push(move to) } }
         }
         .Answered { ask, msg: .Stored(t) } => { let _ = b.saved.heard(ask, move t) }

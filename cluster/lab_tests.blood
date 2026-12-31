@@ -37,7 +37,7 @@ impl Settles for Um {
     fn settle(move s: Say<Self>) -> Self { .Town(move s) }
     fn unsettle(move m: Self) -> Option<Say<Self>> { match move m { .Town(s) => .Some(move s), _ => .None } }
     fn rest() -> Self { .Rest }
-    fn write(m: Self, mut out: std.bytes.Bytes) { if m is .Till(x) { kvasir.remote.Wire.write(x.msg, mut out) } }
+    fn mail(m: Self, mut docket: kvasir.remote.Docket) { if m is .Till(x) { x.fill(mut docket) } }
 }
 impl Takes<Deal, Seen> for Um { fn take(move m: kvasir.remote.Mail<Deal, Seen>) -> Self { .Till(move m) } }
 

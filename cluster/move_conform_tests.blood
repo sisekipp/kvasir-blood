@@ -26,7 +26,7 @@ fn letter_no(l: Load<Um>) -> u8 { let d: Option<Deal> = match l { .Here(m) => if
 fn Removal.run(mut o: Removal, k: u8) {
     let i = k.to_u64()
     while o.r.turn(o.places[i].id()) {}
-    while move o.r.next_of(o.halls[i]) is .Some(e) { if move e is .Message(.Town(s)) { if move s.what is .Heed { number, open, reply, .. } { o.asks[i] = .Some(move reply); o.told[i] = (number, open) } } }
+    while move o.r.next_of(o.halls[i]) is .Some(e) { if move e is .Message(.Town(s)) { if move Box.into_inner(move s.what) is .Heed { number, open, reply, .. } { o.asks[i] = .Some(move reply); o.told[i] = (number, open) } } }
     while move o.r.next_of(o.roads[1 - i]) is .Some(e) { if move e is .Message(.Remote(w)) { if w.posted() is .Some((_, body)) {
         let p: Option<Parcel> = kvasir.remote.Wire.read(body.view_of())
         if move p is .Some(x) {
@@ -52,7 +52,7 @@ fn Removal.learn(mut o: Removal, k: u8) -> bool {
     o.numbers[i] += 1
     o.closing[i] = o.t.owner == k && o.t.moves
     o.t.at[i] = Yard { term: o.t.term, owner: o.t.owner, moves: o.t.moves }
-    let _ = o.halls[i].answer(move to, Say<Um> { what: .Order { number: o.numbers[i], order: move order } })
+    let _ = o.halls[i].answer(move to, Say<Um> { what: Box.new(What<Um>.Order { number: o.numbers[i], order: move order }) })
     o.run(k)
     true
 }
@@ -72,11 +72,11 @@ impl verify.Sut<Trip, TripDeed> for Removal {
             o.places[i] = o.r.start(Ua.Part { node: "n$i", part: Part<Um> { one: .Place(Box.new(place_new(0, o.halls[i].self_ref(), habits, []))) }, news: [] })
         }
         let town = Town<Um> { hall: o.halls[0].self_ref(), places: kvasir.actor.Refs.of([o.places[0]]) }
-        for k: u8 in 0..2 { o.tell(k, Say<Um> { what: .Town(town.clone()) }); let _ = o.learn(k) }
+        for k: u8 in 0..2 { o.tell(k, Say<Um> { what: Box.new(What<Um>.Town(town.clone())) }); let _ = o.learn(k) }
     }
     fn apply(mut o: Self, a: TripDeed) fails { verify.Refused } {
         let ok = match a {
-            .Send => { o.t.sent += 1; o.tell(0, Say<Um> { what: .Post(Box.new(Post<Um> { to: NAME, msg: Um.Till(kvasir.remote.Mail<Deal, Seen> { msg: Deal.Pay { n: o.t.sent.to_u64() }, reply: .None }), reply: .None, due: 0 })) }); true }
+            .Send => { o.t.sent += 1; let _ = o.r.me().tell(o.places[0].widen<Say<Um>, Um>(), Um.Till(kvasir.remote.Mail<Deal, Seen> { msg: Deal.Pay { n: o.t.sent.to_u64() }, reply: .None, to: NAME })).is_ok(); o.run(0); true }
             .Arrive(k) => {
                 let i = k.to_u64()
                 if o.way[i].len() == 0 { fail verify.Refused {} }

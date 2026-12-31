@@ -69,7 +69,20 @@ impl<M: Carries> kvasir.actor.Protocol<M> for Raw { fn wrap(move r: Self) -> M {
 
 /// What arrives at an actor that is offered: the message, and the right to answer if somebody asks.
 @derive(Eq, Hash, Show)
-pub struct Mail<P, R> { pub msg: P, pub reply: Option<Answer<R>> }
+pub struct Mail<P, R> {
+    pub msg: P, pub reply: Option<Answer<R>>,
+    /// Only for `kvasir.cluster`: the name of the actor, and until when the asker waits.
+    pub to: str = "", pub due: u64 = 0,
+}
+/// What `kvasir.cluster` reads from a message without knowing its type. The body is only written if `writes`.
+pub struct Docket { pub to: str = "", pub due: u64 = 0, pub reply: Option<kvasir.actor.Reply<Raw>> = .None, pub writes: bool = false, pub body: std.bytes.Bytes = std.bytes.Bytes.new() }
+/// For `kvasir.cluster.Settles.mail`.
+pub fn Mail.fill<P: Wire, R>(m: Mail<P, R>, mut s: Docket) {
+    s.to = m.to.clone()
+    s.due = m.due
+    if m.reply is .Some(a) { if a.to is .There(r) { s.reply = .Some(r.clone()) } }
+    if s.writes { Wire.write(m.msg, mut s.body) }
+}
 
 /// For `Carries.read`: the message, if it is a `P`.
 pub fn mail<P: Wire + std.Storable, R: std.Storable>(body: [u8], reply: Option<kvasir.actor.Reply<Raw>>) -> Option<Mail<P, R>> from {} {

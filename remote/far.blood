@@ -6,7 +6,7 @@ pub struct Peer<M> { priv link: kvasir.actor.Ref<Word<M>>, priv lanes: Vec<kvasi
 
 /// An actor of another program that takes messages of type `P` and answers with an `R`.
 @derive(Eq, Hash, Show)
-pub struct Far<P, R, M> { priv lane: kvasir.actor.Ref<Word<M>>, priv name: str, priv longest: u64, priv marks: Option<Mail<P, R>> }
+pub struct Far<P, R, M> { priv lane: kvasir.actor.Ref<Word<M>>, priv name: str, priv longest: u64, priv marks: Option<Box<Mail<P, R>>> }
 
 /// A message that was not accepted, returned to its sender.
 @derive(Eq, Hash, Show)

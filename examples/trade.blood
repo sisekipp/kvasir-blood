@@ -124,7 +124,7 @@ fn Shop.handle(mut s: Shop, move e: kvasir.actor.Event<Msg, Wrong>, c: kvasir.ac
 struct Bank { saved: kvasir.persist.Saved<Book, BookEvent, kvasir.delivery.Done, Msg>, desk: kvasir.delivery.Desk<Pay, kvasir.remote.Answer<Slip>> }
 fn Bank.handle(mut b: Bank, move e: kvasir.actor.Event<Msg, Wrong>, c: kvasir.actor.Context<Actor, Msg, Wrong>) -> Result<kvasir.actor.Next, Wrong> needs { std.sys.Clock } {
     match move e {
-        .Message(.Parcel(m)) => { let kvasir.remote.Mail { msg, reply } = move m; if move reply is .Some(to) { b.desk.arrived(msg.parcel, move to) } }
+        .Message(.Parcel(m)) => { let kvasir.remote.Mail { msg, reply, .. } = move m; if move reply is .Some(to) { b.desk.arrived(msg.parcel, move to) } }
         .Answered { ask, msg: .Stored(t) } => { let _ = b.saved.heard(ask, move t) }
         .Unanswered { ask } => { let _ = b.saved.missed(ask) }
         _ => {}

@@ -1,5 +1,5 @@
 Workspace {
-    members: ["actor", "stream", "persist", "persist_files", "persist_sqlite", "persist_postgres", "persist_bench", "delivery", "delivery_bench", "remote", "remote_gen", "remote_bench", "cluster", "cluster_files", "testkit", "bench", "examples"]
+    members: ["actor", "stream", "persist", "persist_files", "persist_sqlite", "persist_postgres", "persist_bench", "delivery", "delivery_bench", "remote", "remote_gen", "remote_bench", "cluster", "cluster_files", "cluster_bench", "testkit", "bench", "examples"]
     toolchain: "0.0.28"
     // `pg` reads the certificates of the system.
     grants: [

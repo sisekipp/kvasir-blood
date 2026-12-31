@@ -75,7 +75,7 @@ pub struct Town<M> { priv hall: kvasir.actor.Ref<Say<M>>, priv places: kvasir.ac
 /// An actor of the cluster that takes messages of type `P` and answers with an `R`, wherever it lives. It can
 /// be copied and put into messages.
 @derive(Eq, Hash, Show)
-pub struct Someone<P, R, M> { priv place: kvasir.actor.Ref<Sending<M>>, priv to: str, priv marks: Option<kvasir.remote.Mail<P, R>> }
+pub struct Someone<P, R, M> { priv place: kvasir.actor.Ref<M>, priv to: str, priv marks: Option<Box<kvasir.remote.Mail<P, R>>> }
 
 /// How many actors the cluster itself needs on each node, for `Config.max_actors`.
 pub fn actors_for(slots: u64, nodes: u64, lanes: u64 = 2) -> u64 { 2 + slots + (nodes + 8) * (lanes + 2) }
@@ -103,7 +103,7 @@ pub fn join<A: std.Portable + std.Storable, M: std.Portable + std.Storable + Set
     let gate = Gate<M> { me: s.node.clone(), key: s.key.clone(), lanes: s.lanes, patience: ns_of(s.lease) * 2 / 3, way: way.clone(), hall, places: places.clone() }
     let last: Result<kvasir.actor.Ref<Say<M>>, kvasir.actor.SpawnRefused<A>> = c.spawn(part(Part<M> { one: .Gate(Box.new(move gate)) }))
     let town = Town<M> { hall, places: kvasir.actor.Refs.of(places) }
-    match move last { .Ok(_) => { for p in places { let _ = c.tell(p, Say<M> { what: .Town(town.clone()) }) }; .Ok(move town) }, .Err(e) => { let _ = c.stop(hall.id()); for p in places { let _ = c.stop(p.id()) }; .Err(move e) } }
+    match move last { .Ok(_) => { for p in places { let _ = c.tell(p, Say<M> { what: Box.new(What<M>.Town(town.clone())) }) }; .Ok(move town) }, .Err(e) => { let _ = c.stop(hall.id()); for p in places { let _ = c.stop(p.id()) }; .Err(move e) } }
 }
 fn ns_of(d: std.time.Duration) -> u64 { if d.ns > 0 { d.ns.to_u64() } else { 0 } }
 
@@ -162,43 +162,31 @@ pub fn Part.note<M>(p: Part<M>) -> Option<Vec<u8>> { if p.one is .Hall(x) { x.vi
 /// The actor of this kind with this name. The kind must not contain a slash.
 pub fn Town.find<P, R, M: Settles>(t: Town<M>, kind: str, name: str) -> Someone<P, R, M> {
     let to = "$kind/$name"
-    Someone<P, R, M> { place: t.places.at(slot_of(to, t.places.len())).widen<Say<M>, M>().narrow(), to: move to, marks: .None }
+    Someone<P, R, M> { place: t.places.at(slot_of(to, t.places.len())).widen<Say<M>, M>(), to: move to, marks: .None }
 }
 /// The slot of an actor. It decides where the actor lives, see `Map.owners`.
 pub fn Town.slot_of<M>(t: Town<M>, kind: str, name: str) -> u64 { slot_of("$kind/$name", t.places.len()) }
 /// Asks how the cluster is. `map_of` reads the answer.
 pub fn Town.look<A: std.Portable + std.Storable, M: std.Portable + std.Storable + Settles, F: std.Portable + std.Storable>(t: Town<M>, c: kvasir.actor.Context<A, M, F>, within: std.time.Duration) -> Option<kvasir.actor.AskId> needs { std.sys.Clock } {
-    (c.ask(t.hall, within, { move r: kvasir.actor.Reply<Say<M>> => Say<M> { what: .Look(move r) } })).ok()
+    (c.ask(t.hall, within, { move r: kvasir.actor.Reply<Say<M>> => Say<M> { what: Box.new(What<M>.Look(move r)) } })).ok()
 }
 /// Gives up all actors of this node in an orderly way, so that others can take over at once. `News.Left` says
 /// when that is done, and then the program can end.
-pub fn Town.leave<A: std.Portable + std.Storable, M: std.Portable + std.Storable + Settles, F: std.Portable + std.Storable>(t: Town<M>, c: kvasir.actor.Context<A, M, F>) -> bool { c.tell(t.hall, Say<M> { what: .Leave }).is_ok() }
+pub fn Town.leave<A: std.Portable + std.Storable, M: std.Portable + std.Storable + Settles, F: std.Portable + std.Storable>(t: Town<M>, c: kvasir.actor.Context<A, M, F>) -> bool { c.tell(t.hall, Say<M> { what: Box.new(What<M>.Leave) }).is_ok() }
 
 /// Sends `msg`. Never waits. If it does not arrive, it comes back as `News.Back`. A refused one comes back at
 /// once.
-pub fn Someone.tell<A: std.Portable + std.Storable, M: std.Portable + std.Storable + Settles + Takes<P, R>, F: std.Portable + std.Storable, P: std.Storable, R: std.Storable>(
+pub fn Someone.tell<A: std.Portable + std.Storable, M: std.Portable + std.Storable + Settles + Takes<P, R> + kvasir.actor.Protocol<M>, F: std.Portable + std.Storable, P: std.Storable, R: std.Storable>(
     s: Someone<P, R, M>, c: kvasir.actor.Context<A, M, F>, move msg: P,
 ) -> Result<(), kvasir.actor.Refused<M>> {
-    match move c.tell(s.place, Sending<M> { post: Box.new(Post<M> { to: s.to.clone(), msg: Takes.take(kvasir.remote.Mail<P, R> { msg: move msg, reply: .None }), reply: .None, due: 0 }) }) {
-        .Ok(_) => .Ok(())
-        .Err(.Full { msg }) => .Err(.Full { msg: inside(move msg) })
-        .Err(.Stopped { msg }) => .Err(.Stopped { msg: inside(move msg) })
-    }
+    c.tell(s.place, Takes.take(kvasir.remote.Mail<P, R> { msg: move msg, reply: .None, to: s.to.clone() }))
 }
 /// Asks a question that has to be answered within `within`. The handler is told exactly once: `Answered`
 /// with a message that `kvasir.remote.Word.answer` can read, or `Unanswered`. If `Word.answer` has nothing,
 /// then `Word.returned` says why the question was certainly not processed.
-pub fn Someone.ask<A: std.Portable + std.Storable, M: std.Portable + std.Storable + Settles + kvasir.remote.Carries + Takes<P, R>, F: std.Portable + std.Storable, P: std.Clone + std.Storable, R: std.Storable>(
+pub fn Someone.ask<A: std.Portable + std.Storable, M: std.Portable + std.Storable + Settles + kvasir.remote.Carries + Takes<P, R> + kvasir.actor.Protocol<M>, F: std.Portable + std.Storable, P: std.Clone + std.Storable, R: std.Storable>(
     s: Someone<P, R, M>, c: kvasir.actor.Context<A, M, F>, within: std.time.Duration, msg: P,
 ) -> Result<kvasir.actor.AskId, kvasir.actor.AskRefused<M>> needs { std.sys.Clock } {
     let due = std.sys.Clock.now().saturating_add(ns_of(within))
-    match move c.ask(s.place, within, { move reply: kvasir.actor.Reply<kvasir.remote.Raw> =>
-        Sending<M> { post: Box.new(Post<M> { to: s.to.clone(), msg: Takes.take(kvasir.remote.Mail<P, R> { msg: msg.clone(), reply: .Some(kvasir.remote.Answer.raw(reply)) }), reply: .Some(move reply), due }) }
-    }) {
-        .Ok(id) => .Ok(id)
-        .Err(.Full { msg }) => .Err(.Full { msg: inside(move msg) })
-        .Err(.Stopped { msg }) => .Err(.Stopped { msg: inside(move msg) })
-        .Err(.Busy { msg }) => .Err(.Busy { msg: inside(move msg) })
-    }
+    c.ask(s.place, within, { move reply: kvasir.actor.Reply<kvasir.remote.Raw> => Takes.take(kvasir.remote.Mail<P, R> { msg: msg.clone(), reply: .Some(kvasir.remote.Answer.raw(reply)), to: s.to.clone(), due }) })
 }
-fn inside<M>(move s: Sending<M>) -> M { let Post { msg, .. } = Box.into_inner(move s.post); move msg }

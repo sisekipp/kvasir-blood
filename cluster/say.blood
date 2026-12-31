@@ -10,24 +10,23 @@ pub trait Settles {
     /// Asks an actor to come to an end, because nobody needs it now or because it has to move. Nothing follows
     /// behind it. The actor finishes what it has begun, and then answers `.Stop`.
     fn rest() -> Self from {};
-    /// Writes a message for an actor of the cluster, usually with `kvasir.remote.Wire.write(mail.msg, mut out)`.
-    /// `Carries.read` gets the bytes on the other node, with the kind of the actor as the name.
-    fn write(m: Self, mut out: std.bytes.Bytes);
+    /// For each message to an actor of the cluster: `mail.fill(mut docket)`. It says where the message goes, and
+    /// writes it down for another node. There, `Carries.read` gets the bytes, with the kind of the actor as the name.
+    fn mail(m: Self, mut docket: kvasir.remote.Docket);
 }
 /// For each kind of actor in the cluster: what it is told and what it answers, as a message of the
 /// application. `Carries.read` makes the same message from what comes over the network.
 pub trait Takes<P, R> { fn take(move m: kvasir.remote.Mail<P, R>) -> Self from {}; }
 impl<M: Settles> kvasir.actor.Protocol<M> for Say<M> { fn wrap(move s: Self) -> M { Settles.settle(move s) } }
 
+/// Only an address, because the messages of the application must stay small.
 @derive(Eq, Hash, Show)
-pub struct Say<M> { priv what: What<M> }
+pub struct Say<M> { priv what: Box<What<M>> }
 @derive(Eq, Hash, Show)
 enum What<M> {
     /// To a place, before anything else.
     Town(Town<M>),
-    /// To a place: a message for an actor, from this node.
-    Post(Box<Post<M>>),
-    /// To a place: a message for an actor, from another node.
+    /// To a place: a message for an actor, from another node. Those of this node come as they are.
     Parcel { parcel: Parcel, reply: Option<kvasir.actor.Reply<kvasir.remote.Raw>> },
     /// To the hall: something for the council.
     Letter { from: str, bytes: Vec<u8> },
@@ -58,17 +57,23 @@ pub struct Map {
     pub owners: Vec<Option<str>>,
 }
 /// For `Answered` after `Town.look`. `None` if this is something else.
-pub fn map_of<M: Settles>(move m: M) -> Option<Map> { if Settles.unsettle(move m) is .Some(s) { if s.what is .Seen(x) { return .Some(x.clone()) } }; .None }
-@derive(Eq, Hash, Show)
-struct Post<M> { to: str, msg: M, reply: Option<kvasir.actor.Reply<kvasir.remote.Raw>>, due: u64 }
-/// A `Post` on its way to its place, so that a refused one is still what it was.
-@derive(Eq, Hash, Show)
-struct Sending<M> { post: Box<Post<M>> }
-impl<M: Settles> kvasir.actor.Protocol<M> for Sending<M> { fn wrap(move s: Self) -> M { Settles.settle(Say<M> { what: .Post(move s.post) }) } }
+pub fn map_of<M: Settles>(move m: M) -> Option<Map> { if Settles.unsettle(move m) is .Some(s) { if s.what.view() is .Seen(x) { return .Some(x.clone()) } }; .None }
 impl std.Hash for Parcel { fn hash(p: Self) -> u64 { p.encode().hash() } }
 impl kvasir.remote.Wire for Parcel {
-    fn write(p: Self, mut out: std.bytes.Bytes) { out.push_bytes(p.encode().view_of()) }
+    // The same bytes as `encode`, but straight to where they shall go, because every message to another node passes here.
+    fn write(p: Self, mut out: std.bytes.Bytes) {
+        out.reserve(p.encoded_len())
+        if p.to.len() > 0 { push_varint(mut out, 10); push_varint(mut out, p.to.len()); out.push_str(p.to) }
+        if p.term > 0 { push_varint(mut out, 16); push_varint(mut out, p.term) }
+        if p.body.len() > 0 { push_varint(mut out, 26); push_varint(mut out, p.body.len()); out.push_bytes(p.body.view_of()) }
+        if p.within > 0 { push_varint(mut out, 32); push_varint(mut out, p.within) }
+    }
     fn read(b: [u8]) -> Option<Self> { (try Parcel.decode(b, proto.Options.standard())).ok() }
+}
+fn push_varint(mut out: std.bytes.Bytes, n: u64) {
+    let left = n
+    while left >= 128 { out.push_byte((left % 128 + 128).to_u8()); left /= 128 }
+    out.push_byte(left.to_u8())
 }
 /// A letter of the council, which is written down already.
 struct Sheet { bytes: Vec<u8> }
@@ -108,9 +113,9 @@ fn place_of(slot: u64) -> str { "$OURS$slot" }
 /// names.
 pub fn mail<M>(name: str, body: [u8], reply: Option<kvasir.actor.Reply<kvasir.remote.Raw>>) -> Option<Say<M>> {
     if !name.starts_with(OURS) { return .None }
-    if name.len() > 2 && name.byte(1) == 104 { return .Some(Say<M> { what: .Letter { from: name[2..name.len()].clone(), bytes: body.to_vec() } }) }
+    if name.len() > 2 && name.byte(1) == 104 { return .Some(Say<M> { what: Box.new(What<M>.Letter { from: name[2..name.len()].clone(), bytes: body.to_vec() }) }) }
     let p: Option<Parcel> = kvasir.remote.Wire.read(body)
-    match move p { .Some(parcel) => .Some(Say<M> { what: .Parcel { parcel: move parcel, reply: if reply is .Some(r) { .Some(r.clone()) } else { .None } } }), .None => .None }
+    match move p { .Some(parcel) => .Some(Say<M> { what: Box.new(What<M>.Parcel { parcel: move parcel, reply: if reply is .Some(r) { .Some(r.clone()) } else { .None } }) }), .None => .None }
 }
 
 /// A message that has come back.
