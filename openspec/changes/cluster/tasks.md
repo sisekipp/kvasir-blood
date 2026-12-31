@@ -60,4 +60,4 @@
 - [x] 9.1 Add an example with accounts and shops that runs as one program or as several, with its tests in one rehearsal
 - [x] 9.2 Write the guide, with a table of what holds when, how many voters to choose, how to replace a program without a pause, how to found a cluster anew, what a standby of PostgreSQL needs, and the notice of the library. Update the README and its plan, and point to it from the guides of remoting, persistence and delivery. Verify with `checks/docs.py`
 - [x] 9.3 Compare the tests with every scenario of the specs, and write the results into the design
-- [x] 9.4 Verify that `blood check`, `blood test`, `checks/run.sh` and `checks/docs.py` pass
+- [x] 9.4 Verify that `blood check`, `blood test`, `checks/run.sh` and `checks/docs.py` pass. `blood lint` finds no errors, and 17 more warnings than before, all of them in tests

@@ -351,7 +351,7 @@ Everything is built as planned, apart from what stands here. The [guide](../../.
 | --- | --- | --- | --- |
 | Slots and late writes, stored | 129,833 | Nothing confirmed gets lost, never two that store, and somebody owns the slot in the end | 8, together with the next one |
 | The same without a store | 1,872 | Never two at a time, if no program stands still for longer than its lease | |
-| Leases and a changing leader | 16,134 | Nobody else begins before the node has stopped, and no slot is given away twice | 7 |
+| Leases and a changing leader | 16,134 | Nobody else begins before the node has stopped | 7 |
 | Founding with lost disks | 451,980 | Never two clusters | 3 |
 | Moving, waiting and resting | 11,554 | Each message is done once and in its order, and all of them in the end. Two real places follow it | 6 |
 | Two programs with one store | 389 | The old owner is refused, and its other groups go on. Two real journals follow it | 3 |
