@@ -1,0 +1,49 @@
+/// A connection to a battery, in the way of `examples/session.blood`: every report sets its timer
+/// again, and when there was none for five seconds, it ends.
+namespace kvasir.site.live
+
+@derive(Copy, Eq, Hash, Show) struct Report {}
+impl kvasir.actor.Protocol<Report> for Report { fn wrap(move m: Self) -> Report { m } }
+@derive(Copy, Eq, Hash, Show) struct Link { reports: u64 }
+
+const IDLE: u64 = 1
+const PATIENCE: i64 = 5000
+
+struct Links {}
+impl kvasir.actor.App<Link, Report, u64> for Links {
+    fn handle(_app: Self, now: u64, mut s: Link, move e: kvasir.actor.Event<Report, u64>, c: kvasir.actor.Context<Link, Report, u64>) -> Result<kvasir.actor.Next, u64> {
+        match e {
+            .Started | .Message(_) => {
+                if e is .Message(_) { s.reports += 1 }
+                // Replaces the old one, so the wait begins again.
+                provide { kvasir.actor.RehearsalClock(now) } { let _ = c.set_timer(IDLE, std.time.millis(PATIENCE)) }
+                .Ok(.Continue)
+            }
+            .Timer { .. } => .Ok(.Stop)
+            _ => .Ok(.Continue)
+        }
+    }
+    fn renew(_app: Self, move s: Link) -> Link { s }
+    fn finish(_app: Self, move _s: Link, _x: kvasir.actor.Exit<u64>) -> Result<(), u64> { .Ok(()) }
+    fn discard(_app: Self, move _m: Report) {}
+}
+
+linear struct LinkStage { r: kvasir.actor.Rehearsal<Links, Link, Report, u64>, at: kvasir.actor.Ref<Report> }
+fn LinkStage.new() -> LinkStage {
+    let r = kvasir.actor.Rehearsal.open<Links, Link, Report, u64>(Links {}, .{ max_actors: 2, mailbox: 8 })
+    let at: kvasir.actor.Ref<Report> = r.start(Link { reports: 0 })
+    r.settle()
+    LinkStage { r, at }
+}
+fn LinkStage.close(move s: LinkStage) { let LinkStage { r, .. } = move s; r.close() }
+/// False if it has ended.
+fn LinkStage.say(s: LinkStage) -> bool {
+    let ok = s.r.me().tell(s.at, Report {}).is_ok()
+    s.r.settle()
+    ok
+}
+/// Lets `ms` pass. False if it has ended.
+fn LinkStage.pass(s: LinkStage, ms: u32) -> bool {
+    s.r.advance(std.time.millis(ms.to_i64()))
+    s.r.picture().of(s.at.id()) is .Some(_)
+}
