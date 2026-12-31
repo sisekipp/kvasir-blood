@@ -147,12 +147,13 @@ function comb(many, wide) {
 }
 /** `many` points of the face, between -1 and 1 in height. */
 async function face(many) {
-  const img = new Image();
-  img.src = 'mark.svg';
-  await img.decode();
-  const H = 640, W = Math.round((H * img.naturalWidth) / img.naturalHeight) || 360;
-  const c = Object.assign(document.createElement('canvas'), { width: W, height: H }), g = c.getContext('2d', { willReadFrequently: true });
-  g.drawImage(img, 0, 0, W, H);
+  // Drawn from its path: how large a browser takes an SVG without a size to be differs.
+  const mark = new DOMParser().parseFromString(await (await fetch('mark.svg')).text(), 'image/svg+xml');
+  const [left, top, wide, tall] = mark.documentElement.getAttribute('viewBox').split(' ').map(Number);
+  const H = 640, W = Math.round((H * wide) / tall);
+  const g = Object.assign(document.createElement('canvas'), { width: W, height: H }).getContext('2d', { willReadFrequently: true });
+  g.setTransform(H / tall, 0, 0, H / tall, (-left * H) / tall, (-top * H) / tall);
+  for (const path of mark.querySelectorAll('path')) g.fill(new Path2D(path.getAttribute('d')), 'evenodd');
   const px = g.getImageData(0, 0, W, H).data, at = [];
   for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) if (px[4 * (y * W + x) + 3] > 128) at.push(y * W + x);
   const out = [];
