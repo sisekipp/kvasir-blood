@@ -1,0 +1,25 @@
+namespace kvasir.cluster
+
+/// A map that can be compared, for the pictures of a rehearsal.
+struct Table<K, V> { all: std.Map<K, V> }
+fn table_new<K, V>() -> Table<K, V> { Table<K, V> { all: std.Map.new() } }
+impl<K: std.Eq + std.Hash, V: std.Eq> std.Eq for Table<K, V> {
+    fn eq(a: Self, b: Self) -> bool {
+        let n = a.all.len()
+        if n != b.all.len() { return false }
+        for i in 0..n {
+            let same = false
+            for k in 0..n { if a.all.keys_view()[i] == b.all.keys_view()[k] { same = a.all.values_view()[i] == b.all.values_view()[k] } }
+            if !same { return false }
+        }
+        true
+    }
+}
+impl<K: std.Eq + std.Hash, V: std.Hash> std.Hash for Table<K, V> {
+    fn hash(a: Self) -> u64 {
+        let h: u64 = a.all.len()
+        for i in 0..a.all.len() { h = h.wrapping_add((a.all.keys_view()[i].hash() ^ 11).wrapping_mul(a.all.values_view()[i].hash() | 1)) }
+        h
+    }
+}
+impl<K, V> std.Show for Table<K, V> { fn show(a: Self, mut out: str) { out.push("${a.all.len()}") } }

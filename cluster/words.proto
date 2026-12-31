@@ -119,3 +119,14 @@ message Kept {
   bytes promise = 3;
   repeated bytes entries = 4;
 }
+
+// A message for an actor, on its way to the node that has its slot.
+message Parcel {
+  // The kind, a slash, and the name.
+  string to = 1;
+  // The latest term of the slot that the sender knows.
+  uint64 term = 2;
+  bytes body = 3;
+  // Only for a question: how long the asker still waits, in nanoseconds.
+  uint64 within = 4;
+}

@@ -1,0 +1,171 @@
+/// Several nodes of a cluster in one rehearsal, connected by a hub. Each of them has tills, and every till
+/// knows on which node it lives.
+namespace kvasir.cluster
+
+@derive(Eq, Hash, Show, std.Json) enum Deal { Pay { n: u64 }, Seen, Late, Fail, End }
+@derive(Eq, Hash, Show, std.Json) struct Seen { node: str, got: Vec<u64> }
+impl kvasir.remote.Wire for Deal {
+    fn write(p: Self, mut out: std.bytes.Bytes) { kvasir.remote.write_json(p, mut out) }
+    fn read(b: [u8]) -> Option<Self> { let it: Option<Deal> = kvasir.remote.read_json(b); move it }
+}
+impl kvasir.remote.Wire for Seen {
+    fn write(p: Self, mut out: std.bytes.Bytes) { kvasir.remote.write_json(p, mut out) }
+    fn read(b: [u8]) -> Option<Self> { let it: Option<Seen> = kvasir.remote.read_json(b); move it }
+}
+
+@derive(Eq, Hash, Show) enum Um {
+    Town(Say<Um>), Remote(kvasir.remote.Word<Um>), Till(kvasir.remote.Mail<Deal, Seen>), Seen(Seen), Rest,
+    /// To an actor of the cluster itself: fail.
+    Trip,
+    /// To a node: leave.
+    Go,
+}
+impl kvasir.actor.Protocol<Um> for Um { fn wrap(move m: Self) -> Um { move m } }
+impl kvasir.actor.Protocol<Um> for Seen { fn wrap(move m: Self) -> Um { .Seen(move m) } }
+impl kvasir.remote.Carries for Um {
+    fn carry(move w: kvasir.remote.Word<Self>) -> Self { .Remote(move w) }
+    fn open(move m: Self) -> Option<kvasir.remote.Word<Self>> { match move m { .Remote(w) => .Some(move w), _ => .None } }
+    fn read(name: str, body: [u8], reply: Option<kvasir.actor.Reply<kvasir.remote.Raw>>) -> Option<Self> {
+        let ours: Option<Say<Um>> = mail(name, body, if reply is .Some(r) { .Some(r.clone()) } else { .None })
+        if move ours is .Some(s) { return .Some(.Town(move s)) }
+        if name != "till" && name != "slow" { return .None }
+        let m: Option<kvasir.remote.Mail<Deal, Seen>> = kvasir.remote.mail(body, reply)
+        match move m { .Some(x) => .Some(.Till(move x)), .None => .None }
+    }
+}
+impl Settles for Um {
+    fn settle(move s: Say<Self>) -> Self { .Town(move s) }
+    fn unsettle(move m: Self) -> Option<Say<Self>> { match move m { .Town(s) => .Some(move s), _ => .None } }
+    fn rest() -> Self { .Rest }
+    fn write(m: Self, mut out: std.bytes.Bytes) { if m is .Till(x) { kvasir.remote.Wire.write(x.msg, mut out) } }
+}
+impl Takes<Deal, Seen> for Um { fn take(move m: kvasir.remote.Mail<Deal, Seen>) -> Self { .Till(move m) } }
+
+@derive(Eq, Hash, Show) struct Till { node: str, kind: str, name: str, term: u64, got: Vec<u64> = [], kept: Vec<kvasir.remote.Answer<Seen>> = [] }
+@derive(Eq, Hash, Show) struct Node { settings: Settings, way: Way<Um>, town: Option<Town<Um>> = .None }
+@derive(Show) enum Ua { Hub(kvasir.remote.Hub<Um>), Node(Node), Part { node: str, part: Part<Um>, news: Vec<News> }, Till(Till) }
+@derive(Copy, Eq, Hash, Show) enum Uf { Trouble(Trouble), Asked, Lost(u64) }
+
+fn till_step(mut t: Till, move e: kvasir.actor.Event<Um, Uf>, c: kvasir.actor.Context<Ua, Um, Uf>) -> Result<kvasir.actor.Next, Uf> {
+    match move e {
+        .Message(.Rest) => if t.kind != "slow" { return .Ok(.Stop) }
+        .Message(.Till(m)) => match m.msg {
+            .Pay { n } => t.got.push(n)
+            .Seen => if m.reply is .Some(r) { let _ = r.give(c, Seen { node: t.node.clone(), got: t.got.clone() }) }
+            .Late => if m.reply is .Some(r) { t.kept.push(r.clone()) }
+            .Fail => return .Err(.Asked)
+            .End => return .Ok(.Stop)
+        }
+        _ => {}
+    }
+    .Ok(.Continue)
+}
+fn start_of(node: str, who: Called) -> Option<Ua> { if who.kind == "till" || who.kind == "slow" { .Some(.Till(Till { node: node.clone(), kind: who.kind.clone(), name: who.name.clone(), term: who.title.term })) } else { .None } }
+fn step(mut a: Ua, move e: kvasir.actor.Event<Um, Uf>, c: kvasir.actor.Context<Ua, Um, Uf>) -> Result<kvasir.actor.Next, Uf> needs { Notebook, kvasir.remote.Cable, std.sys.Clock } {
+    if e is .Message(.Trip) { return .Err(.Asked) }
+    match a {
+        .Hub(x) => { let h = x.clone(); h.handle(move e, c); a = .Hub(move h); .Ok(.Continue) }
+        .Till(x) => { let t = x.clone(); let r = till_step(mut t, move e, c); a = .Till(move t); r }
+        .Node(x) => {
+            let n = x.clone()
+            if e is .Started { let name = n.settings.node.clone(); n.town = join(c, n.settings, n.way, { move p: Part<Um> => Ua.Part { node: name.clone(), part: move p, news: [] } }).ok() }
+            if e is .Message(.Go) { if n.town is .Some(t) { let _ = t.leave(c) } }
+            a = .Node(move n)
+            .Ok(.Continue)
+        }
+        .Part { node, part, news } => {
+            let (name, p, n) = (node.clone(), part.clone(), news.clone())
+            let r = p.handle(move e, c, { move q: Part<Um> => Ua.Part { node: name.clone(), part: move q, news: [] } }, { who: Called => start_of(name, who) }, { f: Uf => if f is .Lost(t) { .Some(t) } else { .None } })
+            while p.next() is .Some(x) { n.push(x) }
+            a = .Part { node: name, part: move p, news: move n }
+            match r { .Ok(x) => .Ok(x), .Err(t) => .Err(.Trouble(t)) }
+        }
+    }
+}
+/// What a test outside of the nodes knows of everything that has happened.
+struct Book { alive: Vec<(str, str)> = [], latest: Vec<(str, str, u64)> = [], got: Vec<u64> = [], news: Vec<(str, News)> = [], log: str = "", wrong: Vec<str> = [], starts: u64 = 0, trips: u64 = 0 }
+fn Book.begins(mut b: Book, node: str, name: str, term: u64) {
+    for x in b.alive { if x.1 == name { b.wrong.push("$name lives on $node and on ${x.0}") } }
+    b.alive.push((node.clone(), name.clone()))
+    b.starts += 1
+    for i in 0..b.latest.len() { if b.latest[i].0 == name {
+        if term < b.latest[i].2 || (term == b.latest[i].2 && node != b.latest[i].1) { b.wrong.push("$name begins on $node with term $term after ${b.latest[i]}") }
+        b.latest[i] = (name.clone(), node.clone(), term)
+        return
+    } }
+    b.latest.push((name.clone(), node.clone(), term))
+}
+fn Book.ends(mut b: Book, node: str, name: str) { b.alive.retain { x => x.0 != node || x.1 != name } }
+fn Book.gets(mut b: Book, n: u64) { if b.got.contains(n) { b.wrong.push("$n was processed twice") }; b.got.push(n) }
+
+/// `at` is the place of a `Book`, or 0. One of `fails` events of the parts of the cluster fails, or none.
+@derive(Copy) struct Labs { at: u64 = 0, fails: u64 = 0 }
+impl kvasir.actor.App<Ua, Um, Uf> for Labs {
+    fn handle(t: Self, now: u64, mut a: Ua, move e: kvasir.actor.Event<Um, Uf>, c: kvasir.actor.Context<Ua, Um, Uf>) -> Result<kvasir.actor.Next, Uf> {
+        if t.at != 0 {
+            if a is .Till(x) {
+                if e is .Started { std.hot.with_box_mut<Book, ()>(t.at) { mut b => b.begins(x.node, x.name, x.term) } }
+                if e is .Message(.Till(m)) { if m.msg is .Pay { n } { std.hot.with_box_mut<Book, ()>(t.at) { mut b => b.gets(n) } } }
+            }
+            if a is .Part { .. } { if t.fails != 0 && mixed(now ^ c.id().hash()) % t.fails == 0 { std.hot.with_box_mut<Book, ()>(t.at) { mut b => b.trips += 1 }; return .Err(.Asked) } }
+        }
+        let r = provide { kvasir.actor.RehearsalClock(now), kvasir.remote.NoCable, NoNotebook } { step(mut a, move e, c) }
+        if t.at != 0 { if a is .Part { node, part, news } { if news.len() > 0 { std.hot.with_box_mut<Book, ()>(t.at) { mut b => for n in news { b.news.push((node.clone(), n.clone())); if !(n is .In(_) || n is .WaitsFor(_)) { b.log.push("${now / MS} $node $n\n") } } }; a = .Part { node: node.clone(), part: part.clone(), news: [] } } } }
+        r
+    }
+    fn decide(_t: Self, a: Ua, _f: Uf, _p: kvasir.actor.Past) -> kvasir.actor.Directive { if a is .Till(_) { .Stop } else { .Restart { after: std.time.millis(1) } } }
+    fn renew(_t: Self, move a: Ua) -> Ua { match move a { .Part { node, part, news } => .Part { node: move node, part: part.renewed(), news: move news }, .Hub(h) => .Hub(move h), .Node(n) => .Node(Node { town: .None, ..n }), .Till(t) => .Till(move t) } }
+    fn finish(t: Self, move a: Ua, _x: kvasir.actor.Exit<Uf>) -> Result<(), Uf> { if t.at != 0 { if a is .Till(x) { std.hot.with_box_mut<Book, ()>(t.at) { mut b => b.ends(x.node, x.name) } } }; .Ok(()) }
+    fn discard(_t: Self, move _m: Um) {}
+}
+
+/// `n1` to `n3` are founders, as far as there are that many.
+fn settings(name: str, founders: u64, slots: SlotCount) -> Settings {
+    let all: Vec<(str, str)> = []
+    for i in 1..founders + 1 { all.push(("n$i", "")) }
+    Settings { node: name.clone(), key: kvasir.remote.Key.new("0123456789abcdef"), founders: move all, slots, note: .Some([]) }
+}
+fn lab(actors: kvasir.actor.MaxActors) -> kvasir.actor.Rehearsal<Labs, Ua, Um, Uf> { kvasir.actor.Rehearsal.open<Labs, Ua, Um, Uf>(Labs {}, kvasir.actor.Config { max_actors: actors }) }
+fn add_hub(r: kvasir.actor.Rehearsal<Labs, Ua, Um, Uf>) -> kvasir.actor.Ref<kvasir.remote.Word<Um>> { r.start(Ua.Hub(kvasir.remote.Hub.new())) }
+fn add(r: kvasir.actor.Rehearsal<Labs, Ua, Um, Uf>, s: Settings, hub: kvasir.actor.Ref<kvasir.remote.Word<Um>>) -> kvasir.actor.Ref<Um> { r.start(Ua.Node(Node { settings: s.clone(), way: .Hub { hub } })) }
+fn town_of(r: kvasir.actor.Rehearsal<Labs, Ua, Um, Uf>, node: str) -> Option<Town<Um>> { for s in r.picture().states() { if s is .Node(n) { if n.settings.node == node { return n.town.clone() } } }; .None }
+fn tills(r: kvasir.actor.Rehearsal<Labs, Ua, Um, Uf>) -> Vec<Till> { let out: Vec<Till> = []; for s in r.picture().states() { if s is .Till(t) { out.push(t.clone()) } }; out }
+fn till(r: kvasir.actor.Rehearsal<Labs, Ua, Um, Uf>, name: str) -> Option<Till> { for t in tills(r) { if t.name == name { return .Some(t.clone()) } }; .None }
+fn news_of(r: kvasir.actor.Rehearsal<Labs, Ua, Um, Uf>, node: str) -> Vec<News> {
+    let out: Vec<News> = []
+    for s in r.picture().states() { if s is .Part { node: n, news, .. } { if n == node { for x in news { out.push(x.clone()) } } } }
+    out
+}
+fn pay(r: kvasir.actor.Rehearsal<Labs, Ua, Um, Uf>, t: Town<Um>, name: str, n: u64) -> bool { let to: Someone<Deal, Seen, Um> = t.find("till", name); to.tell(r.me(), Deal.Pay { n }).is_ok() }
+fn secs(n: i64) -> std.time.Duration { std.time.millis(n * 1000) }
+fn add_alone(r: kvasir.actor.Rehearsal<Labs, Ua, Um, Uf>, slots: SlotCount) -> kvasir.actor.Ref<Um> { r.start(Ua.Node(Node { settings: Settings { slots, note: .Some([]), ..Settings.alone("n1") }, way: .Alone })) }
+struct Trio { a: Town<Um>, b: Town<Um>, c: Town<Um>, hub: kvasir.actor.Ref<kvasir.remote.Word<Um>>, nodes: Vec<kvasir.actor.Ref<Um>> }
+/// Three founders that know each other already.
+fn trio_with(r: kvasir.actor.Rehearsal<Labs, Ua, Um, Uf>, slots: SlotCount, change: (Settings) -> Settings) -> Option<Trio> {
+    let hub = add_hub(r)
+    let nodes: Vec<kvasir.actor.Ref<Um>> = []
+    for i in 1..4 { nodes.push(add(r, change(settings("n$i", 3, slots)), hub)) }
+    r.advance(secs(10))
+    let (a, b, d) = (town_of(r, "n1"), town_of(r, "n2"), town_of(r, "n3"))
+    if move a is .Some(x) { if move b is .Some(y) { if move d is .Some(z) { return .Some(Trio { a: move x, b: move y, c: move z, hub, nodes: move nodes }) } } }
+    .None
+}
+fn trio(r: kvasir.actor.Rehearsal<Labs, Ua, Um, Uf>) -> Option<Trio> { trio_with(r, 8, { s: Settings => s.clone() }) }
+fn homes(r: kvasir.actor.Rehearsal<Labs, Ua, Um, Uf>) -> Vec<str> { let out: Vec<str> = []; for t in tills(r) { if !out.contains(t.node) { out.push(t.node.clone()) } }; out }
+fn ask(r: kvasir.actor.Rehearsal<Labs, Ua, Um, Uf>, t: Town<Um>, kind: str, name: str, msg: Deal, ms: i64) -> bool { let to: Someone<Deal, Seen, Um> = t.find(kind, name); provide { kvasir.actor.RehearsalClock(r.now()) } { to.ask(r.me(), std.time.millis(ms), msg).is_ok() } }
+@derive(Eq, Show) enum Echo { It(Seen), Why(kvasir.remote.Why), Nothing, NoEvent }
+/// What has become of the next question.
+fn echo(r: kvasir.actor.Rehearsal<Labs, Ua, Um, Uf>) -> Echo {
+    while move r.next() is .Some(e) {
+        match move e {
+            .Answered { msg: .Remote(w), .. } => { let s: Option<Seen> = w.answer(); return if move s is .Some(x) { Echo.It(move x) } else if w.returned() is .Some(y) { Echo.Why(y) } else { Echo.Nothing } }
+            .Unanswered { .. } => return .Nothing
+            _ => {}
+        }
+    }
+    .NoEvent
+}
+/// All nodes that have an actor with this name, and what it got.
+fn kill(r: kvasir.actor.Rehearsal<Labs, Ua, Um, Uf>, node: kvasir.actor.Ref<Um>) { let _ = r.me().stop(node.id()); r.settle() }
+fn go(r: kvasir.actor.Rehearsal<Labs, Ua, Um, Uf>, node: kvasir.actor.Ref<Um>) { let _ = r.me().tell(node, Um.Go).is_ok(); r.settle() }
+fn backs(r: kvasir.actor.Rehearsal<Labs, Ua, Um, Uf>) -> Vec<Back> { let out: Vec<Back> = []; for n in ["n1", "n2", "n3", "n4", "n5"] { for x in news_of(r, n) { if x is .Back(b) { out.push(b.clone()) } } }; out }

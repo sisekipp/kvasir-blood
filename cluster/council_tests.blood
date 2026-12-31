@@ -235,7 +235,7 @@ test "council: a node is killed, and then the leader" {
     let t = l.assert_calm(20 * SEC)
     assert t >= 10 * SEC && t <= 17 * SEC
     let name = l.dens[other].name.clone()
-    assert l.dens[lead].news.contains(News.Out(name, true))
+    assert l.dens[lead].news.contains(News.Out { node: name, failed: true })
     l.start(other)
     let _ = l.assert_calm(5 * SEC)
     l.kill(lead)
@@ -299,7 +299,7 @@ test "council: leaving" {
         l.kill(i)
         let _ = l.assert_calm(6 * SEC)
         let name = l.dens[i].name.clone()
-        assert l.dens[(i + 1) % 3].news.contains(News.Out(name, false))
+        assert l.dens[(i + 1) % 3].news.contains(News.Out { node: name, failed: false })
         l.start(i)
         let _ = l.assert_calm(6 * SEC)
     }

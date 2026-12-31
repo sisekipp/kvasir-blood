@@ -1,0 +1,148 @@
+/// What an application sees of a cluster.
+namespace kvasir.cluster
+
+test "town: a single node starts an actor for its first message" {
+    let r = lab(64)
+    let _ = add_alone(r, 4)
+    r.advance(secs(3))
+    let .Some(t) = town_of(r, "n1") else { assert false; return }
+    assert news_of(r, "n1").contains(News.Joined)
+    for i in 1..4 { assert pay(r, t, "anna", i) }
+    assert pay(r, t, "ben", 9)
+    r.advance(secs(1))
+    assert tills(r).len() == 2
+    let .Some(a) = till(r, "anna") else { assert false; return }
+    assert a.got == [1, 2, 3]
+    r.close()
+}
+
+test "town: three nodes have one actor of each name" {
+    let r = lab(256)
+    let .Some(t) = trio(r) else { assert false; return }
+    for i in 0..12 { assert pay(r, t.a, "till $i", 1); assert pay(r, t.b, "till $i", 2); assert pay(r, t.c, "till $i", 3) }
+    r.advance(secs(1))
+    let all = tills(r)
+    assert all.len() == 12
+    for x in all { assert x.got.len() == 3 }
+    assert homes(r).len() == 3
+    // A question from anywhere is answered.
+    assert ask(r, t.a, "till", "till 5", .Seen, 1000)
+    r.settle()
+    assert echo(r) is .It(s) && s.got.len() == 3
+    assert ask(r, t.b, "till", "till 5", .Seen, 1000)
+    r.settle()
+    assert echo(r) is .It(s) && s.got.len() == 3
+    r.close()
+}
+
+test "town: nobody of this kind" {
+    let r = lab(256)
+    let .Some(t) = trio(r) else { assert false; return }
+    for i in 0..6 {
+        assert ask(r, t.a, "cook", "c$i", .Seen, 1000)
+        r.settle()
+        assert echo(r) == Echo.Why(.NoSuchName)
+    }
+    r.close()
+}
+
+test "town: others take over what a dead node had" {
+    let r = lab(256)
+    let .Some(t) = trio(r) else { assert false; return }
+    for i in 0..12 { assert pay(r, t.a, "till $i", 1) }
+    r.advance(secs(1))
+    let old = tills(r)
+    kill(r, t.nodes[1])
+    // Nobody can know what becomes of these, because the node could have got them.
+    for i in 0..12 { assert pay(r, t.a, "till $i", 2) }
+    r.advance(secs(12))
+    // By now it is noticed, so these wait until somebody else has the slot.
+    for i in 0..12 { assert pay(r, t.a, "till $i", 3); assert pay(r, t.c, "till $i", 4) }
+    r.advance(secs(1))
+    assert tills(r).len() < 12
+    r.advance(secs(12))
+    let all = tills(r)
+    assert all.len() == 12
+    let moved: u64 = 0
+    for x in all {
+        assert x.node != "n2"
+        for y in old { if y.name == x.name {
+            if y.node == "n2" { moved += 1; assert x.term > y.term; assert x.got == [3, 4] || x.got == [4, 3] } else { assert x.term == y.term; assert x.got.len() == 4 }
+        } }
+    }
+    assert news_of(r, "n1").contains(News.Out { node: "n2", failed: true })
+    assert backs(r).len() == moved
+    for b in backs(r) { assert b.why == kvasir.remote.Why.Unknown && b.kind == "till"; let d: Option<Deal> = b.read(); assert d is .Some(.Pay { n: 2 }) }
+    r.close()
+}
+
+test "town: a node that leaves gives everything away at once" {
+    let r = lab(256)
+    let .Some(t) = trio(r) else { assert false; return }
+    for i in 0..12 { assert pay(r, t.a, "till $i", 1) }
+    r.advance(secs(1))
+    go(r, t.nodes[2])
+    for i in 0..12 { assert pay(r, t.a, "till $i", 2); assert pay(r, t.c, "till $i", 3) }
+    r.advance(secs(3))
+    let all = tills(r)
+    assert all.len() == 12
+    for x in all { assert x.node != "n3" && x.got.contains(2) && x.got.contains(3) }
+    assert news_of(r, "n3").contains(News.Left)
+    assert backs(r).len() == 0
+    // From now on it cannot reach anybody.
+    assert pay(r, t.c, "till 1", 4)
+    r.settle()
+    assert backs(r).len() == 1 && backs(r)[0].why == kvasir.remote.Why.NotSent
+    r.close()
+}
+
+test "town: a node that comes later gets its share" {
+    let r = lab(256)
+    let .Some(t) = trio(r) else { assert false; return }
+    for i in 0..12 { assert pay(r, t.a, "till $i", 1) }
+    r.advance(secs(1))
+    let _ = add(r, settings("n4", 3, 8), t.hub)
+    r.advance(secs(10))
+    assert news_of(r, "n4").contains(News.Joined)
+    let .Some(d) = town_of(r, "n4") else { assert false; return }
+    for i in 0..12 { assert pay(r, d, "till $i", 2) }
+    r.advance(secs(1))
+    assert tills(r).len() == 12 && homes(r).contains("n4")
+    for x in tills(r) { assert x.got.contains(2) }
+    assert backs(r).len() == 0
+    r.close()
+}
+
+test "town: an actor that nobody needs is put to rest" {
+    let r = lab(256)
+    let .Some(t) = trio(r) else { assert false; return }
+    assert pay(r, t.a, "anna", 1)
+    r.advance(secs(60))
+    assert pay(r, t.a, "anna", 2)
+    r.advance(secs(110))
+    assert till(r, "anna") is .Some(x) && x.got == [1, 2]
+    r.advance(secs(60))
+    assert tills(r).len() == 0
+    assert pay(r, t.b, "anna", 3)
+    r.advance(secs(1))
+    assert till(r, "anna") is .Some(x) && x.got == [3]
+    r.close()
+}
+
+test "town: an actor that does not end when it is asked to" {
+    let r = lab(256)
+    let .Some(t) = trio(r) else { assert false; return }
+    assert ask(r, t.a, "slow", "anna", .Late, 1000)
+    r.advance(secs(1))
+    assert echo(r) == Echo.Nothing
+    let .Some(old) = till(r, "anna") else { assert false; return }
+    for i in 0..3 { if ["n1", "n2", "n3"][i] == old.node { go(r, t.nodes[i]) } }
+    let there = if old.node == "n1" { t.b.clone() } else { t.a.clone() }
+    assert ask(r, there, "slow", "anna", .Seen, 60_000)
+    r.advance(secs(20))
+    // It is still there, and there is no other one.
+    assert tills(r).len() == 1 && till(r, "anna") is .Some(x) && x.node == old.node
+    r.advance(secs(15))
+    assert echo(r) is .It(s) && s.node != old.node
+    r.close()
+}

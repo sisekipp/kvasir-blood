@@ -36,14 +36,23 @@ pub enum News {
     Refused(Verdict),
     /// Another node has joined.
     In(str),
-    /// Another node is gone. Whether it has left, or has failed.
-    Out(str, bool),
+    /// Another node is gone, because it wanted to or because it has failed.
+    Out { node: str, failed: bool },
     /// This one leads now.
     Leads(str),
     /// This node does not vote any more, and why.
     Mute(Silence),
     /// Somebody belongs to another cluster.
     Stranger(str),
+    /// The store knows this term for a slot, so it is older than this cluster. Either all voters have lost
+    /// their notebooks, or another cluster uses the same store. The cluster takes a greater term now.
+    OldStore { slot: u64, term: u64 },
+    /// There is no connection to this member, or there is one again. Both are still members.
+    CannotReach(str), Reaches(str),
+    /// Nobody can listen at the address of this node now. It is tried again.
+    CannotListen,
+    /// A message did not reach its actor.
+    Back(Back),
 }
 @derive(Copy, Eq, Hash, Show)
 pub enum Silence {
@@ -69,7 +78,7 @@ pub struct Council {
     priv leader: str = "", priv known: str = "",
     /// False from the end of a lease until everything has stopped that depended on it.
     priv stopped: bool = true,
-    priv given: Vec<Held> = [], priv higher: Vec<Held> = [], priv leaves: bool = false,
+    priv given: Vec<Held> = [], priv higher: Vec<Held> = [], priv leaves: bool = false, priv handed: u64 = 0,
     priv chair: Option<Chair> = .None,
     priv own: Vec<Letter_What> = [], priv mail: Vec<(str, Vec<u8>)> = [], priv news: Vec<News> = [], priv dirty: bool = false,
     priv refused: Option<Verdict> = .None,
@@ -166,6 +175,19 @@ pub fn Council.duty(c: Council, slot: u64) -> Duty {
     let goes = c.leaves || (if c.page.member(c.run) is .Some(m) { m.leaves || !m.owns } else { true })
     if s.next != 0 || goes { .Close(s.term) } else { .Open(s.term) }
 }
+/// Changes whenever `duty` or `where_is` can change.
+fn Council.version(c: Council) -> u64 {
+    let h = mixed(c.page.cluster ^ mixed(c.page.number ^ mixed(c.run)))
+    for x in c.given { h = mixed(h ^ mixed(x.slot * 4096 + x.term)) }
+    h ^ (if c.until == 0 { 1 } else { 0 }) ^ (if c.leaves { 2 } else { 0 })
+}
+/// The term of a slot, and the name of the node that has it.
+fn Council.where_is(c: Council, slot: u64) -> (u64, Option<str>) {
+    if slot >= c.page.slots.len() { return (0, .None) }
+    let s = c.page.slots[slot]
+    (s.term, if c.page.member(s.owner) is .Some(m) { Option<str>.Some(m.name.clone()) } else { .None })
+}
+fn Council.has_stopped(c: Council) -> bool { c.stopped }
 /// Until when it may work if nothing else comes.
 pub fn Council.until(c: Council) -> u64 { c.until }
 /// The name of the one that leads, or nothing.
@@ -302,7 +324,7 @@ fn Council.hear_page(mut c: Council, from: str, p: Page, now: u64) {
 /// A newer page holds.
 fn Council.adopt(mut c: Council, move p: Page, now: u64) {
     if c.page.cluster == p.cluster {
-        for m in c.page.members { if m.name != c.rules.me && p.member(m.run) is .None { c.news.push(.Out(m.name.clone(), !m.leaves)) } }
+        for m in c.page.members { if m.name != c.rules.me && p.member(m.run) is .None { c.news.push(.Out { node: m.name.clone(), failed: !m.leaves }) } }
     }
     for m in p.members { if m.name != c.rules.me && c.page.member(m.run) is .None { c.news.push(.In(m.name.clone())) } }
     c.page = move p
@@ -531,8 +553,8 @@ fn Council.turn_once(mut c: Council, now: u64) -> bool {
                     if h.proposed is .Some(_) { h.wishes = []; busy = true }
                 } else { h.wishes = [] }
             }
-            // Somebody who has left should not go on leading.
-            if c.leaves && c.until == 0 { b.hand_over() }
+            // Somebody who has left should not go on leading. Two of them must not send it to and fro.
+            if c.leaves && c.until == 0 && now >= c.handed { c.handed = now + 1000 * MS; b.hand_over() }
             c.chair = .Some(move h)
         }
         let out = b.work()
