@@ -292,6 +292,115 @@ Left out: `linear` for the ownership of a slot. It would fit, because ownership 
 
 A restart by supervision does not touch the membership. What a node owns lies in the state of the cluster's actors, which is passed on. Only the end of the program or of the lease takes it away. A voter goes on from its notebook, also after a new start of the program, and does not vote twice in the same election. An actor that is started on another node recovers like one that was started again on the same one: from the store.
 
+### 13. What came out
+
+Everything is built as planned, apart from what stands here. The [guide](../../../cluster/README.md) describes how it is used.
+
+**What came to light while it was built:**
+
+- **14,000 random courses found two mistakes.** A question that had been under way for long could push out the later start of the same node. And a node that had just died could get the place of a voter. Now questions of an earlier start are ignored, and only somebody who was heard of lately can vote or lead.
+- **Founding needs two agreements.** It is not enough that a founder sees all others. Each one says whom it sees, and it only begins when all have seen all. Without that, the model finds two clusters.
+- **An ended lease stays ended.** Otherwise a leader extends one that is already over for the node itself. Now the node joins as a new one, with another mark and new terms.
+- **A leader answers only when it knows the latest page.** One that has just been elected can lack a change of its predecessor.
+- **Two programs that opened a new store at the same moment** disturbed each other, and one of them failed. Now it tries again.
+- **An actor could be put to rest while it was needed**, because messages of its own node now take a shorter way, and did not count there. A test looks for that.
+
+**Different from the plan:**
+
+| | Planned | Built |
+| --- | --- | --- |
+| Leaving | A shutdown of the program does it | The application calls `Town.leave`, for example after a signal. A signal has to be opened before the first thread, so only `main` can do that |
+| A question that waits when a slot moves | The asker learns `Moved` at once | The question goes on to the new owner. `Moved` comes only if nobody has taken it in time |
+| Waiting messages | | They wait up to 60 seconds, so that a move with a slow actor does not lose any |
+| `Someone` | What is sent is written down if it has to travel | The application says how, with one line for each kind. In one program its own message is moved, and nothing is written |
+| Who takes the place of a voter or leads next | Any member | Only a node that was heard of lately |
+| Every order, with two nodes and a store | One exploration of the real code | Models, and the real code has to follow them step by step. A rehearsal can be copied, but a store outside of its actors cannot |
+| What a node takes | A budget | Measured. A budget of Blood counts allocations and not bytes |
+
+- **Leaving takes at least half a second**, because the others have to see it on the page before it is taken off. Usually it takes one or two. The last node has nobody to hand over to, and gives up after 10 seconds.
+- **A message can still come back as `Unknown`**, if it was on its way to a node that has just failed. Whatever must not get lost needs `kvasir.delivery`.
+- **Order holds as long as the receiver does not move.** During a move, messages from two nodes, or one that is sent twice, can take different ways.
+- **`Eq` and `Hash` cannot be derived** for a type of the application that contains a `Part`, because the compiler gives up. `Show` works, and no more is needed.
+- A single founder without a folder founds a new cluster with each start. That is right for a program on its own.
+
+**Performance**, on the machine from decision 9. Where there are two numbers, the measurements differed:
+
+| | Result | Target | |
+| --- | --- | --- | --- |
+| By name in one program, 4 workers | 7.3 to 7.5 million per second | 8 | **Missed** |
+| By name to another node, 2 workers each | 0.9 to 1.0 million per second | 1.3 | **Missed** |
+| A question to another node | 0.10 ms | 0.25 | |
+| Starting an actor with its first message | 1.3 to 1.4 µs | 3 | |
+| Three voters agree, and an actor begins | 0.7 ms, at worst 5.3 | 10 | |
+| A second node takes 500 of 1,000 actors | The slowest question took 33 to 37 ms | 500 | |
+| Storing with `Shared`, compared with `Postgres` | About 60 % with 100 actors that wait | 70 % | **Missed** |
+| A cluster without work | 0.4 % of a core for each node | 1 % | |
+| Memory for each actor in addition | About 122 bytes | 200 | |
+| Memory for each further node | 0.4 to 0.5 MB | 0.1 | **Missed** |
+| Programs without a cluster | No difference in `bench`, `persist_bench` and `delivery_bench`. Links are 10 to 15 % faster | No difference | |
+
+- **By name in one program** it was 2.1 million at first. Now a message needs no memory of its own on the way. One more mailbox remains, and the search for the name.
+- **To another node**, each message carries the name of its receiver and the term, and is unpacked twice: once for the slot, and once for the actor. A plain link manages 1.7 to 1.9 million on the same day.
+- **`Shared`** asks the database for the terms with each batch, in the same transaction. A prepared statement has doubled it from 30 %. The rest is the price for never having two owners.
+- **Memory for a node** is mostly the buffers of its connections, two lanes and two others. With thirty nodes it would be about 13 MB for each program.
+- A million names of which few are in use ran with room for 500,000 actors. Resting ones take nothing.
+
+**The models** explore every state:
+
+| | States | What it proves | Planted mistakes |
+| --- | --- | --- | --- |
+| Slots and late writes, stored | 129,833 | Nothing confirmed gets lost, never two that store, and somebody owns the slot in the end | 8, together with the next one |
+| The same without a store | 1,872 | Never two at a time, if no program stands still for longer than its lease | |
+| Leases and a changing leader | 16,134 | Nobody else begins before the node has stopped, and no slot is given away twice | 7 |
+| Founding with lost disks | 451,980 | Never two clusters | 3 |
+| Moving, waiting and resting | 11,554 | Each message is done once and in its order, and all of them in the end. Two real places follow it | 6 |
+| Two programs with one store | 389 | The old owner is refused, and its other groups go on. Two real journals follow it | 3 |
+
+**Real programs.** `checks/town.py` runs four of them with PostgreSQL. They are killed, stopped, sent away, cut off from one or from all others, and lose their folders. In every run each payment has arrived once, 1,920 or 2,400 of them, also with programs that Blood's sanitizers for memory and for threads watch. With a lease of 3 seconds, the others noticed a dead node after 5.6 seconds in the last run. Leaving took 1.2.
+
+**Random courses.** 16,000 with voters and other nodes that are killed, frozen, cut off and replaced, and 4,000 of whole clusters with actors that get messages. The rule of the first ones was too strict at first: a leader that has just begun may take in a living node again that never got its lease. Planted mistakes in the finished code were all noticed, apart from one that changes nothing that is promised.
+
+**The scenarios of the specs and their tests:**
+
+| Scenario | Tests |
+| --- | --- |
+| Two want the same | `ballot: random courses`, `council: random courses`, `slot model: stored` |
+| The network falls into two halves | `council: random courses`, `checks/town.py` |
+| The leader fails | `council: a node is killed, and then the leader`, `town: others take over what a dead node had` |
+| One founder is missing | `council: three founders, and a fourth node`, `council: other settings` |
+| Two have forgotten everything | `council: two that have forgotten everything found no second cluster`, `founding model` |
+| A power cut | `folder: a power cut at every step leaves the old note or the new one`, `ballot: random courses` |
+| A voter that cannot write | `town: a voter promises nothing that it could not write down`, `folder: a full disk, and one that fails` |
+| A new disk | `council: founders with new disks join the cluster that is there`, `checks/town.py` |
+| A fourth node steps in | `council: a fourth node takes the place of a voter` |
+| Alone at first | `council: alone`, `town: a single node starts an actor for its first message` |
+| Started again at once | `council: started again at once`, `slot model: planted mistakes` |
+| A node is killed | `council: a node is killed, and then the leader`, `market: every payment arrives once, whichever program is killed` |
+| A leader that does not know that it was replaced | `council: whoever asks gets the latest page, while leaders come and go`, `lease model` |
+| The clocks differ | `council: random courses`, where each clock shows another time |
+| Cut off, no majority, a short outage | `council: short outage, long outage`, `lease model`, `cluster: random courses` |
+| A new version of the program | `town: a node that leaves gives everything away at once`, `market: nobody waits when a program ends in an orderly way`, `checks/town.py` |
+| A fourth node, only a sender | `page: the plan is even, stable, and moves no more than necessary`, `council: only a sender` |
+| Two cannot see each other | `town: two that cannot see each other` |
+| A look at the cluster | `town: a look at the cluster` |
+| The one that votes fails | `town: a part of the cluster fails, and no actor notices it` |
+| Every order | `slot model`, `move model: the code follows it`, `term model: two real journals follow it` |
+| The first message, on one's own machine | `town: a single node starts an actor for its first message`, `town: three nodes have one actor of each name` |
+| Nobody of that name | `town: nobody of this kind` |
+| Moving, messages during a move | `move model`, `town: a node that comes later gets its share`, `cluster: random courses` |
+| Frozen and awake again, a late write | `slot model: stored`, `term model`, the tests of `Shared`, `checks/town.py` |
+| Somebody does not want to end | `town: an actor that does not end when it is asked to` |
+| A question to somebody who is moving | `town: every question has one outcome while its actor moves` |
+| Payments while nodes are killed | `market: every payment arrives once, whichever program is killed`, `checks/town.py` |
+| Nobody takes over | `town: only so many messages wait, and the others come back at once` |
+| A message in the wrong moment | `move model`, `town: an actor that nobody needs is put to rest`, `town: an actor of the same node is not put to rest while it is needed` |
+| A million accounts | Measured, see above |
+| The one that writes the invoices | `town: somebody who is always there` |
+| One account always fails | `town: an actor that fails does not touch its neighbours` |
+| The same name twice, second program | The tests of the stores, as before |
+| Several programs, replaced, one mixture of events | `check_store`, `persist/term_tests.blood`, `term model`, the tests of `Shared` |
+| A cluster that has forgotten its terms | `town: a store that knows greater terms`, `persist/term_tests.blood` |
+
 ## Risks / Trade-offs
 
 - [The library is young, and nobody has run it for long] → The trial came first. Only its core is used, in one file, and there is a second candidate. Even if it decided wrongly, the store would refuse the old owner, so what is stored is safe.
@@ -308,4 +417,4 @@ A restart by supervision does not touch the membership. What a node owns lies in
 
 ## Open Questions
 
-None that hold up the start. The length of the lease and the number of slots can be changed after the first measurements.
+None. The length of the lease and the number of slots stay as planned.

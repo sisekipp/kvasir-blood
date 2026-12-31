@@ -103,7 +103,7 @@ A node that cannot renew its lease SHALL stop its actors before anybody else can
 - **THEN** nothing stops, and only changes have to wait
 
 ### Requirement: Leaving
-A node SHALL be able to leave. It SHALL then give up its slots in an orderly way, so that others can take them over at once and not only after a time limit. A shutdown of the program SHALL do this by itself, and SHALL be limited in time.
+A node SHALL be able to leave. It SHALL then give up its slots in an orderly way, so that others can take them over at once and not only after a time limit. This SHALL be limited in time, and the application SHALL learn when it is done, so that a program can leave when it is told to end.
 
 #### Scenario: A new version of the program
 - **GIVEN** three nodes that are replaced one after the other while messages arrive

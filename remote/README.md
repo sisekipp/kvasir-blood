@@ -221,6 +221,7 @@ between the two ways, so choose one for each actor.
 | `NoSuchName` | Nobody is offered under this name |
 | `NotUnderstood` | The receiver could not read it |
 | `NotSent` | The other program was gone before this went out |
+| `Moved` | Only in a [cluster](../cluster/README.md): nobody had the receiver for too long, so nobody has processed it |
 | `Unknown` | It went out, and then the other program was gone. **Perhaps it has arrived, and perhaps not** |
 
 > [!CAUTION]
@@ -260,8 +261,8 @@ with `Parted` and `Met`.
 
 A shorter time finds a failure earlier, and is wrong more often.
 
-Both programs can regard each other as gone and go on working. If that must not happen, two programs are not enough. That is a matter
-for the cluster, which comes later.
+Both programs can regard each other as gone and go on working. If that must not happen, two programs are not enough. With three,
+a [cluster](../cluster/README.md) can decide who goes on.
 
 ## Failures
 
@@ -328,6 +329,6 @@ This also works in every order, with [`kvasir.testkit`](../actor/README.md#every
 
 - Messages to two different actors have no order between them, as in one program.
 - One actor that gets everything has one lane, however many there are.
-- Between more than two programs, each pair needs a link of its own.
+- Between more than two programs, each pair needs a link of its own. A [cluster](../cluster/README.md) opens and closes them for you.
 - A link that is stopped directly, without `peer.close`, tells nobody here who watches over it. Close it.
 - What lies in a mailbox does not survive the end of its program. For messages that have to, there is [reliable delivery](../delivery/README.md).
