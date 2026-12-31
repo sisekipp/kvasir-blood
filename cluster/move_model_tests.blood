@@ -1,0 +1,160 @@
+/// Messages for one name as a model, while its slot moves and its actor goes to rest: two nodes, each with a
+/// place for the slot, a link in both directions, and the page, which each node reads at another moment. It
+/// is checked completely. Nobody dies here, see `slot_model_tests.blood`. A message that is on its way to the
+/// old place can be overtaken by one that already goes to the new one, so the order holds only without a move.
+namespace kvasir.cluster
+
+/// A queue of messages, eight values for each, the first one in front. Zero is none.
+@derive(Copy, Eq, Hash, Show) struct Row { all: u32 = 0 }
+fn Row.add(r: Row, m: u8) -> Row { let (n, x) = (0u32, r.all); while x != 0 { x = x / 8; n += 1 }; let f: u32 = 1; for _ in 0..n { f *= 8 }; Row { all: r.all + m.to_u32() * f } }
+fn Row.first(r: Row) -> u8 { (r.all % 8).to_u8() }
+fn Row.rest(r: Row) -> Row { Row { all: r.all / 8 } }
+/// What an actor finds in its mailbox when it shall end.
+const ENDS_NOW: u8 = 7
+const LETTERS: u8 = 3
+
+/// A place, with what it knows of the page.
+@derive(Copy, Eq, Hash, Show) struct Yard {
+    term: u8 = 1, owner: u8 = 0, moves: bool = false,
+    /// Whether it is a house, and its actor: none, there, or told to end.
+    open: bool = false, room: u8 = 0,
+    line: Row = Row {}, mail: Row = Row {},
+    /// On the link to this node.
+    way: Row = Row {},
+}
+@derive(Copy, Eq, Hash, Show) struct Trip {
+    at: [Yard; 2], term: u8 = 1, owner: u8 = 0, moves: bool = false,
+    /// What the messages know, how often each was sent on, how many were sent, and which ones are done.
+    knows: [u8; 3] = [0, 0, 0], hops: [u8; 3] = [0, 0, 0], sent: u8 = 0, done: u8 = 0,
+    moved: u8 = 0, rested: u8 = 0, fault: u8 = 0,
+}
+@derive(Copy, Eq, Hash, Show) enum TripDeed { Send, Arrive(u8), Learn(u8), Work(u8), Move, Give, Silence(u8) }
+@derive(Copy, Eq) enum TripSin { None, TellsAfterRest, Reverses, NoTerm, Early, DropsLine, NoSecondActor }
+@derive(Copy) struct TripRules { moves: u8 = 2, rests: u8 = 2, sin: TripSin = TripSin.None }
+
+fn Trip.with(t: Trip, k: u8, s: Yard) -> Trip { let u = t; u.at[k.to_u64()] = s; u }
+fn Trip.spot(t: Trip, k: u8) -> Yard { t.at[k.to_u64()] }
+fn trip_fault(t: Trip, f: u8) -> Trip { if t.fault == 0 { Trip { fault: f, ..t } } else { t } }
+fn bit_of(n: u8) -> u8 { [1u8, 2, 4][(n - 1).to_u64()] }
+fn trip_home(s: Yard, k: u8) -> bool { s.open && s.owner == k && !s.moves }
+
+/// Gives a message to the actor, which is started if it is not there.
+fn trip_give(m: TripRules, t: Trip, k: u8, n: u8) -> Trip {
+    let s = t.spot(k)
+    if s.room == 2 && m.sin != .TellsAfterRest { return t.with(k, Yard { line: s.line.add(n), ..s }) }
+    let u = t.with(k, Yard { room: std.num.max(s.room, 1), mail: s.mail.add(n), ..s })
+    if u.spot(1 - k).room != 0 { trip_fault(u, 1) } else { u }
+}
+fn trip_on(t: Trip, k: u8, n: u8) -> Trip {
+    let (s, o, i) = (t.spot(k), t.spot(1 - k), (n - 1).to_u64())
+    let u = t.with(1 - k, Yard { way: o.way.add(n), ..o })
+    u.knows[i] = std.num.max(u.knows[i], s.term)
+    u.hops[i] += 1
+    // Once to the owner, and once more for each move.
+    if u.hops[i] > t.moved + 1 { trip_fault(Trip { hops: t.hops, ..u }, 3) } else { u }
+}
+/// Every message that comes to a place, from here or over the link.
+fn trip_enter(m: TripRules, t: Trip, k: u8, n: u8) -> Trip {
+    let s = t.spot(k)
+    if t.knows[(n - 1).to_u64()] <= s.term || m.sin == .NoTerm {
+        if trip_home(s, k) { if s.line.all == 0 { return trip_give(m, t, k, n) } }
+        else if s.line.all == 0 && !s.open && s.owner != k { return trip_on(t, k, n) }
+    }
+    t.with(k, Yard { line: s.line.add(n), ..s })
+}
+/// Everything that waits, in its order.
+fn trip_flush(m: TripRules, t: Trip, k: u8) -> Trip {
+    let u = t
+    let line = t.spot(k).line
+    let s = t.spot(k)
+    if s.open && !trip_home(s, k) || (!s.open && s.owner == k) { return t }
+    u = u.with(k, Yard { line: Row {}, ..s })
+    if !s.open && m.sin == .DropsLine { return u }
+    while line.all != 0 {
+        let n = if m.sin == .Reverses && line.rest().all != 0 { line.rest().first() } else { line.first() }
+        line = if m.sin == .Reverses && line.rest().all != 0 { Row { all: line.first().to_u32() } } else { line.rest() }
+        if t.knows[(n - 1).to_u64()] > s.term { let x = u.spot(k); u = u.with(k, Yard { line: x.line.add(n), ..x }) }
+        else if s.open { u = trip_give(m, u, k, n) } else { u = trip_on(u, k, n) }
+    }
+    u
+}
+/// Does what the page says, as far as that is possible now.
+fn trip_obey(m: TripRules, t: Trip, k: u8) -> Trip {
+    let s = t.spot(k)
+    if s.open && !trip_home(s, k) {
+        if s.room == 1 { s.room = 2; s.mail = s.mail.add(ENDS_NOW) }
+        if s.room == 0 { s.open = false }
+    }
+    if !s.open && s.owner == k && !s.moves { s.open = true }
+    trip_flush(m, t.with(k, s), k)
+}
+
+impl verify.Named<TripDeed> for TripRules { fn action_name(_m: Self, a: TripDeed) -> str { "$a" } }
+impl verify.Model<Trip, TripDeed> for TripRules {
+    // The sender is always at the first node, and the actor at either of them.
+    fn init(_m: Self, mut out: Vec<Trip>) { for o: u8 in 0..2 { let t = Trip { owner: o, at: [Yard { owner: o }, Yard { owner: o }] }; t.at[o.to_u64()].open = true; out.push(t) } }
+    fn actions(m: Self, t: Trip, mut out: Vec<TripDeed>) {
+        for a in [TripDeed.Send, .Arrive(0), .Arrive(1), .Learn(0), .Learn(1), .Work(0), .Work(1), .Move, .Give, .Silence(0), .Silence(1)] { if verify.Model.step(m, t, a) is .Some(_) { out.push(a) } }
+    }
+    fn step(m: Self, t: Trip, a: TripDeed) -> Option<Trip> {
+        match a {
+            .Send => { if t.sent == LETTERS { return .None }; .Some(trip_enter(m, Trip { sent: t.sent + 1, ..t }, 0, t.sent + 1)) }
+            .Arrive(k) => { let s = t.spot(k); if s.way.all == 0 { return .None }; .Some(trip_enter(m, t.with(k, Yard { way: s.way.rest(), ..s }), k, s.way.first())) }
+            // It may have missed some pages in between.
+            .Learn(k) => {
+                let s = t.spot(k)
+                if s.term == t.term && s.moves == t.moves { return .None }
+                .Some(trip_obey(m, t.with(k, Yard { term: t.term, owner: t.owner, moves: t.moves, ..s }), k))
+            }
+            .Work(k) => {
+                let s = t.spot(k)
+                if s.mail.all == 0 { return .None }
+                let n = s.mail.first()
+                if n != ENDS_NOW {
+                    let u = Trip { done: t.done | bit_of(n), ..t.with(k, Yard { mail: s.mail.rest(), ..s }) }
+                    return .Some(if (t.done & bit_of(n)) != 0 { trip_fault(u, 4) } else if t.moved == 0 && bit_of(n) != t.done + 1 { trip_fault(u, 2) } else { u })
+                }
+                // It has ended, and what is left in its mailbox is lost.
+                let u = t.with(k, Yard { mail: Row {}, room: 0, ..s })
+                if m.sin == .NoSecondActor && trip_home(s, k) { return .Some(u) }
+                .Some(trip_obey(m, u, k))
+            }
+            .Move => { if t.moves || t.moved == m.moves { return .None }; .Some(Trip { moves: true, moved: t.moved + 1, ..t }) }
+            // The owner says that nothing lives there any more.
+            .Give => { let s = t.spot(t.owner); if !t.moves || !s.moves || s.term != t.term || (s.open && m.sin != .Early) { return .None }; .Some(Trip { moves: false, owner: 1 - t.owner, term: t.term + 1, ..t }) }
+            .Silence(k) => { let s = t.spot(k); if t.rested == m.rests || !trip_home(s, k) || s.room != 1 { return .None }; .Some(Trip { rested: t.rested + 1, ..t.with(k, Yard { room: 2, mail: s.mail.add(ENDS_NOW), ..s }) }) }
+        }
+    }
+    fn check(_m: Self, t: Trip, mut broken: Vec<verify.FailureId>) {
+        if t.fault != 0 { broken.push(verify.FailureId.invariant("move", .Custom(match t.fault { 1 => "two_at_once", 2 => "order", 3 => "to_and_fro", _ => "twice" }))) }
+    }
+}
+@derive(Copy, Eq, Hash) enum TripHope { Always, AllDone }
+@derive(Copy, Eq) struct TripTurn { bit: u8 }
+impl verify.Temporal<Trip, TripDeed, TripHope, TripTurn> for TripRules {
+    fn holds(_m: Self, h: TripHope, t: Trip) -> bool { match h { .Always => true, .AllDone => t.done == 7 } }
+    fn law(_m: Self, a: TripDeed) -> Option<TripTurn> { match a { .Send => .Some(TripTurn { bit: 0 }), .Arrive(k) => .Some(TripTurn { bit: 1 + k }), .Learn(k) => .Some(TripTurn { bit: 3 + k }), .Work(k) => .Some(TripTurn { bit: 5 + k }), .Give => .Some(TripTurn { bit: 7 }), _ => .None } }
+    fn law_bit(_m: Self, l: TripTurn) -> u8 { l.bit }
+    fn properties(_m: Self, mut props: Vec<verify.Property<TripHope>>, mut fair: Vec<verify.Fairness<TripTurn>>) {
+        props.push(.LeadsTo { trigger: .Always, response: .AllDone })
+        for i: u8 in 0..8 { fair.push(.Weak(TripTurn { bit: i })) }
+    }
+}
+fn trip_spec(m: TripRules) -> verify.Spec<TripRules, Trip, TripDeed, verify.Exact<TripRules, Trip>> { verify.spec<TripRules, Trip, TripDeed>(m) }
+
+@timeout(ms: 90000) test "move model: every message is done once" {
+    let s = trip_spec(TripRules {})
+    let space = s.explore(.{ name: "move", max_states: .Some(1_500_000) })
+    s.liveness(space, .{ name: "move" })
+    if space.states_len() < 1000 { std.test.fail_msg("${space.states_len()} states") }
+}
+fn trip_slip(name: str, m: TripRules) -> verify.BreakVerdict { verify.breaks(name, trip_spec(m).try_explore(.{ name: "slip", max_states: .Some(1_500_000) }).verdict, .{}) }
+fn trip_stall(name: str, m: TripRules) -> verify.BreakVerdict { let s = trip_spec(m); let seen = s.try_explore(.{ name: "stall", max_states: .Some(1_500_000) }); verify.breaks(name, s.try_liveness(seen.space, .{ name: "stall" }), .{}) }
+@timeout(ms: 90000) test "move model: planted mistakes" { verify.assert_all_break([
+    trip_slip("the house gives a message to an actor that is about to end", TripRules { sin: .TellsAfterRest }),
+    trip_slip("what waits goes on in the wrong order", TripRules { sin: .Reverses }),
+    trip_slip("the receiver does not look what the sender knows", TripRules { sin: .NoTerm }),
+    trip_slip("the next one begins before the actors have ended", TripRules { sin: .Early }),
+    trip_stall("what waits is forgotten when the slot moves", TripRules { sin: .DropsLine }),
+    trip_stall("nobody looks what has come while the actor ended", TripRules { sin: .NoSecondActor }),
+]) }
