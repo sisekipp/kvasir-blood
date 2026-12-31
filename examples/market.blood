@@ -282,17 +282,11 @@ fn farewell(sys: kvasir.actor.System<Actor, Msg, Wrong>, leaves: std.sync.WaitFl
     while sys.is_running() { if leaves.wait_timeout(200_000_000) { let _ = sys.tell(sys.root<Actor, Msg, Wrong, Msg>(), Msg.Leave); break } }
 }
 /// Runs the program, and waits for Ctrl-C meanwhile. Then the node leaves the cluster in an orderly way.
-fn watch(first: Node) -> kvasir.actor.Exit<Wrong> needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, kvasir.remote.Cable, kvasir.remote.Exchange, kvasir.persist.Store, kvasir.cluster.Notebook } {
+fn watch(first: Node, signals: std.sys.SignalWatcher) -> kvasir.actor.Exit<Wrong> needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, kvasir.remote.Cable, kvasir.remote.Exchange, kvasir.persist.Store, kvasir.cluster.Notebook } {
     let leaves = std.sync.WaitFlag.new()
     let end = scope {
         let t = fork { play(first.clone(), leaves) }
-        match try std.sys.Signals.open([.Int, .Term]) {
-            .Ok(w) => {
-                while !t.is_finished() { let came = try std.sys.Signals.wait(w, .Some(200_000_000)); if came is .Ok(.Some(_)) { leaves.notify_all() } }
-                let _ = try std.sys.Signals.close(move w)
-            }
-            .Err(_) => {}
-        }
+        while !t.is_finished() { let came = try std.sys.Signals.wait(signals, .Some(200_000_000)); if came is .Ok(.Some(_)) { leaves.notify_all() } }
         t.join_ok()
     }
     std.sync.WaitFlag.close(move leaves)
@@ -301,13 +295,18 @@ fn watch(first: Node) -> kvasir.actor.Exit<Wrong> needs { std.tasks.Tasks, std.s
 
 fn number(name: str, other: u64) -> u64 needs { std.sys.Env } { (try std.num.parse_u64(std.sys.Env.var(name) ?? "")).ok() ?? other }
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Signals, std.sys.TlsRoots } {
+    // Before anything else, because a thread that is there already would be ended by the signal.
+    let signals = match try std.sys.Signals.open([.Int, .Term]) { .Ok(w) => move w, .Err(e) => { std.sys.Stdio.eprintln("cannot wait for signals: $e"); return 1 } }
     let name = std.os.args().get(0) ?? "alone"
     let plan = Plan { shops: number("MARKET_SHOPS", 4), payments: number("MARKET_PAYMENTS", 100), pause: number("MARKET_PAUSE", 250).to_i64() }
     // Where the first three are. n4 has the next port, and so on.
     let port = number("MARKET_PORT", 7710)
     let founders: Vec<(str, str)> = []
     for i in 1..4 { founders.push(("n$i", "127.0.0.1:${port + i}")) }
-    let mine = port + if name.len() == 2 { (name.byte(1) - 48).to_u64() } else { 0 }
+    let place = if name.len() == 2 { (name.byte(1) - 48).to_u64() } else { 0 }
+    let mine = port + place
+    // Behind a proxy it listens somewhere else than the others call.
+    let door = number("MARKET_LISTEN", port) + place
     let lease = std.time.millis(number("MARKET_LEASE", 15_000).to_i64())
     let always: Vec<(str, str)> = []
     for i in 0..plan.shops { always.push(("shop", "$i")) }
@@ -315,12 +314,13 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.D
     let settings = if name == "alone" { kvasir.cluster.Settings { always, ..kvasir.cluster.Settings.alone("alone") } } else {
         kvasir.cluster.Settings { node: name.clone(), at: if name == "look" { "" } else { "127.0.0.1:$mine" }, key: kvasir.remote.Key.new("only for this example"), founders, owns: name != "look", lease, always }
     }
-    let way: kvasir.cluster.Way<Msg> = if name == "alone" || name == "look" { .Alone } else { .Net { listen: std.sys.SocketAddr.localhost(mine.to_u16()) } }
+    let way: kvasir.cluster.Way<Msg> = if name == "alone" || name == "look" { .Alone } else { .Net { listen: std.sys.SocketAddr.localhost(door.to_u16()) } }
     let first = Node { settings: move settings, way: move way, plan, looks: name == "look" }
     let end = provide { std.tasks.PoolTasks, kvasir.remote.Switch, kvasir.remote.Sockets, kvasir.cluster.files.Folder(std.sys.Env.var("MARKET_NOTES") ?? "market_$name") } {
-        if name == "alone" { provide { kvasir.persist.files.Files("market_store") } { watch(first) } }
-        else { provide { crypto.Unaudited, tls.Unaudited, kvasir.persist.postgres.Shared(std.sys.Env.var("MARKET_STORE") ?? "postgres://postgres@localhost/market") } { watch(first) } }
+        if name == "alone" { provide { kvasir.persist.files.Files("market_store") } { watch(first, signals) } }
+        else { provide { crypto.Unaudited, tls.Unaudited, kvasir.persist.postgres.Shared(std.sys.Env.var("MARKET_STORE") ?? "postgres://postgres@localhost/market") } { watch(first, signals) } }
     }
+    let _ = try std.sys.Signals.close(move signals)
     if end is .Failed(w) { std.sys.Stdio.eprintln("ended with $w"); return 1 }
     0
 }
