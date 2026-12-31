@@ -14,6 +14,8 @@ pub struct Hub<M> {
     priv down: bool = false,
     /// These can reach each other, but nobody else.
     priv apart: Vec<str> = [],
+    /// These two cannot reach each other.
+    priv blocked: Option<(str, str)> = .None,
 }
 @derive(Eq, Hash, Show) struct Mind<M> { me: str, seen: Vec<str>, reply: kvasir.actor.Reply<Word<M>> }
 @derive(Eq, Hash, Show) struct Port<M> { label: str, calls: bool, reply: kvasir.actor.Reply<Word<M>> }
@@ -30,6 +32,8 @@ pub fn up<M>() -> Word<M> { Word<M> { what: .Down(false) } }
 /// For a test: the network falls apart. These programs can reach each other, and so can all others. With no
 /// names it is whole again.
 pub fn apart<M>(names: Vec<str>) -> Word<M> { Word<M> { what: .Apart(names.clone()) } }
+/// For a test: only the connection between these two is blocked, or none.
+pub fn blocked<M>(two: Option<(str, str)>) -> Word<M> { Word<M> { what: .Blocked(two.clone()) } }
 
 /// Every event of a hub.
 pub fn Hub.handle<A: ?Discard + std.Portable + std.Storable, M: std.Portable + std.Storable + Carries, F: std.Portable + std.Storable>(mut h: Hub<M>, move e: kvasir.actor.Event<M, F>, c: kvasir.actor.Context<A, M, F>) {
@@ -58,9 +62,9 @@ pub fn Hub.handle<A: ?Discard + std.Portable + std.Storable, M: std.Portable + s
                 }
                 .Apart(names) => {
                     h.apart = names.clone()
-                    for i in 0..h.ends.len() { if h.is_apart(h.ends[i].label) { h.ends[i].bytes.clear(); h.ends[i].ends = true; h.deliver(i, c) } }
-                    h.join(c)
+                    h.divide(c)
                 }
+                .Blocked(two) => { h.blocked = two.clone(); h.divide(c) }
                 .Down(d) => { h.down = d; if d { h.sever(.None, c) } else { h.join(c) } }
                 _ => {}
             }
@@ -76,11 +80,17 @@ fn Hub.sever<A: ?Discard + std.Portable + std.Storable, M: std.Portable + std.St
         h.deliver(i, c)
     }
 }
-/// Whether only one of the two programs is among those of `apart`.
+/// Ends the connections that are not possible any more.
+fn Hub.divide<A: ?Discard + std.Portable + std.Storable, M: std.Portable + std.Storable + Carries, F: std.Portable + std.Storable>(mut h: Hub<M>, c: kvasir.actor.Context<A, M, F>) {
+    for i in 0..h.ends.len() { if h.is_apart(h.ends[i].label) { h.ends[i].bytes.clear(); h.ends[i].ends = true; h.deliver(i, c) } }
+    h.join(c)
+}
+/// Whether the two programs cannot reach each other: only one of them is among those of `apart`, or they are blocked.
 fn Hub.is_apart<M>(h: Hub<M>, label: str) -> bool {
-    if h.apart.len() == 0 { return false }
+    if h.apart.len() == 0 && h.blocked is .None { return false }
     let one = false
     let parts = label.split("\n")
+    if h.blocked is .Some((a, b)) { if parts.len() > 1 && ((parts[0] == a && parts[1] == b) || (parts[0] == b && parts[1] == a)) { return true } }
     for i in 0..parts.len() { if i < 2 && h.apart.contains(parts[i]) { one = !one } }
     one
 }

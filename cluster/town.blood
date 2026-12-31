@@ -164,6 +164,12 @@ pub fn Town.find<P, R, M: Settles>(t: Town<M>, kind: str, name: str) -> Someone<
     let to = "$kind/$name"
     Someone<P, R, M> { place: t.places.at(slot_of(to, t.places.len())).widen<Say<M>, M>().narrow(), to: move to, marks: .None }
 }
+/// The slot of an actor. It decides where the actor lives, see `Map.owners`.
+pub fn Town.slot_of<M>(t: Town<M>, kind: str, name: str) -> u64 { slot_of("$kind/$name", t.places.len()) }
+/// Asks how the cluster is. `map_of` reads the answer.
+pub fn Town.look<A: std.Portable + std.Storable, M: std.Portable + std.Storable + Settles, F: std.Portable + std.Storable>(t: Town<M>, c: kvasir.actor.Context<A, M, F>, within: std.time.Duration) -> Option<kvasir.actor.AskId> needs { std.sys.Clock } {
+    (c.ask(t.hall, within, { move r: kvasir.actor.Reply<Say<M>> => Say<M> { what: .Look(move r) } })).ok()
+}
 /// Gives up all actors of this node in an orderly way, so that others can take over at once. `News.Left` says
 /// when that is done, and then the program can end.
 pub fn Town.leave<A: std.Portable + std.Storable, M: std.Portable + std.Storable + Settles, F: std.Portable + std.Storable>(t: Town<M>, c: kvasir.actor.Context<A, M, F>) -> bool { c.tell(t.hall, Say<M> { what: .Leave }).is_ok() }

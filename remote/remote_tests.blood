@@ -97,8 +97,8 @@ test "remote: too long for the limit, and the other way for large ones" {
 test "remote: a full mailbox over there gives the messages back" {
     let r = stage(.{ max_actors: 16, mailbox: 8 })
     let t = two(r)
-    // The hub has only as much room, so that some have to call again.
-    r.advance(std.time.millis(50))
+    // The hub has only as much room, so some greetings get lost, and are tried again after a while.
+    r.advance(std.time.seconds(10))
     // The bank gets no turn.
     let sent: u64 = 0
     for i in upto(30) { if pay(t, i) { sent += 1 }; for id in r.ready() { if id != t.bank.id() { let _ = r.turn(id) } } }

@@ -49,7 +49,7 @@ enum What<M> {
     /// From a test to a hub.
     Cut { lane: Option<u64> },
     Down(bool),
-    Apart(Vec<str>),
+    Apart(Vec<str>), Blocked(Option<(str, str)>),
 }
 /// A question that is on its way to another program.
 @derive(Eq, Hash, Show)

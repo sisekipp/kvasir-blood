@@ -44,7 +44,21 @@ enum What<M> {
     /// To the gate: what a link has to tell.
     Notice { from: str, notice: kvasir.remote.Notice },
     Leave,
+    /// From an application to the hall: how is the cluster? And the answer.
+    Look(kvasir.actor.Reply<Say<M>>), Seen(Map),
 }
+/// The cluster as this node knows it. If the node is cut off, this can be old.
+@derive(Eq, Hash, Show)
+pub struct Map {
+    /// Everybody who belongs to it, and who of them votes.
+    pub members: Vec<str>, pub voters: Vec<str>,
+    /// Who leads, or nothing if this node does not know.
+    pub leader: str,
+    /// Who owns each slot. `None` as long as nobody does.
+    pub owners: Vec<Option<str>>,
+}
+/// For `Answered` after `Town.look`. `None` if this is something else.
+pub fn map_of<M: Settles>(move m: M) -> Option<Map> { if Settles.unsettle(move m) is .Some(s) { if s.what is .Seen(x) { return .Some(x.clone()) } }; .None }
 @derive(Eq, Hash, Show)
 struct Post<M> { to: str, msg: M, reply: Option<kvasir.actor.Reply<kvasir.remote.Raw>>, due: u64 }
 /// A `Post` on its way to its place, so that a refused one is still what it was.

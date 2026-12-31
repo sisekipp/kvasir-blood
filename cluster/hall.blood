@@ -63,6 +63,7 @@ fn Hall.handle<A: std.Portable + std.Storable, M: std.Portable + std.Storable + 
             match move s.what {
                 .Letter { from, bytes } => council.hear(from, bytes.view_of(), now)
                 .Leave => council.leave(now)
+                .Look(reply) => { let _ = c.answer(move reply, Say<M> { what: .Seen(map_from(council)) }) }
                 .Heed { slot, number, open, waits, higher, reply } => if slot < h.places.len() {
                     if h.places[slot].reply is .Some(old) { let _ = c.answer(old.clone(), Say<M> { what: .Never }) }
                     h.places[slot].seen = number
@@ -91,6 +92,14 @@ fn Hall.handle<A: std.Portable + std.Storable, M: std.Portable + std.Storable + 
     .Ok(.Continue)
 }
 
+fn map_from(c: Council) -> Map {
+    let p = c.page()
+    let m = Map { members: [], voters: [], leader: c.leader(), owners: [] }
+    for x in p.members { m.members.push(x.name.clone()) }
+    for x in p.seats { m.voters.push(x.name.clone()) }
+    for s in p.slots { m.owners.push(if p.member(s.owner) is .Some(x) { .Some(x.name.clone()) } else { Option<str>.None }) }
+    m
+}
 fn are_same<M>(a: Vec<(str, kvasir.remote.Peer<M>)>, b: Vec<(str, kvasir.remote.Peer<M>)>) -> bool {
     if a.len() != b.len() { return false }
     for i in 0..a.len() { if a[i].0 != b[i].0 || a[i].1.id() != b[i].1.id() { return false } }

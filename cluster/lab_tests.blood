@@ -2,7 +2,7 @@
 /// knows on which node it lives.
 namespace kvasir.cluster
 
-@derive(Eq, Hash, Show, std.Json) enum Deal { Pay { n: u64 }, Seen, Late, Fail, End }
+@derive(Eq, Hash, Show, std.Json) enum Deal { Pay { n: u64 }, Seen, Late, Fail, End, Old { term: u64 } }
 @derive(Eq, Hash, Show, std.Json) struct Seen { node: str, got: Vec<u64> }
 impl kvasir.remote.Wire for Deal {
     fn write(p: Self, mut out: std.bytes.Bytes) { kvasir.remote.write_json(p, mut out) }
@@ -55,6 +55,8 @@ fn till_step(mut t: Till, move e: kvasir.actor.Event<Um, Uf>, c: kvasir.actor.Co
             .Late => if m.reply is .Some(r) { t.kept.push(r.clone()) }
             .Fail => return .Err(.Asked)
             .End => return .Ok(.Stop)
+            // The store refuses this one, because it knows a greater term.
+            .Old { term } => return .Err(.Lost(term))
         }
         _ => {}
     }
