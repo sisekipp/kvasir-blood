@@ -1,46 +1,46 @@
-/// Several people want the last seat, in the way of `examples/savings.blood`. `kvasir.testkit` plays
-/// that in every order, here in the browser, and this keeps the way through it for a picture.
+/// Several batteries add 5 kilowatts each to one sum, in the way of `examples/savings.blood`. `kvasir.testkit`
+/// plays that in every order, here in the browser, and this keeps the way through it for a picture.
 namespace kvasir.site.live
 
-@derive(Copy, Eq, Hash, Show) enum Ask { Look(kvasir.actor.Ref<Ask>), Free(u64), Take { left: u64 }, Buy }
-impl kvasir.actor.Protocol<Ask> for Ask { fn wrap(move m: Self) -> Ask { m } }
-@derive(Copy, Eq, Hash, Show) enum Person { Hall { free: u64, sold: u64 }, Buyer { hall: kvasir.actor.Ref<Ask>, careful: bool } }
+@derive(Copy, Eq, Hash, Show) enum Tell { Read(kvasir.actor.Ref<Tell>), Now(u64), Write(u64), Add(u64) }
+impl kvasir.actor.Protocol<Tell> for Tell { fn wrap(move m: Self) -> Tell { m } }
+@derive(Copy, Eq, Hash, Show) enum Side { Region { kw: u64 }, Battery { home: kvasir.actor.Ref<Tell>, careful: bool } }
 
-@derive(Copy) struct Buyers { many: u64, careful: bool }
-impl kvasir.actor.App<Person, Ask, u64> for Buyers {
-    fn handle(_app: Self, _now: u64, mut a: Person, move e: kvasir.actor.Event<Ask, u64>, c: kvasir.actor.Context<Person, Ask, u64>) -> Result<kvasir.actor.Next, u64> {
+@derive(Copy) struct Givers { many: u64, careful: bool }
+impl kvasir.actor.App<Side, Tell, u64> for Givers {
+    fn handle(_app: Self, _now: u64, mut a: Side, move e: kvasir.actor.Event<Tell, u64>, c: kvasir.actor.Context<Side, Tell, u64>) -> Result<kvasir.actor.Next, u64> {
         match a {
-            .Hall { free, sold } => match e {
-                .Message(.Look(buyer)) => { let _ = c.tell(buyer, Ask.Free(free)) }
-                .Message(.Take { left }) => a = .Hall { free: left, sold: sold + 1 }
-                .Message(.Buy) => if free > 0 { a = .Hall { free: free - 1, sold: sold + 1 } }
+            .Region { kw } => match e {
+                .Message(.Read(battery)) => { let _ = c.tell(battery, Tell.Now(kw)) }
+                .Message(.Write(n)) => a = .Region { kw: n }
+                .Message(.Add(n)) => a = .Region { kw: kw + n }
                 _ => {}
             }
-            .Buyer { hall, careful } => match e {
-                .Started => { let _ = c.tell(hall, if careful { Ask.Buy } else { Ask.Look(c.self_ref()) }) }
-                .Message(.Free(n)) => if n > 0 { let _ = c.tell(hall, Ask.Take { left: n - 1 }) }
+            .Battery { home, careful } => match e {
+                .Started => { let _ = c.tell(home, if careful { Tell.Add(5) } else { Tell.Read(c.self_ref()) }) }
+                .Message(.Now(n)) => { let _ = c.tell(home, Tell.Write(n + 5)) }
                 _ => {}
             }
         }
         .Ok(.Continue)
     }
-    fn renew(_app: Self, move a: Person) -> Person { a }
-    fn finish(_app: Self, move _a: Person, _x: kvasir.actor.Exit<u64>) -> Result<(), u64> { .Ok(()) }
-    fn discard(_app: Self, move _m: Ask) {}
+    fn renew(_app: Self, move a: Side) -> Side { a }
+    fn finish(_app: Self, move _a: Side, _x: kvasir.actor.Exit<u64>) -> Result<(), u64> { .Ok(()) }
+    fn discard(_app: Self, move _m: Tell) {}
 }
-impl kvasir.testkit.Scene<Buyers, Person, Ask, u64> for Buyers {
-    fn app(s: Self) -> Buyers { s }
+impl kvasir.testkit.Scene<Givers, Side, Tell, u64> for Givers {
+    fn app(s: Self) -> Givers { s }
     fn config(_s: Self) -> kvasir.actor.Config { .{ max_actors: 5, mailbox: 8 } }
-    fn begin(s: Self, r: kvasir.actor.Rehearsal<Buyers, Person, Ask, u64>) {
-        let hall: kvasir.actor.Ref<Ask> = r.start(Person.Hall { free: 1, sold: 0 })
-        for _ in 0..s.many { let _buyer: kvasir.actor.Ref<Ask> = r.start(Person.Buyer { hall, careful: s.careful }) }
+    fn begin(s: Self, r: kvasir.actor.Rehearsal<Givers, Side, Tell, u64>) {
+        let home: kvasir.actor.Ref<Tell> = r.start(Side.Region { kw: 0 })
+        for _ in 0..s.many { let _battery: kvasir.actor.Ref<Tell> = r.start(Side.Battery { home, careful: s.careful }) }
     }
-    fn check(_s: Self, now: kvasir.actor.Picture<Person, Ask, u64>, mut broken: Vec<str>) {
-        if now.states().len() > 0 { if now.states()[0] is .Hall { sold, .. } { if sold > 1 { broken.push("a seat is sold twice") } } }
+    fn check(s: Self, now: kvasir.actor.Picture<Side, Tell, u64>, mut broken: Vec<str>) {
+        if now.settled() && now.states()[0] != (Side.Region { kw: 5 * s.many }) { broken.push("a battery is not counted") }
     }
 }
 
-/// One situation: how many steps to it, how many orders lead there, and how many tickets were sold if it is an end.
+/// One situation: how many steps to it, how many orders lead there, and the kw if it is an end.
 @derive(Copy, Eq, Show) struct Spot { deep: u32, orders: u32, end: i32 }
 struct Atlas {
     spots: Vec<Spot>, steps: Vec<(u32, u32)>,
@@ -48,26 +48,26 @@ struct Atlas {
     proved: bool, situations: u64, way: Vec<u32>, course: Vec<str>,
 }
 
-fn look(s: Buyers, steps: Vec<kvasir.testkit.Step>) -> kvasir.actor.Picture<Person, Ask, u64> {
-    let r = kvasir.testkit.replay<Buyers, Buyers, Person, Ask, u64>(s, steps)
+fn look(s: Givers, steps: Vec<kvasir.testkit.Step>) -> kvasir.actor.Picture<Side, Tell, u64> {
+    let r = kvasir.testkit.replay<Givers, Givers, Side, Tell, u64>(s, steps)
     let now = r.picture()
     r.close()
     now
 }
 
-fn explore(s: Buyers) -> Atlas {
-    let found = kvasir.testkit.every_order<Buyers, Buyers, Person, Ask, u64>(s, .{ name: "buyers" })
+fn explore(s: Givers) -> Atlas {
+    let found = kvasir.testkit.every_order<Givers, Givers, Side, Tell, u64>(s, .{ name: "givers" })
     let first = look(s, [])
-    let place: Map<kvasir.actor.Picture<Person, Ask, u64>, u64> = Map.new()
+    let place: Map<kvasir.actor.Picture<Side, Tell, u64>, u64> = Map.new()
     let ways: Vec<Vec<kvasir.testkit.Step>> = [[]]
     let out = Atlas { spots: [Spot { deep: 0, orders: 1, end: -1 }], steps: [], proved: found.proof is .Proved { .. }, situations: found.situations(), way: [0], course: found.course.clone() }
     place.insert(first.clone(), 0)
-    let seen: Vec<kvasir.actor.Picture<Person, Ask, u64>> = [first]
+    let seen: Vec<kvasir.actor.Picture<Side, Tell, u64>> = [first]
     let at = 0u64
     // The first in are the first out, so nobody is reached before all the ways to it are counted.
     while at < seen.len() {
         let busy = seen[at].busy_ids()
-        if busy.len() == 0 { if seen[at].states()[0] is .Hall { sold, .. } { out.spots[at].end = sold.to_i32() } }
+        if busy.len() == 0 { if seen[at].states()[0] is .Region { kw } { out.spots[at].end = kw.to_i32() } }
         for id in busy {
             let way = ways[at].clone()
             way.push(.Turn(id))

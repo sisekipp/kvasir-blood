@@ -16,14 +16,18 @@ the page presses its buttons and draws what it says.
 
 | Scene | What runs |
 | --- | --- |
-| One seat is left | A box office from [`live/office.blood`](live/office.blood). The number that both change is only drawn, because Kvasir does not let you write that. |
-| It fails, full, questions, a timer | The box office with supervision and a mailbox for three, questions with a time limit, and a seat with a timer |
-| Streams | A source, a stage and a sink that pull |
-| In every order | `every_order` of the testkit, with two or three buyers |
-| Pull the plug | A box office that stores what it sells. Its journal is in the memory of the page. |
-| Several programs | A drawing. A page cannot start a second program. |
+| 25,000 batteries | [`live/fleet.blood`](live/fleet.blood): an actor for each battery, a hundred regions that supervise and add up, and a plant. They run in a worker of the browser. Small screens get 10,000. |
+| Storm, silence, a region fails, the plant gives | Messages to the same actors, and one region that really fails and is started again. The homes, their charge and the storm are made up. |
+| Three programs | A drawing. A page cannot start a second program. |
+| Two report at once | The region from [`live/sum.blood`](live/sum.blood). The number that both change is only drawn, because Kvasir does not let you write that. |
+| In every order | `every_order` of the testkit, with two or three homes |
+| Pull the plug | A stored actor, [`live/given.blood`](live/given.blood). Its journal is in the memory of the page. |
+| Give back, ask, notice silence, keep the pace | A mailbox for three, an ask with a time limit, a timer, and a stream that pulls |
 
-If a browser has no WebAssembly, the texts and the code are still there. Whoever asks their system for less motion gets still pictures.
+The example is inspired by a public talk, [Tesla's Virtual Power Plant](https://www.infoq.com/presentations/tesla-energy-platform/), which
+describes a system built with Akka. That system does not use Kvasir, and its makers have nothing to do with this project.
+
+If a browser has no WebAssembly or no WebGL, the texts and the code are still there. Whoever asks their system for less motion gets still pictures.
 
 ## What is where
 

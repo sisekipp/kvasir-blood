@@ -40,25 +40,50 @@ input[type="range"]::-moz-range-track { height: 4px; background: var(--faint); }
 input[type="range"]::-webkit-slider-thumb { -webkit-appearance: none; width: 28px; height: 28px; margin-top: -12px; border-radius: 50%; background: var(--red); }
 input[type="range"]::-moz-range-thumb { width: 28px; height: 28px; border: 0; border-radius: 50%; background: var(--red); }
 
-/* The hero */
-.hero { position: relative; margin-top: -4rem; min-height: min(100svh, 60rem); display: grid; align-items: center; padding-block: 5.5rem 3rem; }
-.rain { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
-.logo { width: min(100%, 62rem); max-height: 56svh; margin-left: -1%; }
-.hero h1 { margin: 1.6rem 0 1rem; font: 700 clamp(1.15rem, 2.5vw, 1.6rem)/1.7 var(--code); }
-.hero h1 mark { background-size: 100% 78%; }
-.hero p { max-width: 38em; margin: 0; font-size: 1.2rem; }
-.hero .go, .start .go { margin-top: 1.8rem; }
+/* The power plant: one picture that stays while the chapters go by */
+.story { position: relative; margin-top: -4rem; }
+.sky-holder { position: sticky; top: 0; height: 100vh; height: 100lvh; overflow: hidden; }
+.sky { width: 100%; height: 100%; }
+.sky-holder::after { content: ''; position: absolute; inset: 0; pointer-events: none; background: linear-gradient(90deg, #0b0b0de6 12%, #0b0b0d00 50%), linear-gradient(0deg, var(--ground), #0b0b0d00 14%); }
+.chapter { position: relative; min-height: 165vh; display: grid; align-items: center; pointer-events: none; }
+.chapter:first-of-type { margin-top: -100vh; margin-top: -100lvh; min-height: 100svh; }
+.chapter .wrap { pointer-events: none; }
+.chapter .wrap > * { max-width: 34rem; }
+.chapter a, .chapter button { pointer-events: auto; }
+.chapter h2 { font-size: clamp(2.3rem, 5vw, 4.3rem); text-shadow: 0 0 1.2rem var(--ground); }
+.chapter p { font-size: 1.2rem; margin: 0 0 1rem; text-shadow: 0 0 .6rem var(--ground), 0 0 .2rem var(--ground); }
+.js .chapter .wrap { opacity: 0; transform: translateY(1.5rem); transition: opacity .4s, transform .5s cubic-bezier(.2, .9, .2, 1); }
+.js .chapter.here .wrap { opacity: 1; transform: none; }
+.js:not(.no-sky) .chapter:not(.here) mark { background-size: 0 80%; }
+.js .chapter:focus-within .wrap { opacity: 1; transform: none; }
+.chapter .huge { font: 400 clamp(5.5rem, 15vw, 12rem)/1 var(--loud); color: #fff; font-variant-numeric: tabular-nums; margin: 0; }
+.huge small { font-size: .35em; color: var(--red); }
+.logo { width: 100%; }
+.hero .wrap > .logo { max-width: 39rem; }
+.hero h1 { margin: 1.4rem 0 1.4rem; font: 700 clamp(1.15rem, 2.2vw, 1.5rem)/1.5 var(--code); }
 .go { display: flex; flex-wrap: wrap; align-items: center; gap: 1rem 1.6rem; }
 .go .quiet { font-weight: 600; }
-.js .logo.wait g { opacity: 0; }
+.start .go { margin-top: 1.8rem; }
+.sky-on .logo .mask, .sky-on .logo .drips, .sky-on .logo .drip { display: none; }
 .logo .letter { animation: land .3s cubic-bezier(.2, .9, .2, 1) backwards; animation-delay: calc(.25s + var(--i) * 83ms); }
-.logo .drips, .logo .drip { animation: hang .35s cubic-bezier(.2, .9, .2, 1) backwards .06s; }
-.logo .mask { cursor: pointer; }
-.logo.wait g { animation: none; }
 @keyframes land { from { transform: translateY(-26px); opacity: 0; } }
-@keyframes hang { from { transform: translateY(-26px); opacity: 0; } }
+.meter { position: absolute; z-index: 1; right: clamp(1rem, 4vw, 3rem); bottom: 1.6rem; margin: 0; display: flex; gap: 2.2rem; text-align: right; transition: opacity .4s; }
+.meter dt { font: 700 .8rem/1 var(--code); color: var(--grey); }
+.meter dd { margin: .3rem 0 0; font: 400 2.1rem/1 var(--loud); color: #fff; font-variant-numeric: tabular-nums; }
+.story[data-at="0"] .meter, .story[data-at="5"] .meter, .story[data-at="6"] .meter { opacity: 0; }
+.no-sky .sky-holder { display: none; } .no-sky .chapter { min-height: 60vh; padding-block: 0; align-items: center; } .no-sky .chapter:first-of-type { margin-top: 0; min-height: 60vh; padding: 7rem 0 3rem; } .no-sky .chapter .wrap { opacity: 1; transform: none; } .no-sky .chapter .play, .no-sky .huge, .no-sky .touch { display: none; }
 
-/* Two box offices */
+/* What each of them can do */
+.cards { display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; }
+.cards article { background: #131216; padding: 1.6rem; display: flex; flex-direction: column; }
+.cards h3 { margin: 0; font: 400 1.7rem/1.3 var(--loud); text-transform: uppercase; }
+.cards p { margin: .2rem 0 .8rem; color: var(--grey); min-height: 1.6em; }
+.cards canvas { margin-block: auto; }
+.cards .play { margin-bottom: 0; }
+.cards output { min-width: 6.4em; }
+.cards input[type="range"] { width: 9rem; }
+
+/* Two regions */
 .two { display: grid; grid-template-columns: 1fr 1fr; gap: clamp(1rem, 3vw, 3rem); }
 figure { margin: 0; }
 figcaption h3 { margin: 0; font: 400 1.5rem/1.3 var(--loud); text-transform: uppercase; }
@@ -111,16 +136,22 @@ footer { border-top: 1px solid #26252a; padding-block: 2rem 3rem; color: var(--g
 footer p { display: flex; flex-wrap: wrap; gap: .4rem 1.6rem; margin: .4rem 0; }
 footer p:last-child { display: block; }
 .no-live .live { visibility: hidden; }
-.no-live [data-scene]:not([data-scene="cluster"]) .play, .no-live [data-scene]:not([data-scene="cluster"]) canvas { display: none; }
+.no-live [data-scene] .play, .no-live [data-scene] canvas { display: none; }
 
 @media (max-width: 52rem) {
+  .chapter { align-items: end; padding-bottom: 55vh; }
+  #cluster { padding-bottom: 40vh; }
+  .chapter:first-of-type { padding-bottom: 6rem; }
+  .sky-holder::after { background: linear-gradient(0deg, var(--ground) 4%, #0b0b0dbb 34%, #0b0b0d00 52%); }
+  .meter { left: 1.25rem; right: 1.25rem; bottom: auto; top: 4.4rem; justify-content: space-between; } .meter div:first-child { text-align: left; }
+  .cards article { padding: 1.2rem; }
   .scene { padding-block: 3.2rem; }
   .split .wrap, .split.turned .wrap, .listing, .three { grid-template-columns: minmax(0, 1fr); }
   /* The stage stands between the words and the buttons, so that both are in view. */
   .split .wrap, .split.turned .wrap { display: flex; flex-direction: column; align-items: stretch; gap: 0; }
   .split .words { display: contents; }
   .split .says { order: 1; } .split canvas { order: 2; } .split .play { order: 3; } .split .more { order: 4; margin-top: .3rem; }
-  .two { gap: 2rem 0; grid-template-columns: minmax(0, 1fr); }
+  .two, .cards { gap: 2rem 0; grid-template-columns: minmax(0, 1fr); }
   .says, figcaption p { min-height: 4.8em; }
   figcaption p { min-height: 1.6em; }
   .vessel { min-height: 0; }

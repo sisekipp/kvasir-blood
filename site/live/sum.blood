@@ -1,0 +1,35 @@
+/// A region that adds up what its batteries give, for the scenes about one message at a time and a full
+/// mailbox. Three messages can wait for it.
+namespace kvasir.site.live
+
+@derive(Copy, Eq, Hash, Show) struct Sum { kw: u64 }
+@derive(Copy, Eq, Hash, Show) struct Add { kw: u64 }
+impl kvasir.actor.Protocol<Add> for Add { fn wrap(move m: Self) -> Add { m } }
+
+struct Sums {}
+impl kvasir.actor.App<Sum, Add, u64> for Sums {
+    fn handle(_app: Self, _now: u64, mut s: Sum, move e: kvasir.actor.Event<Add, u64>, _c: kvasir.actor.Context<Sum, Add, u64>) -> Result<kvasir.actor.Next, u64> {
+        if e is .Message(m) { s.kw += m.kw }
+        .Ok(.Continue)
+    }
+    fn renew(_app: Self, move s: Sum) -> Sum { s }
+    fn finish(_app: Self, move _s: Sum, _x: kvasir.actor.Exit<u64>) -> Result<(), u64> { .Ok(()) }
+    fn discard(_app: Self, move _m: Add) {}
+}
+
+linear struct SumStage { r: kvasir.actor.Rehearsal<Sums, Sum, Add, u64>, at: kvasir.actor.Ref<Add> }
+fn SumStage.new() -> SumStage {
+    let r = kvasir.actor.Rehearsal.open<Sums, Sum, Add, u64>(Sums {}, .{ max_actors: 2, mailbox: 3 })
+    let at: kvasir.actor.Ref<Add> = r.start(Sum { kw: 0 })
+    r.settle()
+    SumStage { r, at }
+}
+fn SumStage.close(move s: SumStage) { let SumStage { r, .. } = move s; r.close() }
+/// False if the mailbox is full. Then the message is back.
+fn SumStage.tell(s: SumStage, kw: u64) -> bool { s.r.me().tell(s.at, Add { kw }).is_ok() }
+fn SumStage.turn(s: SumStage) -> bool { s.r.turn(s.at.id()) }
+fn SumStage.kw(s: SumStage) -> u64 {
+    if s.r.picture().of(s.at.id()) is .Some(seat) { if seat.state is .Some(x) { return x.kw } }
+    0
+}
+fn SumStage.waiting(s: SumStage) -> u64 { if s.r.picture().of(s.at.id()) is .Some(seat) { seat.mail.len() } else { 0 } }
