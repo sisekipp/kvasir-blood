@@ -9,6 +9,7 @@ namespace kvasir.cluster
 struct Place<M> {
     slot: u64,
     hall: kvasir.actor.Ref<Say<M>>,
+    town: Option<Town<M>> = .None,
     habits: Habits,
     /// The actors that are always there.
     always: Vec<str>,
@@ -70,12 +71,13 @@ fn Place.renewed<M: std.Storable>(move p: Place<M>) -> Place<M> {
 }
 
 fn Place.handle<A: std.Portable + std.Storable, M: std.Portable + std.Storable + Settles + kvasir.remote.Carries + kvasir.actor.Protocol<M>, F: std.Portable + std.Storable>(
-    mut p: Place<M>, move e: kvasir.actor.Event<M, F>, c: kvasir.actor.Context<A, M, F>, start: (Called) -> Option<A>, lost: (F) -> Option<u64>,
+    mut p: Place<M>, move e: kvasir.actor.Event<M, F>, c: kvasir.actor.Context<A, M, F>, start: (Called<M>) -> Option<A>, lost: (F) -> Option<u64>,
 ) -> Result<kvasir.actor.Next, Trouble> needs { std.sys.Clock } {
     let now = std.sys.Clock.now()
     match move e {
         .Message(m) => if Settles.unsettle(move m) is .Some(s) {
             match move s.what {
+                .Town(t) => p.town = .Some(move t)
                 .Post(b) => { let Post { to, msg, reply, due } = Box.into_inner(move b); p.arrive(Item<M> { to: move to, load: .Here(move msg), reply: move reply, due, term: 0 }, now, c, start) }
                 .Parcel { parcel, reply } => {
                     let due = if parcel.within == 0 { 0 } else { now + parcel.within }
@@ -110,7 +112,7 @@ fn Place.heed<A: std.Portable + std.Storable, M: std.Portable + std.Storable + S
 /// Whether messages can go to actors here now.
 fn Place.is_house<M>(p: Place<M>) -> bool { p.open is .Some(t) && p.order is .House { term } && t == term && p.higher is .None }
 
-fn Place.arrive<A: std.Portable + std.Storable, M: std.Portable + std.Storable + Settles + kvasir.remote.Carries + kvasir.actor.Protocol<M>, F: std.Portable + std.Storable>(mut p: Place<M>, move x: Item<M>, now: u64, c: kvasir.actor.Context<A, M, F>, start: (Called) -> Option<A>) {
+fn Place.arrive<A: std.Portable + std.Storable, M: std.Portable + std.Storable + Settles + kvasir.remote.Carries + kvasir.actor.Protocol<M>, F: std.Portable + std.Storable>(mut p: Place<M>, move x: Item<M>, now: u64, c: kvasir.actor.Context<A, M, F>, start: (Called<M>) -> Option<A>) {
     if p.order is .Over { .. } { return refuse(move x, .NotSent, mut p.news, c) }
     if x.term <= p.order.term() {
         if p.is_house() { if !p.waits_for(x.to) { return p.give(move x, now, c, start) } }
@@ -155,15 +157,18 @@ fn send<A: std.Portable + std.Storable, M: std.Portable + std.Storable + Settles
 
 /// Whom an application is asked to start.
 @derive(Eq, Hash, Show)
-pub struct Called {
+pub struct Called<M> {
     pub kind: str, pub name: str,
     /// For `kvasir.persist.Saved.new`, if the actor is stored.
     pub title: kvasir.persist.Title,
+    /// To find others.
+    pub town: Town<M>,
 }
 /// Starts an actor. Why not, if that is not possible.
-fn Place.begin<A: std.Portable + std.Storable, M: std.Portable + std.Storable + kvasir.actor.Protocol<M>, F: std.Portable + std.Storable>(mut p: Place<M>, to: str, c: kvasir.actor.Context<A, M, F>, start: (Called) -> Option<A>) -> Option<kvasir.remote.Why> {
+fn Place.begin<A: std.Portable + std.Storable, M: std.Portable + std.Storable + kvasir.actor.Protocol<M>, F: std.Portable + std.Storable>(mut p: Place<M>, to: str, c: kvasir.actor.Context<A, M, F>, start: (Called<M>) -> Option<A>) -> Option<kvasir.remote.Why> {
     let (kind, name) = parts_of(to)
-    let .Some(a) = move start(Called { kind, name, title: kvasir.persist.Title { group: "slot ${p.slot}", term: p.open ?? 0 } }) else { return .Some(.NoSuchName) }
+    let .Some(town) = p.town.clone() else { return .Some(.Stopped) }
+    let .Some(a) = move start(Called<M> { town: move town, kind, name, title: kvasir.persist.Title { group: "slot ${p.slot}", term: p.open ?? 0 } }) else { return .Some(.NoSuchName) }
     let got: Result<kvasir.actor.Ref<M>, kvasir.actor.SpawnRefused<A>> = c.spawn(move a)
     match move got {
         .Ok(r) => { p.who.all.insert(r.id(), to.clone()); p.rooms.all.insert(to.clone(), Room<M> { to: r, beat: p.beat, always: p.always.contains(to) }); .None }
@@ -171,7 +176,7 @@ fn Place.begin<A: std.Portable + std.Storable, M: std.Portable + std.Storable + 
     }
 }
 /// Gives a message to its actor, which is started if it is not there.
-fn Place.give<A: std.Portable + std.Storable, M: std.Portable + std.Storable + Settles + kvasir.remote.Carries + kvasir.actor.Protocol<M>, F: std.Portable + std.Storable>(mut p: Place<M>, move x: Item<M>, now: u64, c: kvasir.actor.Context<A, M, F>, start: (Called) -> Option<A>) {
+fn Place.give<A: std.Portable + std.Storable, M: std.Portable + std.Storable + Settles + kvasir.remote.Carries + kvasir.actor.Protocol<M>, F: std.Portable + std.Storable>(mut p: Place<M>, move x: Item<M>, now: u64, c: kvasir.actor.Context<A, M, F>, start: (Called<M>) -> Option<A>) {
     let at = p.rooms.all.index_of_str_opt(x.to)
     if at is .None {
         if p.begin(x.to, c, start) is .Some(why) { return refuse(move x, why, mut p.news, c) }
@@ -206,7 +211,7 @@ fn hand<A: std.Portable + std.Storable, M: std.Portable + std.Storable + Settles
 }
 
 /// Does what the latest order says, as far as that is possible now.
-fn Place.obey<A: std.Portable + std.Storable, M: std.Portable + std.Storable + Settles + kvasir.remote.Carries + kvasir.actor.Protocol<M>, F: std.Portable + std.Storable>(mut p: Place<M>, now: u64, c: kvasir.actor.Context<A, M, F>, start: (Called) -> Option<A>) {
+fn Place.obey<A: std.Portable + std.Storable, M: std.Portable + std.Storable + Settles + kvasir.remote.Carries + kvasir.actor.Protocol<M>, F: std.Portable + std.Storable>(mut p: Place<M>, now: u64, c: kvasir.actor.Context<A, M, F>, start: (Called<M>) -> Option<A>) {
     if p.open is .Some(t) {
         let goes_on = p.higher is .None && p.order is .House { term } && term == t
         if !goes_on {
@@ -224,7 +229,7 @@ fn Place.obey<A: std.Portable + std.Storable, M: std.Portable + std.Storable + S
     p.flush(now, c, start)
 }
 /// Starts those who are always there.
-fn Place.attend<A: std.Portable + std.Storable, M: std.Portable + std.Storable + kvasir.actor.Protocol<M>, F: std.Portable + std.Storable>(mut p: Place<M>, c: kvasir.actor.Context<A, M, F>, start: (Called) -> Option<A>) {
+fn Place.attend<A: std.Portable + std.Storable, M: std.Portable + std.Storable + kvasir.actor.Protocol<M>, F: std.Portable + std.Storable>(mut p: Place<M>, c: kvasir.actor.Context<A, M, F>, start: (Called<M>) -> Option<A>) {
     p.absent = false
     for to in p.always.clone() { if !p.rooms.all.contains_str(to) { if p.begin(to, c, start) is .Some(why) { p.absent = true; if why is .NoSuchName { p.news.push(.Back(back(to, why, []))) } } } }
 }
@@ -249,7 +254,7 @@ fn Place.is_old<A: std.Portable + std.Storable, M: std.Portable + std.Storable +
 }
 
 /// One of our actors has ended, for whatever reason.
-fn Place.ended<A: std.Portable + std.Storable, M: std.Portable + std.Storable + Settles + kvasir.remote.Carries + kvasir.actor.Protocol<M>, F: std.Portable + std.Storable>(mut p: Place<M>, id: kvasir.actor.Id, now: u64, c: kvasir.actor.Context<A, M, F>, start: (Called) -> Option<A>) needs { std.sys.Clock } {
+fn Place.ended<A: std.Portable + std.Storable, M: std.Portable + std.Storable + Settles + kvasir.remote.Carries + kvasir.actor.Protocol<M>, F: std.Portable + std.Storable>(mut p: Place<M>, id: kvasir.actor.Id, now: u64, c: kvasir.actor.Context<A, M, F>, start: (Called<M>) -> Option<A>) needs { std.sys.Clock } {
     let .Some(to) = p.who.all.remove(id) else { return }
     let .Some(room) = p.rooms.all.remove(to) else { return }
     if room.ends != 0 { p.ending -= 1 }
@@ -259,7 +264,7 @@ fn Place.ended<A: std.Portable + std.Storable, M: std.Portable + std.Storable + 
 }
 
 /// Everything that waits, in its order.
-fn Place.flush<A: std.Portable + std.Storable, M: std.Portable + std.Storable + Settles + kvasir.remote.Carries + kvasir.actor.Protocol<M>, F: std.Portable + std.Storable>(mut p: Place<M>, now: u64, c: kvasir.actor.Context<A, M, F>, start: (Called) -> Option<A>) {
+fn Place.flush<A: std.Portable + std.Storable, M: std.Portable + std.Storable + Settles + kvasir.remote.Carries + kvasir.actor.Protocol<M>, F: std.Portable + std.Storable>(mut p: Place<M>, now: u64, c: kvasir.actor.Context<A, M, F>, start: (Called<M>) -> Option<A>) {
     if p.line.len() == 0 { return }
     let (house, known) = (p.is_house(), p.order.term())
     let way: Option<kvasir.remote.Far<Parcel, kvasir.remote.Nothing, M>> = if p.open is .None && p.order is .Door { to, .. } { .Some(to.clone()) } else { .None }
@@ -274,7 +279,7 @@ fn Place.flush<A: std.Portable + std.Storable, M: std.Portable + std.Storable + 
 }
 
 /// Time has passed.
-fn Place.wait_on<A: std.Portable + std.Storable, M: std.Portable + std.Storable + Settles + kvasir.remote.Carries + kvasir.actor.Protocol<M>, F: std.Portable + std.Storable>(mut p: Place<M>, now: u64, c: kvasir.actor.Context<A, M, F>, start: (Called) -> Option<A>) {
+fn Place.wait_on<A: std.Portable + std.Storable, M: std.Portable + std.Storable + Settles + kvasir.remote.Carries + kvasir.actor.Protocol<M>, F: std.Portable + std.Storable>(mut p: Place<M>, now: u64, c: kvasir.actor.Context<A, M, F>, start: (Called<M>) -> Option<A>) {
     if p.habits.rest > 0 && now >= p.beats { p.beat += 1; p.beats = now + p.habits.rest / BEATS }
     if p.ending > 0 || p.beats == now + p.habits.rest / BEATS {
         let rooms = p.rooms.all.values_view_mut()

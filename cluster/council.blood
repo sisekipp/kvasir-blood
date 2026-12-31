@@ -480,7 +480,8 @@ fn Council.draft(c: Council, h: Chair, now: u64, can_replace: bool) -> (Page, Op
     for m in p.members {
         if (h.lease_of(m.run) ?? std.u64.MAX) <= now { continue }
         // Whoever leaves stays until it has nothing any more. It also waits for the one that votes instead.
-        if m.leaves && p.owned(m.run) == 0 && swap is .None && can_replace { continue }
+        // And all have to know that it leaves, so that nobody takes it for a failure.
+        if m.leaves && (c.page.member(m.run) is .Some(x) && x.leaves) && p.owned(m.run) == 0 && swap is .None && can_replace { continue }
         rest.push(m.clone())
     }
     p.members = move rest

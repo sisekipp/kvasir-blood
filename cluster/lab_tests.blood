@@ -60,7 +60,7 @@ fn till_step(mut t: Till, move e: kvasir.actor.Event<Um, Uf>, c: kvasir.actor.Co
     }
     .Ok(.Continue)
 }
-fn start_of(node: str, who: Called) -> Option<Ua> { if who.kind == "till" || who.kind == "slow" { .Some(.Till(Till { node: node.clone(), kind: who.kind.clone(), name: who.name.clone(), term: who.title.term })) } else { .None } }
+fn start_of(node: str, who: Called<Um>) -> Option<Ua> { if who.kind == "till" || who.kind == "slow" { .Some(.Till(Till { node: node.clone(), kind: who.kind.clone(), name: who.name.clone(), term: who.title.term })) } else { .None } }
 fn step(mut a: Ua, move e: kvasir.actor.Event<Um, Uf>, c: kvasir.actor.Context<Ua, Um, Uf>) -> Result<kvasir.actor.Next, Uf> needs { Notebook, kvasir.remote.Cable, std.sys.Clock } {
     if e is .Message(.Trip) { return .Err(.Asked) }
     match a {
@@ -75,7 +75,7 @@ fn step(mut a: Ua, move e: kvasir.actor.Event<Um, Uf>, c: kvasir.actor.Context<U
         }
         .Part { node, part, news } => {
             let (name, p, n) = (node.clone(), part.clone(), news.clone())
-            let r = p.handle(move e, c, { move q: Part<Um> => Ua.Part { node: name.clone(), part: move q, news: [] } }, { who: Called => start_of(name, who) }, { f: Uf => if f is .Lost(t) { .Some(t) } else { .None } })
+            let r = p.handle(move e, c, { move q: Part<Um> => Ua.Part { node: name.clone(), part: move q, news: [] } }, { who: Called<Um> => start_of(name, who) }, { f: Uf => if f is .Lost(t) { .Some(t) } else { .None } })
             while p.next() is .Some(x) { n.push(x) }
             a = .Part { node: name, part: move p, news: move n }
             match r { .Ok(x) => .Ok(x), .Err(t) => .Err(.Trouble(t)) }

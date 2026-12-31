@@ -236,7 +236,7 @@ fn Gate.handle<A: std.Portable + std.Storable, M: std.Portable + std.Storable + 
             if s.what is .Notice { from, notice } {
                 for i in 0..g.links.len() { if g.links[i].want.name == from {
                     let ok = notice is .Met
-                    if g.links[i].can_reach == .Some(ok) || !(notice is .Met || notice is .Parted(_)) { continue }
+                    if g.over || g.links[i].can_reach == .Some(ok) || !(notice is .Met || notice is .Parted(_)) { continue }
                     if ok && g.links[i].can_reach == .Some(false) { g.news.push(.Reaches(from.clone())) }
                     if !ok { g.news.push(.CannotReach(from.clone())) }
                     g.links[i].can_reach = .Some(ok)

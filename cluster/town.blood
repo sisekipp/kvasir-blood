@@ -68,9 +68,9 @@ impl<M: std.Eq> std.Eq for Part<M> {
 impl<M: std.Hash> std.Hash for Part<M> { fn hash(p: Self) -> u64 { match p.one { .Hall(x) => x.view().hash(), .Gate(x) => x.view().hash(), .Place(x) => x.view().hash(), .Link(x) => x.view().hash(), .Gone => 0 } } }
 impl<M: std.Show> std.Show for Part<M> { fn show(p: Self, mut out: str) { match p.one { .Hall(x) => x.view().show(mut out), .Gate(x) => x.view().show(mut out), .Place(x) => x.view().show(mut out), .Link(x) => x.view().show(mut out), .Gone => out.push("gone") } } }
 
-/// The cluster, as the actors of this node see it.
+/// The cluster, as the actors of this node see it. It is small and can be copied and put into messages.
 @derive(Eq, Hash, Show)
-pub struct Town<M> { priv hall: kvasir.actor.Ref<Say<M>>, priv places: Vec<kvasir.actor.Ref<Say<M>>> }
+pub struct Town<M> { priv hall: kvasir.actor.Ref<Say<M>>, priv places: kvasir.actor.Refs<Say<M>> }
 
 /// An actor of the cluster that takes messages of type `P` and answers with an `R`, wherever it lives. It can
 /// be copied and put into messages.
@@ -102,7 +102,8 @@ pub fn join<A: std.Portable + std.Storable, M: std.Portable + std.Storable + Set
     }
     let gate = Gate<M> { me: s.node.clone(), key: s.key.clone(), lanes: s.lanes, patience: ns_of(s.lease) * 2 / 3, way: way.clone(), hall, places: places.clone() }
     let last: Result<kvasir.actor.Ref<Say<M>>, kvasir.actor.SpawnRefused<A>> = c.spawn(part(Part<M> { one: .Gate(Box.new(move gate)) }))
-    match move last { .Ok(_) => .Ok(Town<M> { hall, places: move places }), .Err(e) => { let _ = c.stop(hall.id()); for p in places { let _ = c.stop(p.id()) }; .Err(move e) } }
+    let town = Town<M> { hall, places: kvasir.actor.Refs.of(places) }
+    match move last { .Ok(_) => { for p in places { let _ = c.tell(p, Say<M> { what: .Town(town.clone()) }) }; .Ok(move town) }, .Err(e) => { let _ = c.stop(hall.id()); for p in places { let _ = c.stop(p.id()) }; .Err(move e) } }
 }
 fn ns_of(d: std.time.Duration) -> u64 { if d.ns > 0 { d.ns.to_u64() } else { 0 } }
 
@@ -110,7 +111,7 @@ fn ns_of(d: std.time.Duration) -> u64 { if d.ns > 0 { d.ns.to_u64() } else { 0 }
 /// name. `lost` tells the greater term if a stored actor has failed with `kvasir.persist.SaveError.Lost`.
 /// Afterwards `next` says what the application should know.
 pub fn Part.handle<A: std.Portable + std.Storable, M: std.Portable + std.Storable + Settles + kvasir.remote.Carries + kvasir.actor.Protocol<M>, F: std.Portable + std.Storable>(
-    mut p: Part<M>, move e: kvasir.actor.Event<M, F>, c: kvasir.actor.Context<A, M, F>, part: (move Part<M>) -> A, start: (Called) -> Option<A>, lost: (F) -> Option<u64>,
+    mut p: Part<M>, move e: kvasir.actor.Event<M, F>, c: kvasir.actor.Context<A, M, F>, part: (move Part<M>) -> A, start: (Called<M>) -> Option<A>, lost: (F) -> Option<u64>,
 ) -> Result<kvasir.actor.Next, Trouble> needs { Notebook, kvasir.remote.Cable, std.sys.Clock } {
     let one: One<M> = .Gone
     std.mem.swap(mut p.one, mut one)
@@ -161,7 +162,7 @@ pub fn Part.note<M>(p: Part<M>) -> Option<Vec<u8>> { if p.one is .Hall(x) { x.vi
 /// The actor of this kind with this name. The kind must not contain a slash.
 pub fn Town.find<P, R, M: Settles>(t: Town<M>, kind: str, name: str) -> Someone<P, R, M> {
     let to = "$kind/$name"
-    Someone<P, R, M> { place: t.places[slot_of(to, t.places.len())].widen<Say<M>, M>().narrow(), to: move to, marks: .None }
+    Someone<P, R, M> { place: t.places.at(slot_of(to, t.places.len())).widen<Say<M>, M>().narrow(), to: move to, marks: .None }
 }
 /// Gives up all actors of this node in an orderly way, so that others can take over at once. `News.Left` says
 /// when that is done, and then the program can end.

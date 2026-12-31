@@ -23,6 +23,8 @@ impl<M: Settles> kvasir.actor.Protocol<M> for Say<M> { fn wrap(move s: Self) -> 
 pub struct Say<M> { priv what: What<M> }
 @derive(Eq, Hash, Show)
 enum What<M> {
+    /// To a place, before anything else.
+    Town(Town<M>),
     /// To a place: a message for an actor, from this node.
     Post(Box<Post<M>>),
     /// To a place: a message for an actor, from another node.
