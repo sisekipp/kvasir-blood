@@ -2,7 +2,7 @@
 
 ## Why
 
-A message to an actor in another program is much slower than it has to be. The [cluster](../archive/2026-12-31-cluster/design.md#13-what-came-out) set itself 1.3 million per second between two nodes and reached 0.9 to 1.0. The measurements say why: every message passes four mailboxes, two on each side, and each one is an own turn with an own wake-up.
+A message to an actor in another program is much slower than it has to be. The [cluster](../2026-12-31-cluster/design.md#13-what-came-out) set itself 1.3 million per second between two nodes and reached 0.9 to 1.0. The measurements say why: every message passes four mailboxes, two on each side, and each one is an own turn with an own wake-up.
 
 ## What Changes
 

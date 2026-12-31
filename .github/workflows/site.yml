@@ -23,13 +23,7 @@ jobs:
           persist-credentials: false
       - name: Install wasm-ld
         run: sudo apt-get update -qq && sudo apt-get install -yqq --no-install-recommends clang lld
-      - name: Install Blood
-        env:
-          BLOOD: 0.0.28
-        run: |
-          curl -fsSL --proto '=https' "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD/tools/install/install.sh" -o "$RUNNER_TEMP/install.sh"
-          sh "$RUNNER_TEMP/install.sh" --version "$BLOOD"
-          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - uses: anomalyco/blood/.github/actions/setup-blood@c3b7430d145ebedb7248e0b92a86780d14c8c211 # v0.0.28
       - name: Test the scenes and the builder
         run: |
           blood test site/live

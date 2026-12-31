@@ -1,0 +1,54 @@
+/// The first program of the tutorial: one actor sells the seats of a hall.
+namespace kvasir.examples.seats
+
+/// What the actor knows. Nobody else can see or change it.
+struct Office { free: u64 }
+
+/// What it can be told, and what it answers.
+enum Msg {
+    Buy { seats: u64, reply: kvasir.actor.Reply<Msg> },
+    Bought { left: u64 },
+    SoldOut { left: u64 },
+}
+impl kvasir.actor.Protocol<Msg> for Msg { fn wrap(move m: Self) -> Msg { move m } }
+
+/// What it does with one message. The next one waits until this has returned.
+fn handle(mut o: Office, move e: kvasir.actor.Event<Msg, ()>, c: kvasir.actor.Context<Office, Msg, ()>) -> kvasir.actor.Next {
+    if move e is .Message(.Buy { seats, reply }) {
+        if seats <= o.free {
+            o.free -= seats
+            let _ = c.answer(move reply, Msg.Bought { left: o.free })
+        } else {
+            let _ = c.answer(move reply, Msg.SoldOut { left: o.free })
+        }
+    }
+    .Continue
+}
+
+/// Opens the office and buys, one wish after the other. Answers with a line for each.
+fn sell(free: u64, wishes: Vec<u64>) -> Vec<str> needs { std.tasks.Tasks, std.sys.Clock } {
+    let lines: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    let _ = kvasir.actor.run_beside<Office, Msg, ()>(Office { free }, .{ workers: 2 },
+        { (mut o: Office, move e: kvasir.actor.Event<Msg, ()>, c: kvasir.actor.Context<Office, Msg, ()>) -> Result<kvasir.actor.Next, ()> => .Ok(handle(mut o, move e, c)) },
+        { (move _o: Office, _why: kvasir.actor.Exit<()>) -> Result<(), ()> => .Ok(()) },
+        { move _m: Msg => () },
+        { sys: kvasir.actor.System<Office, Msg, ()> =>
+            let office: kvasir.actor.Ref<Msg> = sys.root()
+            for seats in wishes {
+                let line = match move sys.ask(office, std.time.seconds(1), { move reply: kvasir.actor.Reply<Msg> => Msg.Buy { seats, reply: move reply } }) {
+                    .Ok(.Bought { left }) => "$seats sold, $left left"
+                    .Ok(.SoldOut { left }) => "$seats are too many, $left left"
+                    _ => "no answer"
+                }
+                lines.with { mut l => l.push(line.clone()) }
+            }
+            sys.shutdown()
+        })
+    lines.into_inner()
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Clock } {
+    let lines = provide { std.tasks.PoolTasks } { sell(5, [2, 4, 3]) }
+    for l in lines { std.sys.Stdio.eprintln(l) }
+    0
+}
