@@ -109,6 +109,8 @@ blood run kvasir.examples.account.main
 | [`remoting`](openspec/changes/archive/2026-12-30-remoting/proposal.md) | [Tell, ask and watch actors in another program](remote/README.md) or on another machine | Works |
 | [`reliable-delivery`](openspec/changes/archive/2026-12-30-reliable-delivery/proposal.md) | [Messages that are kept until they are processed or stored](delivery/README.md) | Works |
 | [`cluster`](openspec/changes/archive/2026-12-31-cluster/proposal.md) | [Several machines share the actors](cluster/README.md), and take over for each other | Works |
+| **Next** | | |
+| [`insight`](openspec/changes/insight/proposal.md) | See full mailboxes, slow actors and constant restarts while the program runs | Planned |
 
 ## How fast
 
