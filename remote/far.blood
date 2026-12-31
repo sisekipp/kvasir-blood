@@ -65,6 +65,9 @@ fn line_new<M>(setup: Setup, road: Road<M>, calls: bool, lane: u64) -> Line<M> {
     Line<M> { road: road.clone(), calls, label: "$a\n$b\n$lane", key: setup.key.clone() }
 }
 
+/// For tests: there is no link, and whatever is sent goes to this actor. It can read it with `Word.posted`.
+pub fn Peer.beside<M>(to: kvasir.actor.Ref<Word<M>>) -> Peer<M> { Peer<M> { link: to, lanes: [to, to], longest: 100_000, largest: 1_000_000 } }
+
 /// The actor that the other program offers under this name.
 pub fn Peer.far<P, R, M>(p: Peer<M>, name: str) -> Far<P, R, M> {
     // Everything for one name takes the same way, so that it stays in order.

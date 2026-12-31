@@ -1,0 +1,148 @@
+/// Whether two real places do what `move_model_tests.blood` says, along every edge. The test plays the hall
+/// of both nodes, which tells them the page, and the link between them.
+namespace kvasir.cluster
+
+struct Removal {
+    r: view kvasir.actor.Rehearsal<Labs, Ua, Um, Uf>, m: TripRules,
+    halls: [kvasir.actor.Context<Ua, Um, Uf>; 2],
+    /// Gets what is sent to this node.
+    roads: [kvasir.actor.Context<Ua, Um, Uf>; 2],
+    places: [kvasir.actor.Ref<Say<Um>>; 2],
+    /// What each place has asked for last, and what it has said then: the number of its order, and if it is open.
+    asks: [Option<kvasir.actor.Reply<Say<Um>>>; 2], told: [(u64, bool); 2], numbers: [u64; 2], closing: [bool; 2],
+    till: Option<kvasir.actor.Id> = .None, way: [Vec<Vec<u8>>; 2],
+    /// The page, and what cannot be seen in the places.
+    t: Trip, start: u8,
+}
+const NAME: str = "till/anna"
+fn removal(r: view kvasir.actor.Rehearsal<Labs, Ua, Um, Uf>, m: TripRules) -> Removal {
+    let (a, b, c, d) = (r.part(), r.part(), r.part(), r.part())
+    let nobody: kvasir.actor.Ref<Say<Um>> = a.self_ref()
+    Removal { r, m, halls: [a, b], roads: [c, d], places: [nobody, nobody], asks: [.None, .None], told: [(0, false), (0, false)], numbers: [0, 0], closing: [false, false], way: [[], []], t: trip_at(0), start: m.start ?? 0 }
+}
+fn letter_no(l: Load<Um>) -> u8 { let d: Option<Deal> = match l { .Here(m) => if m is .Till(x) { .Some(x.msg.clone()) } else { .None }, .Written(b) => kvasir.remote.Wire.read(b.view_of()) }; if move d is .Some(.Pay { n }) { n.to_u8() } else { 6 } }
+
+/// Everything that a place does at once, and what it says to others.
+fn Removal.run(mut o: Removal, k: u8) {
+    let i = k.to_u64()
+    while o.r.turn(o.places[i].id()) {}
+    while move o.r.next_of(o.halls[i]) is .Some(e) { if move e is .Message(.Town(s)) { if move s.what is .Heed { number, open, reply, .. } { o.asks[i] = .Some(move reply); o.told[i] = (number, open) } } }
+    while move o.r.next_of(o.roads[1 - i]) is .Some(e) { if move e is .Message(.Remote(w)) { if w.posted() is .Some((_, body)) {
+        let p: Option<Parcel> = kvasir.remote.Wire.read(body.view_of())
+        if move p is .Some(x) {
+            let n = (letter_no(Load<Um>.Written(x.body.clone())) - 1).to_u64()
+            o.t.knows[n] = x.term.to_u8()
+            o.t.hops[n] += 1
+        }
+        o.way[1 - i].push(body.clone())
+    } } }
+    // A new actor is told that it has started.
+    if o.till is .None { let p = o.r.picture(); for id in p.ids() { if p.of(id) is .Some(s) { if s.state is .Some(.Till(_)) { o.till = .Some(id) } } }; if o.till is .Some(id) { let _ = o.r.turn(id) } }
+}
+fn Removal.tell(mut o: Removal, k: u8, move s: Say<Um>) { let _ = o.r.me().tell(o.places[k.to_u64()], move s).is_ok(); o.run(k) }
+/// What the hall does when it has read the page.
+fn Removal.learn(mut o: Removal, k: u8) -> bool {
+    let i = k.to_u64()
+    let reply: Option<kvasir.actor.Reply<Say<Um>>> = .None
+    std.mem.swap(mut o.asks[i], mut reply)
+    let .Some(to) = move reply else { return false }
+    let term = o.t.term.to_u64()
+    let peer: kvasir.remote.Peer<Um> = kvasir.remote.Peer.beside(o.roads[1 - i].self_ref())
+    let order = if o.t.owner != k { Order<Um>.Door { term, to: peer.far(place_of(0)), link: peer.id() } } else if o.t.moves { Order<Um>.Closing { term } } else { Order<Um>.House { term } }
+    o.numbers[i] += 1
+    o.closing[i] = o.t.owner == k && o.t.moves
+    o.t.at[i] = Yard { term: o.t.term, owner: o.t.owner, moves: o.t.moves }
+    let _ = o.halls[i].answer(move to, Say<Um> { what: .Order { number: o.numbers[i], order: move order } })
+    o.run(k)
+    true
+}
+fn Removal.got(o: Removal) -> Vec<u64> { let p = o.r.picture(); if o.till is .Some(id) { if p.of(id) is .Some(s) { if s.state is .Some(.Till(t)) { return t.got.clone() } } }; [] }
+
+impl verify.Sut<Trip, TripDeed> for Removal {
+    fn reset(mut o: Self) {
+        for i in 0..2u64 { if o.numbers[i] > 0 { let _ = o.r.me().stop(o.places[i].id()) } }
+        o.r.settle()
+        for i in 0..2u64 { while move o.r.next_of(o.halls[i]) is .Some(_) {}; while move o.r.next_of(o.roads[i]) is .Some(_) {} }
+        while move o.r.next() is .Some(_) {}
+        o.asks = [.None, .None]; o.told = [(0, false), (0, false)]; o.numbers = [0, 0]; o.closing = [false, false]; o.till = .None; o.way = [[], []]
+        o.t = trip_at(o.start)
+        let hour: u64 = 3_600_000_000_000
+        for i in 0..2u64 {
+            let habits = Habits { rest: 40 * MS, end: hour, wait: hour, most: 100 }
+            o.places[i] = o.r.start(Ua.Part { node: "n$i", part: Part<Um> { one: .Place(Box.new(place_new(0, o.halls[i].self_ref(), habits, []))) }, news: [] })
+        }
+        let town = Town<Um> { hall: o.halls[0].self_ref(), places: kvasir.actor.Refs.of([o.places[0]]) }
+        for k: u8 in 0..2 { o.tell(k, Say<Um> { what: .Town(town.clone()) }); let _ = o.learn(k) }
+    }
+    fn apply(mut o: Self, a: TripDeed) fails { verify.Refused } {
+        let ok = match a {
+            .Send => { o.t.sent += 1; o.tell(0, Say<Um> { what: .Post(Box.new(Post<Um> { to: NAME, msg: Um.Till(kvasir.remote.Mail<Deal, Seen> { msg: Deal.Pay { n: o.t.sent.to_u64() }, reply: .None }), reply: .None, due: 0 })) }); true }
+            .Arrive(k) => {
+                let i = k.to_u64()
+                if o.way[i].len() == 0 { fail verify.Refused {} }
+                let body = o.way[i][0].clone()
+                o.way[i] = o.way[i][1..o.way[i].len()].to_vec()
+                let s: Option<Say<Um>> = mail(place_of(0), body.view_of(), .None)
+                if move s is .Some(x) { o.tell(k, move x); true } else { false }
+            }
+            .Learn(k) => o.learn(k)
+            .Work(_) => {
+                let .Some(id) = o.till else { fail verify.Refused {} }
+                let before = o.got().len()
+                let ok = o.r.turn(id)
+                let got = o.got()
+                if got.len() > before { o.t.done |= bit_of(got[got.len() - 1].to_u8()) } else {
+                    // It ends.
+                    while o.r.turn(id) {}
+                    o.till = .None
+                    o.run(0)
+                    o.run(1)
+                }
+                ok
+            }
+            .Move => { o.t.moves = true; o.t.moved += 1; true }
+            .Give => { let i = o.t.owner.to_u64(); let ok = o.closing[i] && o.told[i] == (o.numbers[i], false); o.t.moves = false; o.t.owner = 1 - o.t.owner; o.t.term += 1; ok }
+            .Silence(k) => {
+                o.t.rested += 1
+                for _ in 0..200u64 { if o.look(k).room == 2 { break }; let _ = o.r.tick(); o.run(0); o.run(1) }
+                o.look(k).room == 2
+            }
+        }
+        if !ok { fail verify.Refused {} }
+    }
+    fn observe(o: Self) -> Trip { let t = o.t; for k: u8 in 0..2 { t.at[k.to_u64()] = o.look(k) }; t }
+}
+/// A place as the model sees it.
+fn Removal.look(o: Removal, k: u8) -> Yard {
+    let i = k.to_u64()
+    let y = o.t.at[i]
+    let p = o.r.picture()
+    if p.of(o.places[i].id()) is .Some(s) { if s.state is .Some(.Part { part, .. }) { if part.one is .Place(b) {
+        let v = b.view()
+        let (owner, moves) = match v.order { .House { .. } => (k, false), .Closing { .. } => (k, true), .Door { .. } => (1 - k, y.moves), _ => (9u8, false) }
+        y = Yard { term: v.order.term().to_u8(), owner, moves, open: v.open is .Some(_) }
+        for x in v.line { let n = letter_no(x.load); y.line = y.line.add(if x.term.to_u8() == o.t.knows[(n - 1).to_u64()] { n } else { 6 }) }
+        for room in v.rooms.all.values_view() { y.room = if room.ends == 0 { 1 } else { 2 } }
+        if y.room != 0 { if o.till is .Some(id) { if p.of(id) is .Some(s) { for m in s.mail { y.mail = y.mail.add(if m is .Rest { ENDS_NOW } else { letter_no(Load<Um>.Here(m.clone())) }) } } } }
+    } } }
+    for body in o.way[i] { let q: Option<Parcel> = kvasir.remote.Wire.read(body.view_of()); y.way = y.way.add(if move q is .Some(x) { letter_no(Load<Um>.Written(x.body.clone())) } else { 6 }) }
+    y
+}
+fn follows_trip(m: TripRules) -> verify.Proof<TripDeed> needs { std.test.Asserts } {
+    let sp = trip_spec(m)
+    let space = sp.try_explore(.{ name: "removal", max_states: .Some(1_500_000) }).space
+    let r = lab(32)
+    let o = removal(r, m)
+    let p = sp.try_conform(space, mut o, .{ name: "removal" })
+    r.close()
+    p
+}
+@timeout(ms: 90000) test "move model: the code follows it" { let p = follows_trip(TripRules { rests: 1, start: .Some(0) }); if p is .Violated { detail, witness: .Edge { steps, .. }, .. } { std.test.fail_msg("$detail after $steps") }; p.assert_ok() }
+@timeout(ms: 90000) test "move model: the code follows it if the actor is somewhere else at first" { let p = follows_trip(TripRules { rests: 1, start: .Some(1) }); if p is .Violated { detail, witness: .Edge { steps, .. }, .. } { std.test.fail_msg("$detail after $steps") }; p.assert_ok() }
+@timeout(ms: 90000) test "move model: a model that differs from the code is noticed" {
+    let all: Vec<verify.BreakVerdict> = []
+    for (name, sin) in [("drops", TripSin.DropsLine), ("no second actor", .NoSecondActor)] {
+        all.push(verify.breaks(name, follows_trip(TripRules { sin, start: .Some(0) }), .{}))
+    }
+    verify.assert_all_break(all)
+}

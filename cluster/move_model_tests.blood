@@ -30,7 +30,7 @@ const LETTERS: u8 = 3
 }
 @derive(Copy, Eq, Hash, Show) enum TripDeed { Send, Arrive(u8), Learn(u8), Work(u8), Move, Give, Silence(u8) }
 @derive(Copy, Eq) enum TripSin { None, TellsAfterRest, Reverses, NoTerm, Early, DropsLine, NoSecondActor }
-@derive(Copy) struct TripRules { moves: u8 = 2, rests: u8 = 2, sin: TripSin = TripSin.None }
+@derive(Copy) struct TripRules { moves: u8 = 2, rests: u8 = 2, start: Option<u8> = .None, sin: TripSin = TripSin.None }
 
 fn Trip.with(t: Trip, k: u8, s: Yard) -> Trip { let u = t; u.at[k.to_u64()] = s; u }
 fn Trip.spot(t: Trip, k: u8) -> Yard { t.at[k.to_u64()] }
@@ -89,10 +89,12 @@ fn trip_obey(m: TripRules, t: Trip, k: u8) -> Trip {
     trip_flush(m, t.with(k, s), k)
 }
 
+fn trip_at(o: u8) -> Trip { let t = Trip { owner: o, at: [Yard { owner: o }, Yard { owner: o }] }; t.at[o.to_u64()].open = true; t }
+
 impl verify.Named<TripDeed> for TripRules { fn action_name(_m: Self, a: TripDeed) -> str { "$a" } }
 impl verify.Model<Trip, TripDeed> for TripRules {
     // The sender is always at the first node, and the actor at either of them.
-    fn init(_m: Self, mut out: Vec<Trip>) { for o: u8 in 0..2 { let t = Trip { owner: o, at: [Yard { owner: o }, Yard { owner: o }] }; t.at[o.to_u64()].open = true; out.push(t) } }
+    fn init(m: Self, mut out: Vec<Trip>) { for o: u8 in 0..2 { if m.start is .None || m.start == .Some(o) { out.push(trip_at(o)) } } }
     fn actions(m: Self, t: Trip, mut out: Vec<TripDeed>) {
         for a in [TripDeed.Send, .Arrive(0), .Arrive(1), .Learn(0), .Learn(1), .Work(0), .Work(1), .Move, .Give, .Silence(0), .Silence(1)] { if verify.Model.step(m, t, a) is .Some(_) { out.push(a) } }
     }

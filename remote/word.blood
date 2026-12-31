@@ -120,6 +120,8 @@ pub fn Word.answer<M, R: Wire + std.Storable>(w: Word<M>) -> Option<R> from {} {
     let r: Option<R> = if w.what is .Raw(x) && x.why is .None { Wire.read(x.bytes.view_of()) } else { .None }
     move r
 }
+/// For tests with `Peer.beside`: the name and the body of a message that was sent.
+pub fn Word.posted<M>(w: Word<M>) -> Option<(str, Vec<u8>)> { if w.what is .Post { name, body, .. } { .Some((name.clone(), body.clone())) } else { .None } }
 /// For `Answered`, if `answer` has nothing: why the question was certainly not processed. It can be asked again
 /// without any risk.
 pub fn Word.returned<M>(w: Word<M>) -> Option<Why> { if w.what is .Raw(x) { x.why } else { .None } }
