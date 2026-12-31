@@ -423,8 +423,8 @@ export async function grid(story) {
       uHome.set([mix(x, s[0], three), s[2] * three + 2.5 * Math.sin(Math.PI * three) * chance(r, 75), mix(z, s[1], three), mix(1, 0.66, three)], 4 * r);
       uMood.set([m.burst, m.light, m.flash, 0], 4 * r);
     }
-    const faceTall = tall ? 2.75 : 3.6, D = 10, half = D / lens, side = (half * W) / H;
-    const uFace = tall ? [0, half * 0.36, faceTall * 0.6, D] : [side * 0.48, -half * 0.03, faceTall * 0.8, D];
+    const faceTall = tall ? 2.6 : 3.6, D = 10, half = D / lens, side = (half * W) / H;
+    const uFace = tall ? [0, half * 0.4, faceTall * 0.6, D] : [side * 0.48, -half * 0.03, faceTall * 0.8, D];
     const flow = f < 0.9 ? 0 : mix(0.05, giving ? 1 : 0.1, smooth(4.3, 5, f)) * (1 - three);
 
     gl.viewport(0, 0, W, H);

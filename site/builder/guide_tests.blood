@@ -45,3 +45,12 @@ test "a link to nowhere is found" {
         assert wrong(".", all, [render(a, all, "")].to_vec())? == ["a.md: #there", "a.md: gone.blood"]
     }
 }
+
+test "a file is asked for in its edition" {
+    let e = Edition { names: [], number: 1 }
+    count(mut e, "a.js", [1, 2])
+    let before = e.number
+    count(mut e, "b.css", [3])
+    assert e.number != before
+    assert numbered("import './a.js'; \"b.css\" c.js' a.js", e) == "import './a.js?v=${e.number}'; \"b.css?v=${e.number}\" c.js' a.js"
+}
