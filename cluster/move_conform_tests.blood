@@ -146,3 +146,27 @@ fn follows_trip(m: TripRules) -> verify.Proof<TripDeed> needs { std.test.Asserts
     }
     verify.assert_all_break(all)
 }
+
+test "place: what was put together waits here if the link has ended" {
+    let r = lab(32)
+    let o = removal(r, TripRules { rests: 1, start: .Some(1) })
+    verify.Sut.reset(mut o)
+    // The road to the other node ends.
+    let hub = add_hub(r)
+    let _ = r.me().stop(hub.id())
+    r.settle()
+    let peer: kvasir.remote.Peer<Um> = kvasir.remote.Peer.beside(hub)
+    let reply: Option<kvasir.actor.Reply<Say<Um>>> = .None
+    std.mem.swap(mut o.asks[0], mut reply)
+    let .Some(answer) = move reply else { assert false; return }
+    let _ = o.halls[0].answer(move answer, Say<Um> { what: Box.new(What<Um>.Order { number: 9, order: .Door { term: 1, to: peer.far(place_of(0)), link: peer.id() } }) })
+    o.run(0)
+    let to = o.places[0].widen<Say<Um>, Um>()
+    for n in 1..4u64 { assert r.me().tell(to, Um.Till(kvasir.remote.Mail<Deal, Seen> { msg: Deal.Pay { n }, reply: .None, to: NAME })).is_ok() }
+    while r.turn(o.places[0].id()) {}
+    let waits: Vec<u8> = []
+    let seen = r.picture()
+    if seen.of(o.places[0].id()) is .Some(s) { if s.state is .Some(.Part { part, .. }) { if part.one is .Place(b) { let v = b.view(); assert v.pack.len() == 0; for x in v.line { waits.push(letter_no(x.load)) } } } }
+    assert waits == [1, 2, 3]
+    r.close()
+}

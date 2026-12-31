@@ -26,8 +26,8 @@ pub struct Say<M> { priv what: Box<What<M>> }
 enum What<M> {
     /// To a place, before anything else.
     Town(Town<M>),
-    /// To a place: a message for an actor, from another node. Those of this node come as they are.
-    Parcel { parcel: Parcel, reply: Option<kvasir.actor.Reply<kvasir.remote.Raw>> },
+    /// To a place: a `Parcel` for its actors, from another node, as it came. Those of this node come as they are.
+    Parcel { bytes: Vec<u8>, reply: Option<kvasir.actor.Reply<kvasir.remote.Raw>> },
     /// To the hall: something for the council.
     Letter { from: str, bytes: Vec<u8> },
     /// To the hall from a place: what has become of the order with this number, and what shall it do next?
@@ -63,12 +63,51 @@ impl kvasir.remote.Wire for Parcel {
     // The same bytes as `encode`, but straight to where they shall go, because every message to another node passes here.
     fn write(p: Self, mut out: std.bytes.Bytes) {
         out.reserve(p.encoded_len())
-        if p.to.len() > 0 { push_varint(mut out, 10); push_varint(mut out, p.to.len()); out.push_str(p.to) }
-        if p.term > 0 { push_varint(mut out, 16); push_varint(mut out, p.term) }
-        if p.body.len() > 0 { push_varint(mut out, 26); push_varint(mut out, p.body.len()); out.push_bytes(p.body.view_of()) }
+        push_head(mut out, p.to, p.term, p.body.view_of())
         if p.within > 0 { push_varint(mut out, 32); push_varint(mut out, p.within) }
+        for x in p.more { push_piece(mut out, x.to, x.body.view_of()) }
     }
     fn read(b: [u8]) -> Option<Self> { (try Parcel.decode(b, proto.Options.standard())).ok() }
+}
+fn push_head(mut out: std.bytes.Bytes, to: str, term: u64, body: [u8]) {
+    if to.len() > 0 { push_varint(mut out, 10); push_varint(mut out, to.len()); out.push_str(to) }
+    if term > 0 { push_varint(mut out, 16); push_varint(mut out, term) }
+    if body.len > 0 { push_varint(mut out, 26); push_varint(mut out, body.len); out.push_bytes(body) }
+}
+/// One more message at the end of a parcel.
+fn push_piece(mut out: std.bytes.Bytes, to: str, body: [u8]) {
+    let n = (if to.len() > 0 { 1 + varint_len(to.len()) + to.len() } else { 0 }) + (if body.len > 0 { 1 + varint_len(body.len) + body.len } else { 0 })
+    push_varint(mut out, 42)
+    push_varint(mut out, n)
+    if to.len() > 0 { push_varint(mut out, 10); push_varint(mut out, to.len()); out.push_str(to) }
+    if body.len > 0 { push_varint(mut out, 18); push_varint(mut out, body.len); out.push_bytes(body) }
+}
+fn varint_len(n: u64) -> u64 { let (left, k) = (n, 1u64); while left >= 128 { left /= 128; k += 1 }; k }
+/// Reads a parcel where it lies, because every message from another node passes here. A field, and where the next
+/// one begins: `n` is its number, and it lies between `from` and `end`, or is the `value`.
+@derive(Copy) struct Field { n: u64, from: u64, end: u64, value: u64, next: u64 }
+fn field_at(b: [u8], at: u64, end: u64) -> Option<Field> {
+    let (tag, i) = varint_at(b, at, end)?
+    let n = tag / 8
+    if n == 0 { return .None }
+    match tag % 8 {
+        0 => { let (value, next) = varint_at(b, i, end)?; .Some(Field { n, from: i, end: next, value, next }) }
+        1 => if end - i < 8 { .None } else { .Some(Field { n: 0, from: i, end: i, value: 0, next: i + 8 }) }
+        2 => { let (len, from) = varint_at(b, i, end)?; if len > end - from { return .None }; .Some(Field { n, from, end: from + len, value: 0, next: from + len }) }
+        5 => if end - i < 4 { .None } else { .Some(Field { n: 0, from: i, end: i, value: 0, next: i + 4 }) }
+        _ => .None
+    }
+}
+fn varint_at(b: [u8], at: u64, end: u64) -> Option<(u64, u64)> {
+    let (out, i, shift) = (0u64, at, 0u64)
+    while i < end && shift < 64 {
+        let x = b[i].to_u64()
+        out |= (x & 127) << shift
+        i += 1
+        if x < 128 { return .Some((out, i)) }
+        shift += 7
+    }
+    .None
 }
 fn push_varint(mut out: std.bytes.Bytes, n: u64) {
     let left = n
@@ -114,8 +153,9 @@ fn place_of(slot: u64) -> str { "$OURS$slot" }
 pub fn mail<M>(name: str, body: [u8], reply: Option<kvasir.actor.Reply<kvasir.remote.Raw>>) -> Option<Say<M>> {
     if !name.starts_with(OURS) { return .None }
     if name.len() > 2 && name.byte(1) == 104 { return .Some(Say<M> { what: Box.new(What<M>.Letter { from: name[2..name.len()].clone(), bytes: body.to_vec() }) }) }
-    let p: Option<Parcel> = kvasir.remote.Wire.read(body)
-    match move p { .Some(parcel) => .Some(Say<M> { what: Box.new(What<M>.Parcel { parcel: move parcel, reply: if reply is .Some(r) { .Some(r.clone()) } else { .None } }) }), .None => .None }
+    // The place reads the rest.
+    if body.len > 0 && field_at(body, 0, body.len) is .None { return .None }
+    .Some(Say<M> { what: Box.new(What<M>.Parcel { bytes: body.to_vec(), reply: if reply is .Some(r) { .Some(r.clone()) } else { .None } }) })
 }
 
 /// A message that has come back.

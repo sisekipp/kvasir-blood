@@ -22,6 +22,8 @@ struct Place<M> {
     rooms: Table<str, Room<M>>, who: Table<kvasir.actor.Id, str>,
     /// Messages that wait until it is known who gets them, in their order.
     line: Vec<Item<M>> = [],
+    /// A door puts messages together as long as more of them wait in its mailbox. The beginning of a `Parcel`.
+    pack: Vec<u8> = [],
     news: Vec<News> = [],
     /// Counts slowly, to notice silence.
     beat: u64 = 0, beats: u64 = 0,
@@ -55,6 +57,8 @@ const GATE: u64 = 2
 /// How soon something is tried again that had no room, and how often silence is measured within its limit.
 const AGAIN: u64 = 20 * MS
 const BEATS: u64 = 4
+/// A pack of this size goes out, and a message of this size goes alone.
+const PACK: u64 = 8192
 const FOREVER: std.time.Duration = std.time.Duration { ns: 4_000_000_000_000_000_000 }
 
 fn place_new<M>(slot: u64, hall: kvasir.actor.Ref<Say<M>>, habits: Habits, always: Vec<str>) -> Place<M> { Place<M> { slot, hall, habits, always: always.clone(), rooms: table_new(), who: table_new() } }
@@ -74,27 +78,32 @@ fn Place.handle<A: std.Portable + std.Storable, M: std.Portable + std.Storable +
     mut p: Place<M>, move e: kvasir.actor.Event<M, F>, c: kvasir.actor.Context<A, M, F>, start: (Called<M>) -> Option<A>, lost: (F) -> Option<u64>,
 ) -> Result<kvasir.actor.Next, Trouble> needs { std.sys.Clock } {
     let now: u64 = if e is .Message(_) { 0 } else { std.sys.Clock.now() }
+    if p.pack.len() > 0 && !(e is .Message(_)) { p.unload(now, c) }
     match move e {
         .Message(first) => {
           let m = move first
-          let docket = kvasir.remote.Docket {}
+          let packs = p.line.len() == 0 && p.open is .None && p.heeding is .Some(_) && p.order is .Door { .. }
+          let docket = kvasir.remote.Docket { writes: packs }
           Settles.mail(m, mut docket)
           if docket.to.len() > 0 {
               // Almost all messages go to an actor that is there, and then nothing else has to be done.
               if p.quick(docket.to) is .Some(room) {
                   match move c.tell(room, move m) { .Ok(_) => { return .Ok(.Continue) }, .Err(.Full { msg }) | .Err(.Stopped { msg }) => m = move msg }
               }
+              if packs && docket.reply is .None && docket.body.len() < PACK {
+                  p.put(docket.to, docket.body.view_of())
+                  if p.pack.len() >= PACK || !c.has_more() { p.unload(std.sys.Clock.now(), c) }
+                  return .Ok(.Continue)
+              }
               now = std.sys.Clock.now()
-              p.arrive(Item<M> { to: docket.to.clone(), load: .Here(move m), reply: std.mem.take(mut docket.reply), due: docket.due, term: 0 }, now, c, start)
+              if p.pack.len() > 0 { p.unload(now, c) }
+              p.arrive(Item<M> { to: docket.to.clone(), load: if packs { Load<M>.Written(docket.body.view_of().to_vec()) } else { Load<M>.Here(move m) }, reply: std.mem.take(mut docket.reply), due: docket.due, term: 0 }, now, c, start)
           } else if Settles.unsettle(move m) is .Some(s) {
+            // This was what the pack has waited for.
+            if p.pack.len() > 0 { p.unload(std.sys.Clock.now(), c) }
             match move Box.into_inner(move s.what) {
                 .Town(t) => { now = std.sys.Clock.now(); p.town = .Some(move t) }
-                .Parcel { parcel, reply } => {
-                    now = std.sys.Clock.now()
-                    let due = if parcel.within == 0 { 0 } else { now + parcel.within }
-                    let Parcel { to, body, term, .. } = move parcel
-                    p.arrive(Item<M> { to: move to, load: .Written(move body), reply: move reply, due, term }, now, c, start)
-                }
+                .Parcel { bytes, reply } => { if p.unpack(bytes.view_of(), reply, c, start) { return .Ok(.Continue) }; now = std.sys.Clock.now() }
                 _ => now = std.sys.Clock.now()
             }
           }
@@ -124,6 +133,79 @@ fn Place.quick<M>(mut p: Place<M>, to: str) -> Option<kvasir.actor.Ref<M>> {
     if rooms[i].ends != 0 { return .None }
     rooms[i].beat = beat
     .Some(rooms[i].to)
+}
+/// One more message for the other node.
+fn Place.put<M>(mut p: Place<M>, to: str, body: [u8]) {
+    let one: Vec<u8> = []
+    std.mem.swap(mut p.pack, mut one)
+    let out = std.bytes.Bytes.from_vec(move one)
+    if out.len() == 0 {
+        out.reserve(64)
+        push_head(mut out, to, p.order.term(), body)
+    } else { push_piece(mut out, to, body) }
+    p.pack = out.into_vec()
+}
+/// Sends what was put together. If there is no room, it waits here.
+fn Place.unload<A: std.Portable + std.Storable, M: std.Portable + std.Storable + Settles + kvasir.remote.Carries, F: std.Portable + std.Storable>(mut p: Place<M>, now: u64, c: kvasir.actor.Context<A, M, F>) {
+    let pack: Vec<u8> = []
+    std.mem.swap(mut p.pack, mut pack)
+    let left: Option<Vec<u8>> = if p.order is .Door { to, .. } { match move to.tell_bytes(c, move pack) { .Ok(_) => .None, .Err(.Full { msg }) | .Err(.Stopped { msg }) | .Err(.TooLong { msg }) | .Err(.Busy { msg }) => .Some(move msg) } } else { .Some(move pack) }
+    let .Some(b) = move left else { return }
+    let read: Option<Parcel> = kvasir.remote.Wire.read(b.view_of())
+    let .Some(x) = move read else { return }
+    p.keep(Item<M> { to: x.to.clone(), load: .Written(x.body.clone()), reply: .None, due: 0, term: x.term }, now, c)
+    for y in x.more { p.keep(Item<M> { to: y.to.clone(), load: .Written(y.body.clone()), reply: .None, due: 0, term: x.term }, now, c) }
+}
+/// Hands out what has come from another node. True if nothing else has to be done.
+fn Place.unpack<A: std.Portable + std.Storable, M: std.Portable + std.Storable + Settles + kvasir.remote.Carries + kvasir.actor.Protocol<M>, F: std.Portable + std.Storable>(
+    mut p: Place<M>, b: [u8], reply: Option<kvasir.actor.Reply<kvasir.remote.Raw>>, c: kvasir.actor.Context<A, M, F>, start: (Called<M>) -> Option<A>,
+) -> bool needs { std.sys.Clock } {
+    let (at, term, within, quick) = (0u64, 0u64, 0u64, true)
+    let (to, from, end) = ("", 0u64, 0u64)
+    while at < b.len {
+        let .Some(f) = field_at(b, at, b.len) else { break }
+        match f.n {
+            1 => to = text_of(b[f.from..f.end])
+            2 => term = f.value
+            3 => { from = f.from; end = f.end }
+            4 => within = f.value
+            _ => {}
+        }
+        // Its own message comes before all others.
+        if f.n == 5 { break }
+        at = f.next
+    }
+    if !p.hand_in(to, b[from..end], term, within, reply, c, start) { quick = false }
+    while at < b.len {
+        let .Some(f) = field_at(b, at, b.len) else { break }
+        at = f.next
+        if f.n != 5 { continue }
+        let (i, name, x, y) = (f.from, "", 0u64, 0u64)
+        while i < f.end {
+            let .Some(g) = field_at(b, i, f.end) else { break }
+            if g.n == 1 { name = text_of(b[g.from..g.end]) }
+            if g.n == 2 { x = g.from; y = g.end }
+            i = g.next
+        }
+        if !p.hand_in(name, b[x..y], term, 0, .None, c, start) { quick = false }
+    }
+    quick
+}
+fn text_of(b: [u8]) -> str { (try std.text.from_utf8_slice(b)).ok() ?? "" }
+/// One message from another node. True if it was given to an actor that is there.
+fn Place.hand_in<A: std.Portable + std.Storable, M: std.Portable + std.Storable + Settles + kvasir.remote.Carries + kvasir.actor.Protocol<M>, F: std.Portable + std.Storable>(
+    mut p: Place<M>, to: str, body: [u8], term: u64, within: u64, reply: Option<kvasir.actor.Reply<kvasir.remote.Raw>>, c: kvasir.actor.Context<A, M, F>, start: (Called<M>) -> Option<A>,
+) -> bool needs { std.sys.Clock } {
+    if reply is .None && term <= p.order.term() {
+        if p.quick(to) is .Some(room) {
+            let (kind, _) = parts_of(to)
+            let msg: Option<M> = kvasir.remote.Carries.read(kind, body, .None)
+            if move msg is .Some(m) { if c.tell(room, move m).is_ok() { return true } }
+        }
+    }
+    let now = std.sys.Clock.now()
+    p.arrive(Item<M> { to: to.clone(), load: .Written(body.to_vec()), reply: if reply is .Some(r) { .Some(r.clone()) } else { .None }, due: if within == 0 { 0 } else { now + within }, term }, now, c, start)
+    false
 }
 /// Tells the hall what has become of its order. It answers when there is another one.
 fn Place.heed<A: std.Portable + std.Storable, M: std.Portable + std.Storable + Settles, F: std.Portable + std.Storable>(mut p: Place<M>, c: kvasir.actor.Context<A, M, F>) needs { std.sys.Clock } {

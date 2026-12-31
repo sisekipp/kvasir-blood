@@ -43,13 +43,14 @@ struct Root { plan: Plan, town: Option<kvasir.cluster.Town<Msg>> = .None, others
 /// The same without names, to compare.
 struct Straight { to: Vec<kvasir.actor.Ref<Msg>>, rounds: u64, waits: u64 = 0, tells: bool = true }
 /// Sends to its own names in rounds, and asks each of them at the end of a round. So not too much is on its way.
-struct Pump { to: Vec<kvasir.cluster.Someone<Hit, Sum, Msg>>, rounds: u64, waits: u64 = 0 }
+/// At the end each one has to have received `all`, otherwise the measurement counts for nothing.
+struct Pump { to: Vec<kvasir.cluster.Someone<Hit, Sum, Msg>>, rounds: u64, all: u64, waits: u64 = 0 }
 const ROUND: u64 = 32
 /// Asks one after the other, with so many questions open at a time.
 struct Player { to: Vec<kvasir.cluster.Someone<Hit, Sum, Msg>>, left: u64, next: u64 = 0, most: u64 = 1, hit: Hit = Hit.Say, open: Vec<(kvasir.actor.AskId, u64)> = [], sum: u64 = 0, n: u64 = 0, worst: u64 = 0, loud: bool = false, paced: bool = false }
 /// Large ones in a box, because the worker moves an actor for each message.
 enum Actor { Gone, Root(Box<Root>), Part { part: kvasir.cluster.Part<Msg>, root: kvasir.actor.Ref<Msg> }, Cell { n: u64, term: u64 }, Pump(Box<Pump>), Player(Box<Player>), Straight(Box<Straight>) }
-@derive(Copy, Show) enum Wrong { Town(kvasir.cluster.Trouble), Full, NoAnswer, Old(u64) }
+@derive(Copy, Show) enum Wrong { Town(kvasir.cluster.Trouble), Full, NoAnswer, Missing(u64), Old(u64) }
 fn say(s: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(s) }
 
 fn Root.begin(mut p: Root, m: kvasir.cluster.Map, c: kvasir.actor.Context<Actor, Msg, Wrong>) needs { std.sys.Clock } {
@@ -68,7 +69,7 @@ fn Root.begin(mut p: Root, m: kvasir.cluster.Map, c: kvasir.actor.Context<Actor,
         let one: Actor = match p.plan.job {
             "direct" => .Straight(Box.new(Straight { to: move refs, rounds: p.plan.each }))
             "bare" => .Straight(Box.new(Straight { to: move refs, rounds: 1, tells: false }))
-            "flood" => .Pump(Box.new(Pump { to: move to, rounds: p.plan.each }))
+            "flood" => .Pump(Box.new(Pump { to: move to, rounds: p.plan.each, all: p.plan.each * ROUND }))
             "start" => .Player(Box.new(Player { to: move to, left: mine, most: 64 }))
             "roam" => .Player(Box.new(Player { to: move to, left: p.plan.each, most: 64, loud: true }))
             "agree" => .Player(Box.new(Player { to: move to, left: p.plan.each, hit: Hit.Old, loud: true }))
@@ -132,7 +133,16 @@ fn straight_step(mut p: Straight, move e: kvasir.actor.Event<Msg, Wrong>, c: kva
     .Ok(.Continue)
 }
 fn pump_step(mut p: Pump, move e: kvasir.actor.Event<Msg, Wrong>, c: kvasir.actor.Context<Actor, Msg, Wrong>) -> Result<kvasir.actor.Next, Wrong> needs { std.sys.Clock } {
-    match move e { .Answered { msg: .Link(w), .. } => { let s: Option<Sum> = w.answer(); if s is .None { return .Err(.NoAnswer) }; p.waits -= 1 }, .Unanswered { .. } => { return .Err(.NoAnswer) }, _ => {} }
+    match move e {
+        .Answered { msg: .Link(w), .. } => {
+            let s: Option<Sum> = w.answer()
+            let .Some(x) = s else { return .Err(.NoAnswer) }
+            if p.rounds == 0 && x.n < p.all { return .Err(.Missing(p.all - x.n)) }
+            p.waits -= 1
+        }
+        .Unanswered { .. } => return .Err(.NoAnswer)
+        _ => {}
+    }
     if p.waits > 0 { return .Ok(.Continue) }
     if p.rounds == 0 { return .Ok(.Stop) }
     p.rounds -= 1
@@ -171,7 +181,7 @@ fn player_step(mut p: Player, move e: kvasir.actor.Event<Msg, Wrong>, c: kvasir.
 }
 fn step(mut a: Actor, move e: kvasir.actor.Event<Msg, Wrong>, c: kvasir.actor.Context<Actor, Msg, Wrong>) -> Result<kvasir.actor.Next, Wrong> needs { kvasir.remote.Cable, kvasir.cluster.Notebook, std.sys.Clock, std.sys.Stdio } {
     if a is .Cell { n, term } {
-        let count = n + 1
+        let count = if e is .Message(_) { n + 1 } else { n }
         let known = term
         match move e {
             .Message(.Cell(m)) => {

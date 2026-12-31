@@ -353,3 +353,78 @@ test "town: a voter promises nothing that it could not write down" {
         assert !two
     }
 }
+
+test "town: many messages travel together, each in its order" {
+    let r = lab(256)
+    let .Some(t) = trio(r) else { assert false; return }
+    let all = neighbours(t.a, 5)
+    // From all three nodes, so at least two of them have a door.
+    for n in 1..60u64 { for x in all { assert pay(r, t.a, x, n); assert pay(r, t.b, x, 1000 + n); assert pay(r, t.c, x, 2000 + n) } }
+    r.settle()
+    for x in all {
+        let .Some(y) = till(r, x) else { assert false; return }
+        assert y.got.len() == 3 * 59
+        for from in 0..3u64 { let last = 0u64; for n in y.got { if n / 1000 == from { assert n % 1000 == last + 1; last = n % 1000 } } }
+    }
+    // A question does not overtake what was sent before.
+    for from in [t.a, t.b, t.c] {
+        for n in 60..80u64 { assert pay(r, from, all[0], n) }
+        assert ask(r, from, "till", all[0], .Seen, 1000)
+        for n in 80..90u64 { assert pay(r, from, all[0], n) }
+        r.settle()
+        assert echo(r) is .It(s) && s.got[s.got.len() - 1] == 79
+    }
+    r.close()
+}
+test "town: a message does not stay behind if a parcel follows it" {
+    let r = lab(256)
+    let .Some(t) = trio(r) else { assert false; return }
+    assert pay(r, t.a, "anna", 1)
+    r.settle()
+    let .Some(home) = till(r, "anna") else { assert false; return }
+    let from = if home.node == "n1" { t.b.clone() } else { t.a.clone() }
+    let place = from.places.at(from.slot_of("till", "anna"))
+    assert pay(r, from, "anna", 2)
+    let late = Parcel { to: "till/anna", body: [] }
+    let _ = r.me().tell(place, Say<Um> { what: Box.new(What<Um>.Parcel { bytes: late.encode(), reply: .None }) }).is_ok()
+    r.settle()
+    assert till(r, "anna") is .Some(x) && x.got == [1, 2]
+    r.close()
+}
+test "town: arbitrary bytes from another node do no harm" {
+    let r = lab(256)
+    let .Some(t) = trio(r) else { assert false; return }
+    let place = t.a.places.at(t.a.slot_of("till", "anna"))
+    let tape = std.tape.fresh(5)
+    for _ in 0..800 {
+        let b = tape.bytes(40)
+        let good = Parcel { to: "till/anna", term: 1, body: [], more: [Piece { to: "till/anna", body: b.clone() }] }.encode()
+        if tape.pick(2) == 0 { let i = tape.pick(good.len()); good[i] = tape.pick(256).to_u8() }
+        let s: Option<Say<Um>> = mail(place_of(0), if tape.pick(2) == 0 { b.view_of() } else { good.view_of() }, .None)
+        if move s is .Some(x) { let _ = r.me().tell(place, move x).is_ok() }
+        r.settle()
+    }
+    r.advance(secs(70))
+    assert pay(r, t.b, "anna", 1)
+    r.settle()
+    assert till(r, "anna") is .Some(x) && x.got.contains(1)
+    r.close()
+}
+test "town: messages that have travelled together come back one by one" {
+    let r = lab(256)
+    let .Some(t) = trio(r) else { assert false; return }
+    assert pay(r, t.a, "anna", 1)
+    r.settle()
+    let .Some(home) = till(r, "anna") else { assert false; return }
+    let from = if home.node == "n1" { t.b.clone() } else { t.a.clone() }
+    kill(r, t.nodes[node_no(home.node)])
+    // Nobody has noticed it yet.
+    for n in 2..7 { assert pay(r, from, "anna", n) }
+    r.advance(secs(12))
+    let got: Vec<Deal> = []
+    for b in backs(r) { assert b.why == kvasir.remote.Why.Unknown && b.name == "anna"; let d: Option<Deal> = b.read(); if move d is .Some(x) { got.push(move x) } }
+    let all: Vec<Deal> = []
+    for n in 2..7u64 { all.push(.Pay { n }) }
+    assert got == all
+    r.close()
+}

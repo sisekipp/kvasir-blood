@@ -335,7 +335,7 @@ fn Cord.handle<A: std.Portable + std.Storable, M: std.Portable + std.Storable + 
         if n is .Back(b) {
             let p: Option<Parcel> = b.read()
             // Letters may get lost.
-            if b.name.len() > 1 && b.name.byte(1) != 104 { if p is .Some(x) { l.news.push(.Back(back(x.to, b.why, x.body.clone()))) } }
+            if b.name.len() > 1 && b.name.byte(1) != 104 { if p is .Some(x) { l.news.push(.Back(back(x.to, b.why, x.body.clone()))); for y in x.more { l.news.push(.Back(back(y.to, b.why, y.body.clone()))) } } }
         } else { l.left.push(n.clone()) }
     }
     if l.left.len() > 0 {

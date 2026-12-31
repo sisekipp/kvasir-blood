@@ -1,0 +1,38 @@
+/// An actor can know whether more messages wait for it, and do several of them together.
+namespace kvasir.actor
+
+/// Adds up what it gets, and writes down a sum when nothing more waits.
+@derive(Eq, Hash, Show) struct Heap { sum: u64 = 0, sums: Vec<u64> = [], more: u64 = 0 }
+@derive(Copy) struct Heaps {}
+impl App<Heap, u64, u8> for Heaps {
+    fn handle(_t: Self, _now: u64, mut a: Heap, move e: Event<u64, u8>, c: Context<Heap, u64, u8>) -> Result<Next, u8> {
+        if e is .Message(n) {
+            a.sum += n
+            if n == 99 { return .Err(1) }
+            if c.has_more() { a.more += 1 } else { a.sums.push(a.sum); a.sum = 0 }
+        }
+        .Ok(.Continue)
+    }
+    fn decide(_t: Self, _a: Heap, _f: u8, _p: Past) -> Directive { .Restart { after: std.time.millis(0) } }
+    fn renew(_t: Self, move a: Heap) -> Heap { move a }
+    fn finish(_t: Self, move _a: Heap, _x: Exit<u8>) -> Result<(), u8> { .Ok(()) }
+    fn discard(_t: Self, move _m: u64) {}
+}
+fn tally_of(r: Rehearsal<Heaps, Heap, u64, u8>, who: Ref<u64>) -> Heap { if r.picture().of(who.id()) is .Some(s) { if s.state is .Some(t) { return t.clone() } }; Heap {} }
+
+test "more: an actor knows whether something waits" {
+    let r = Rehearsal.open<Heaps, Heap, u64, u8>(Heaps {}, .{ max_actors: 4 })
+    let a: Ref<u64> = r.start(Heap {})
+    r.settle()
+    for n in 1..4u64 { assert r.me().tell(a, n).is_ok() }
+    r.settle()
+    assert tally_of(r, a) == Heap { sums: [6], more: 2 }
+    // One after the other, nothing waits.
+    for n in 1..4u64 { assert r.me().tell(a, n).is_ok(); r.settle() }
+    assert tally_of(r, a) == Heap { sums: [6, 1, 2, 3], more: 2 }
+    // What waits is still there after a restart.
+    for n in [5u64, 99, 7] { assert r.me().tell(a, n).is_ok() }
+    r.settle()
+    assert tally_of(r, a).sums == [6, 1, 2, 3, 111]
+    r.close()
+}

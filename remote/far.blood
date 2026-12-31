@@ -112,6 +112,19 @@ pub fn Far.tell<A: ?Discard + std.Portable + std.Storable, M: std.Portable + std
     }
 }
 
+/// The same for a message that is written down already. If it is refused, it comes back.
+pub fn Far.tell_bytes<A: ?Discard + std.Portable + std.Storable, M: std.Portable + std.Storable + Carries, F: std.Portable + std.Storable, P, R>(
+    f: Far<P, R, M>, c: kvasir.actor.Context<A, M, F>, move body: Vec<u8>,
+) -> Result<(), Refused<Vec<u8>>> {
+    if body.len() > f.longest { return .Err(.TooLong { msg: move body }) }
+    match move c.tell(f.lane, Word<M> { what: .Post { name: f.name.clone(), body: move body, asks: .None } }) {
+        .Ok(_) => .Ok(())
+        .Err(.Full { msg }) => .Err(.Full { msg: posted_body(move msg) })
+        .Err(.Stopped { msg }) => .Err(.Stopped { msg: posted_body(move msg) })
+    }
+}
+fn posted_body<M>(move w: Word<M>) -> Vec<u8> { match move w.what { .Post { body, .. } => move body, _ => [] } }
+
 /// Asks a question that has to be answered within `within`. The handler is told exactly once: `Answered`
 /// with a message that `Word.answer` can read, or `Unanswered`.
 pub fn Far.ask<A: ?Discard + std.Portable + std.Storable, M: std.Portable + std.Storable + Carries, F: std.Portable + std.Storable, P: Wire + std.Storable, R>(
