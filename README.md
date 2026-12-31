@@ -5,7 +5,7 @@
   <img src="docs/assets/banner-light.svg" alt="Kvasir. Actors for the Blood language. One blood, many vessels." width="860">
 </picture>
 
-[Guide](actor/README.md) · [Streams](stream/README.md) · [Persistence](persist/README.md) · [Views](persist/README.md#the-events-of-all-actors) · [Remoting](remote/README.md) · [Reliable delivery](delivery/README.md) · [Cluster](cluster/README.md) · [Plan](#the-plan) · [Add it](#add-it) · [How fast](#how-fast) · [Design](openspec/changes/archive/2026-12-29-actor-core/design.md) · [Working on it](#working-on-it)
+[**Start here**](docs/guide/index.md) · [Actors](actor/README.md) · [Streams](stream/README.md) · [Persistence](persist/README.md) · [Views](persist/README.md#the-events-of-all-actors) · [Remoting](remote/README.md) · [Reliable delivery](delivery/README.md) · [Cluster](cluster/README.md) · [Plan](#the-plan) · [Add it](#add-it) · [How fast](#how-fast) · [Design](openspec/changes/archive/2026-12-29-actor-core/design.md) · [Working on it](#working-on-it)
 
 </div>
 
@@ -69,8 +69,8 @@ fn receive(mut a: Account, m: Msg) -> kvasir.actor.Next fails { Overdrawn } {
 }
 ```
 
-`run` starts it and returns when it has ended. [The guide](actor/README.md) shows how, and [`examples`](examples) has whole
-programs.
+`run` starts it and returns when it has ended. New to actors? [Start here](docs/guide/index.md). [The guide](actor/README.md) has all the
+details, and [`examples`](examples) has whole programs.
 
 ## Add it
 

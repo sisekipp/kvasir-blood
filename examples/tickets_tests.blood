@@ -1,0 +1,77 @@
+/// The first program of the tutorial does what it says.
+namespace kvasir.examples.seats
+
+test "the office sells what it has, and no more" (seed: u64) {
+    let _ = seed
+    let lines = provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } { sell(5, [2, 4, 3]) }
+    assert lines == ["2 sold, 3 left", "4 are too many, 3 left", "3 sold, 0 left"]
+}
+
+namespace kvasir.examples.tickets
+
+/// The actors of the program, for tests.
+struct Theatre {
+    /// A hall with a mistake: it believes everybody who pays, and does not look at the number.
+    believes: bool = false
+}
+impl kvasir.actor.App<Actor, Msg, Failure> for Theatre {
+    fn handle(app: Self, now: u64, mut a: Actor, move e: kvasir.actor.Event<Msg, Failure>, c: kvasir.actor.Context<Actor, Msg, Failure>) -> Result<kvasir.actor.Next, Failure> {
+        if app.believes && e is .Message(.Hall(.Pay { reply, .. })) { let _ = c.answer(reply.clone(), Answer.Ticket); return .Ok(.Continue) }
+        provide { kvasir.actor.RehearsalClock(now) } { handle(mut a, move e, c) }
+    }
+    fn renew(_app: Self, move a: Actor) -> Actor { a }
+    fn finish(_app: Self, move _a: Actor, _why: kvasir.actor.Exit<Failure>) -> Result<(), Failure> { .Ok(()) }
+    fn discard(_app: Self, move _m: Msg) {}
+}
+
+test "a seat is free again when nobody pays in time" {
+    let r = kvasir.actor.Rehearsal.open<Theatre, Actor, Msg, Failure>(Theatre {}, .{ max_actors: 4 })
+    let hall: kvasir.actor.Ref<HallMsg> = r.start(empty_hall(1))
+    let _ = r.ask(hall, std.time.seconds(1), { move reply: kvasir.actor.Reply<Answer> => HallMsg.Hold { seat: 0, reply: move reply } })
+    r.settle()
+    assert r.next() is .Some(.Answered { msg: .Answer(.Held { hold: 1 }), .. })
+    // Somebody else has to wait until the time is over.
+    let _ = r.ask(hall, std.time.seconds(1), { move reply: kvasir.actor.Reply<Answer> => HallMsg.Hold { seat: 0, reply: move reply } })
+    r.settle()
+    assert r.next() is .Some(.Answered { msg: .Answer(.Taken), .. })
+    r.advance(std.time.millis(PATIENCE))
+    let _ = r.ask(hall, std.time.seconds(1), { move reply: kvasir.actor.Reply<Answer> => HallMsg.Hold { seat: 0, reply: move reply } })
+    r.settle()
+    assert r.next() is .Some(.Answered { msg: .Answer(.Held { hold: 2 }), .. })
+    r.close()
+}
+
+/// One seat, and two customers who both want it. They think for as long as the hall waits.
+@derive(Copy) struct OneSeat { believes: bool }
+impl kvasir.testkit.Scene<Theatre, Actor, Msg, Failure> for OneSeat {
+    fn app(s: Self) -> Theatre { Theatre { believes: s.believes } }
+    fn config(_s: Self) -> kvasir.actor.Config { .{ max_actors: 4, mailbox: 4 } }
+    fn begin(_s: Self, r: kvasir.actor.Rehearsal<Theatre, Actor, Msg, Failure>) {
+        let hall: kvasir.actor.Ref<HallMsg> = r.start(empty_hall(1))
+        for _ in 0..2 { let _customer: kvasir.actor.Ref<Answer> = r.start(Actor.Customer { hall, wish: Wish { seat: 0, thinks: PATIENCE }, mood: .Waits }) }
+    }
+    fn check(_s: Self, now: kvasir.actor.Picture<Actor, Msg, Failure>, mut broken: Vec<str>) {
+        let happy = 0u64
+        for a in now.states() { if a is .Customer { mood: .Happy, .. } { happy += 1 } }
+        if happy > 1 { broken.push("one seat is sold twice") }
+    }
+}
+
+test "a seat is sold once, whatever the order" {
+    let f = kvasir.testkit.every_order<OneSeat, Theatre, Actor, Msg, Failure>(OneSeat { believes: false }, .{ name: "one seat" })
+    f.assert_proved()
+    // Without these, the proof would say nothing about late payments.
+    assert f.reaches({ now => now.states().any({ a => a is .Customer { mood: .Happy, .. } }) })
+    assert f.reaches({ now => now.states().any({ a => a is .Hall { seats, holds } && holds == 2 && seats[0] == Seat.Sold }) })
+}
+
+test "a hall that believes everybody sells it twice" {
+    let f = kvasir.testkit.every_order<OneSeat, Theatre, Actor, Msg, Failure>(OneSeat { believes: true }, .{ name: "one seat, believed" })
+    verify.assert_all_break([verify.breaks("the number of the hold is ignored", f.proof, .{})])
+}
+
+test "the tickets program" (seed: u64) {
+    let _ = seed
+    let wishes: Vec<Wish> = [Wish { seat: 0, thinks: 20 }, Wish { seat: 0, thinks: 20 }, Wish { seat: 1, thinks: 200 }]
+    assert provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } { evening(2, wishes, std.time.millis(400)) } == Evening { sold: 1, happy: 1, unlucky: 2 }
+}
