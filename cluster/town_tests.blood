@@ -88,6 +88,12 @@ test "town: a node that leaves gives everything away at once" {
     assert all.len() == 12
     for x in all { assert x.node != "n3" && x.got.contains(2) && x.got.contains(3) }
     assert news_of(r, "n3").contains(News.Left)
+    // The others hear about it once, and it does not come back.
+    for who in ["n1", "n2"] {
+        let gone: u64 = 0
+        for x in news_of(r, who) { if x is .Out { node, failed } { assert node == "n3" && !failed; gone += 1 }; if x == News.In("n3") { assert gone == 0 } }
+        assert gone == 1
+    }
     assert backs(r).len() == 0
     // From now on it cannot reach anybody.
     assert pay(r, t.c, "till 1", 4)

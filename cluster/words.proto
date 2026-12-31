@@ -98,6 +98,8 @@ enum Verdict {
   HOLDS = 1;
   NAME_TAKEN = 2;
   OTHER_SLOTS = 3;
+  // It was on the page under this number, and that is over. It has to begin again with another one.
+  OVER = 4;
 }
 
 // What a node writes down.

@@ -82,6 +82,8 @@ pub struct Council {
     priv chair: Option<Chair> = .None,
     priv own: Vec<Letter_What> = [], priv mail: Vec<(str, Vec<u8>)> = [], priv news: Vec<News> = [], priv dirty: bool = false,
     priv refused: Option<Verdict> = .None,
+    /// Disks that were on a page, and the last start of each that is over.
+    priv past: Vec<(u64, u64)> = [],
 }
 impl std.Hash for Verdict { fn hash(v: Self) -> u64 { v.to_i32().hash() } }
 impl std.Hash for Letter_What { fn hash(l: Self) -> u64 { Letter { what: .Some(l.clone()) }.encode().hash() } }
@@ -321,11 +323,25 @@ fn Council.hear_page(mut c: Council, from: str, p: Page, now: u64) {
     c.adopt(p.clone(), now)
 }
 
+/// Whether a question of this one comes too late, because it was on a page and is not any more.
+fn Council.is_past(c: Council, m: Member) -> bool { for (disk, start) in c.past { if disk == m.disk { return m.start <= start } }; false }
+fn Council.pass_by(mut c: Council, m: Member) {
+    let start = m.start
+    let rest: Vec<(u64, u64)> = []
+    for (d, s) in c.past { if d == m.disk { start = std.num.max(start, s) } else { rest.push((d, s)) } }
+    if rest.len() >= MOST_MEMBERS { let _ = try rest.remove(0) }
+    rest.push((m.disk, start))
+    c.past = move rest
+}
+
 /// A newer page holds.
 fn Council.adopt(mut c: Council, move p: Page, now: u64) {
     if c.page.cluster == p.cluster {
-        for m in c.page.members { if m.name != c.rules.me && p.member(m.run) is .None { c.news.push(.Out { node: m.name.clone(), failed: !m.leaves }) } }
-    }
+        for m in c.page.members { if p.member(m.run) is .None {
+            c.pass_by(m)
+            if m.name != c.rules.me { c.news.push(.Out { node: m.name.clone(), failed: !m.leaves }) }
+        } }
+    } else { c.past = [] }
     for m in p.members { if m.name != c.rules.me && c.page.member(m.run) is .None { c.news.push(.In(m.name.clone())) } }
     c.page = move p
     if c.ballot is .None { c.dirty = true }
@@ -395,7 +411,12 @@ fn Council.hear_answer(mut c: Council, from: str, a: Answer, now: u64) {
         if end <= now { return }
         if c.until == 0 { c.news.push(.Joined); c.refused = .None }
         c.until = std.num.max(c.until, end)
-        if c.given.len() == 0 && c.higher.len() == 0 { c.due = std.num.max(now, at + c.length() / 3) }
+        if c.given.len() == 0 && c.higher.len() == 0 && !c.leaves { c.due = std.num.max(now, at + c.length() / 3) }
+        return
+    }
+    // It may never have heard that it was in.
+    if a.verdict is .Over {
+        if c.until != 0 { c.lose(now) } else { c.start += 1; c.run = run_of(c.disk, c.start); c.asked = []; c.dirty = c.mute is .None; c.due = now }
         return
     }
     let is_said = if c.refused is .Some(v) { v == a.verdict } else { false }
@@ -450,7 +471,7 @@ fn Council.answer(mut c: Council, mut h: Chair, a: Asking, now: u64) {
         verdict = .Holds
         h.extend(m.run, now + c.length())
         h.wishes.push(a.clone())
-    } else if !m.leaves {
+    } else if c.is_past(m) { verdict = .Over } else if !m.leaves {
         if h.is_free(c.page, m, now) { h.wishes.push(a.clone()) } else { verdict = .NameTaken }
     }
     let page: Option<Page> = if a.page < c.page.number { .Some(c.page.clone()) } else { .None }
@@ -465,7 +486,8 @@ fn Council.draft(c: Council, h: Chair, now: u64, can_replace: bool) -> (Page, Op
         let known = false
         for i in 0..p.members.len() { if p.members[i].run == m.run { p.members[i] = m.clone(); known = true } }
         // The page may have changed since it asked, and a question of an earlier start can be late.
-        if !known && !h.is_free(p, m, now) { continue }
+        // Whoever has left does not come back because it had asked twice.
+        if !known && (m.leaves || c.is_past(m) || !h.is_free(p, m, now)) { continue }
         if !known {
             let rest: Vec<Member> = []
             for x in p.members { if x.name != m.name { rest.push(x.clone()) } }

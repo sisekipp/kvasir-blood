@@ -19,6 +19,8 @@ struct Land {
     slow: u64 = 20_000_000, loses: u64 = 0,
     /// Every owner of a slot has a greater term than the one before.
     owners: Vec<(u64, u64)> = [],
+    /// The newest page so far, and everybody who has been on one and is not any more.
+    page: Page = Page {}, gone: Vec<u64> = [],
     count: Sum = Sum {},
 }
 @derive(Copy, Show) struct Sum { opened: u64 = 0, lost: u64 = 0, killed: u64 = 0, disks: u64 = 0, frozen: u64 = 0, left: u64 = 0, cut: u64 = 0, seats: u64 = 0 }
@@ -131,6 +133,12 @@ fn Land.look(mut l: Land) {
     for i in 0..l.dens.len() { if l.dens[i].holds && !l.dens[i].frozen { if l.dens[i].council is .Some(c) {
         if cluster != 0 && c.page().cluster != cluster && l.wrong is .None { l.wrong = .Some("two clusters") }
         cluster = c.page().cluster
+        let p = c.page()
+        if p.cluster != l.page.cluster || p.number > l.page.number {
+            for m in p.members { if l.gone.contains(m.run) && l.wrong is .None { l.wrong = .Some("${m.name} is back, but had gone") } }
+            for m in l.page.members { if p.member(m.run) is .None { l.gone.push(m.run) } }
+            l.page = move p
+        }
     } } }
 }
 /// Whether everything is in order: everybody who runs belongs to it, and the slots are spread evenly.
@@ -299,7 +307,11 @@ test "council: leaving" {
         l.kill(i)
         let _ = l.assert_calm(6 * SEC)
         let name = l.dens[i].name.clone()
-        assert l.dens[(i + 1) % 3].news.contains(News.Out { node: name, failed: false })
+        for k in 1..3u64 {
+            let last: Option<News> = .None
+            for x in l.dens[(i + k) % 3].news { if x is .In(who) { if who == name { last = .Some(x.clone()) } }; if x is .Out { node, .. } { if node == name { last = .Some(x.clone()) } } }
+            assert last == .Some(News.Out { node: name.clone(), failed: false })
+        }
         l.start(i)
         let _ = l.assert_calm(6 * SEC)
     }
@@ -341,6 +353,11 @@ test "council: only a sender" {
     l.start(2)
     let _ = l.assert_calm(5 * SEC)
     assert l.count.opened == n && l.dens[2].open.len() == 0 && l.dens[2].holds
+    // It has nothing to give away, but the others know all the same that it has not failed.
+    if l.dens[2].council is .Some(c) { let d = c.clone(); d.leave(l.clock(2)); l.dens[2].council = .Some(move d) }
+    l.pass(3 * SEC)
+    assert l.dens[2].left
+    for i in 0..2u64 { assert l.dens[i].news.contains(News.Out { node: "s", failed: false }) && !l.dens[i].news.contains(News.Out { node: "s", failed: true }) }
 }
 
 /// Everything at once. Answers what is wrong, if anything.
