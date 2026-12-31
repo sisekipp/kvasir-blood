@@ -1,0 +1,23 @@
+# Changelog
+
+While the first number is 0, a new second number can change the API. Blood itself is early pre-alpha, so each version works with the one
+version of Blood that is named here.
+
+## 0.1.0
+
+The first version. It needs Blood 0.0.28.
+
+- [`kvasir.actor`](actor/README.md): typed actors with mailboxes that have a limit, questions with a time limit, timers, watching and supervision
+- [`kvasir.testkit`](actor/README.md#testing): rehearse actors by hand, or play a scene in every order that is possible
+- [`kvasir.stream`](stream/README.md): many elements from actor to actor, at the pace of the slower one
+- [`kvasir.persist`](persist/README.md): state that survives the end of the program, and views over the events of all actors. It stores in files, SQLite,
+  PostgreSQL or a store of your own
+- [`kvasir.remote`](remote/README.md): tell, ask and watch actors in another program
+- [`kvasir.delivery`](delivery/README.md): messages that are kept until they are finished
+- [`kvasir.cluster`](cluster/README.md): several programs that share the actors, and take over for each other
+
+**Known limits**
+
+- A trap, such as an index out of bounds, ends the whole process.
+- All programs of a cluster need the same version of Kvasir.
+- The encryption for PostgreSQL comes from Blood, and nobody has audited it yet.

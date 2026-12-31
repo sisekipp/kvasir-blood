@@ -2,7 +2,7 @@
 
 ## Context
 
-See `proposal.md` for the motivation. The way of a message by name is described in the [design of the cluster](../archive/2026-12-31-cluster/design.md): the sender gives it to the *place* of its slot, this one to the *link*, and on the other side the link gives it to the place there, which gives it to the actor.
+See `proposal.md` for the motivation. The way of a message by name is described in the [design of the cluster](../2026-12-31-cluster/design.md): the sender gives it to the *place* of its slot, this one to the *link*, and on the other side the link gives it to the place there, which gives it to the actor.
 
 A profile of both programs under load shows no single expensive part. The time goes into turns: taking a slot, waking a worker, one allocation for each envelope. So it does not help to make one step faster. Fewer steps help.
 

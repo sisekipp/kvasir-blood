@@ -13,13 +13,13 @@ its parent does. This is the guide. The designs of [the core](../openspec/change
 ```rust
 Package {
     name: "my.app"
-    deps: [Dep { name: "kvasir.actor", source: .Path { path: "../kvasir-blood/actor" }, caps: [] }]
-    caps: [.Scheduler, .Clock]
+    deps: [Dep { name: "kvasir.actor", source: .Git { url: "https://github.com/sisekipp/kvasir-blood.git", tag: "v0.1.0", path: "actor" }, caps: [.Clock, .Scheduler] }]
+    caps: [.Scheduler, .Clock, .Stdio]
 }
 ```
 
-`kvasir.actor` has no capabilities of its own. It cannot open a file or a socket, and gets its threads and its clock
-from your `needs`.
+Then run `blood pkg lock`. `caps` is what the package may use at most: threads and a clock, which it gets from your `needs`. It cannot
+open a file or a socket, and the compiler checks that.
 
 ## An actor
 
@@ -601,9 +601,9 @@ Add it for your tests only:
 ```rust
 Package {
     name: "my.app"
-    deps: [Dep { name: "kvasir.actor", source: .Path { path: "../kvasir-blood/actor" }, caps: [] }]
-    test_deps: [Dep { name: "kvasir.testkit", source: .Path { path: "../kvasir-blood/testkit" }, caps: [] }]
-    caps: [.Scheduler, .Clock]
+    deps: [Dep { name: "kvasir.actor", source: .Git { url: "https://github.com/sisekipp/kvasir-blood.git", tag: "v0.1.0", path: "actor" }, caps: [.Clock, .Scheduler] }]
+    test_deps: [Dep { name: "kvasir.testkit", source: .Git { url: "https://github.com/sisekipp/kvasir-blood.git", tag: "v0.1.0", path: "testkit" }, caps: [.Clock, .Scheduler] }]
+    caps: [.Scheduler, .Clock, .Stdio]
 }
 ```
 

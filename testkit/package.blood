@@ -1,6 +1,6 @@
 Package {
     name: "kvasir.testkit"
     version: "0.1.0"
-    deps: [Dep { name: "kvasir.actor", source: .Path { path: "../actor" }, caps: [] }, Dep { name: "verify", source: .Blood }]
-    caps: []
+    deps: [Dep { name: "kvasir.actor", caps: [.Clock, .Scheduler] }, Dep { name: "verify", source: .Blood }]
+    caps: [.Clock, .Scheduler]
 }

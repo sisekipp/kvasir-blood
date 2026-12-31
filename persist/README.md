@@ -25,15 +25,53 @@ where it was.
 Package {
     name: "my.app"
     deps: [
-        Dep { name: "kvasir.actor", source: .Path { path: "../kvasir-blood/actor" }, caps: [] },
-        Dep { name: "kvasir.persist", source: .Path { path: "../kvasir-blood/persist" }, caps: [] },
-        Dep { name: "kvasir.persist.files", source: .Path { path: "../kvasir-blood/persist_files" }, caps: [.Fs] },
+        Dep { name: "kvasir.actor", source: .Git { url: "https://github.com/sisekipp/kvasir-blood.git", tag: "v0.1.0", path: "actor" }, caps: [.Clock, .Scheduler] },
+        Dep { name: "kvasir.persist", source: .Git { url: "https://github.com/sisekipp/kvasir-blood.git", tag: "v0.1.0", path: "persist" }, caps: [.Clock, .Scheduler] },
+        Dep { name: "kvasir.persist.files", source: .Git { url: "https://github.com/sisekipp/kvasir-blood.git", tag: "v0.1.0", path: "persist_files" }, caps: [.Clock, .Fs, .Scheduler] },
     ]
-    caps: [.Scheduler, .Clock, .Fs]
+    caps: [.Scheduler, .Clock, .Fs, .Stdio]
+    grants: [Grant { via: ["kvasir.persist.files", "kv"], source: .Blood, caps: [.Fs] }]
 }
 ```
 
-Each store is a package of its own. A program that stores in files does not get the network, and the compiler checks that.
+Each store is a package of its own. A program that stores in files does not get the network, and the compiler checks that. A store
+uses a package from Blood that opens the files, and Blood wants you to agree to that in `grants`. In a workspace they are in
+`workspace.blood`.
+
+With SQLite it looks like this:
+
+```rust
+Package {
+    name: "my.app"
+    deps: [
+        Dep { name: "kvasir.actor", source: .Git { url: "https://github.com/sisekipp/kvasir-blood.git", tag: "v0.1.0", path: "actor" }, caps: [.Clock, .Scheduler] },
+        Dep { name: "kvasir.persist", source: .Git { url: "https://github.com/sisekipp/kvasir-blood.git", tag: "v0.1.0", path: "persist" }, caps: [.Clock, .Scheduler] },
+        Dep { name: "kvasir.persist.sqlite", source: .Git { url: "https://github.com/sisekipp/kvasir-blood.git", tag: "v0.1.0", path: "persist_sqlite" }, caps: [.Clock, .Fs, .Random, .Scheduler, .Stdio] },
+    ]
+    caps: [.Scheduler, .Clock, .Fs, .Random, .Stdio]
+    grants: [Grant { via: ["kvasir.persist.sqlite", "bsqlite"], source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }]
+}
+```
+
+And with PostgreSQL:
+
+```rust
+Package {
+    name: "my.app"
+    deps: [
+        Dep { name: "kvasir.actor", source: .Git { url: "https://github.com/sisekipp/kvasir-blood.git", tag: "v0.1.0", path: "actor" }, caps: [.Clock, .Scheduler] },
+        Dep { name: "kvasir.persist", source: .Git { url: "https://github.com/sisekipp/kvasir-blood.git", tag: "v0.1.0", path: "persist" }, caps: [.Clock, .Scheduler] },
+        Dep { name: "kvasir.persist.postgres", source: .Git { url: "https://github.com/sisekipp/kvasir-blood.git", tag: "v0.1.0", path: "persist_postgres" }, caps: [.Clock, .Fs, .Net, .Random, .Scheduler] },
+        Dep { name: "crypto", source: .Blood, caps: [] },
+        Dep { name: "tls", source: .Blood, caps: [.Fs] },
+    ]
+    caps: [.Scheduler, .Clock, .Fs, .Net, .Random, .Stdio]
+    grants: [
+        Grant { via: ["kvasir.persist.postgres", "pg"], source: .Blood, caps: [.Clock, .Fs, .Net, .Random] },
+        Grant { via: ["kvasir.persist.postgres", "pg", "tls.io"], source: .Blood, caps: [.Fs, .Net] },
+    ]
+}
+```
 
 This guide builds a piggy bank. [`examples/piggy.blood`](../examples/piggy.blood) is the whole program. Every start puts 5 cents
 into it:
