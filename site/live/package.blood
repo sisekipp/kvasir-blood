@@ -1,0 +1,9 @@
+Package {
+    name: "kvasir.site.live"
+    version: "0.1.0"
+    entry: "kvasir.site.live.root"
+    deps: [Dep { name: "kvasir.actor", source: .Path { path: "../../actor" }, caps: [.Clock, .Scheduler] }, Dep { name: "kvasir.stream", source: .Path { path: "../../stream" }, caps: [.Clock, .Scheduler] }, Dep { name: "kvasir.persist", source: .Path { path: "../../persist" }, caps: [.Clock, .Scheduler] }, Dep { name: "kvasir.testkit", source: .Path { path: "../../testkit" }, caps: [.Clock, .Scheduler] }, Dep { name: "verify", source: .Blood }]
+    caps: [.Clock, .Scheduler]
+    test_caps: [.Clock, .Scheduler, .Stdio]
+    ffi: Ffi { symbols: ["live_*"] }
+}

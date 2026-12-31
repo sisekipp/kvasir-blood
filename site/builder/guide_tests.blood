@@ -1,0 +1,47 @@
+namespace kvasir.site.builder
+
+fn some(path: str, at: str, body: str) -> Guide { Guide { path: path.clone(), at: at.clone(), title: at.clone(), about: "", section: "", order: 0, body: body.clone() } }
+
+test "a guide says at its beginning what it is" {
+    let g = read_guide("docs/guide/a.md", "a", "---\ntitle: \"One: two\"\ndescription: What it is.\nsection: Build\norder: 20\n---\n\n## Part\n")?
+    assert g.title == "One: two" && g.about == "What it is." && g.section == "Build" && g.order == 20
+    assert g.body == "\n## Part\n"
+}
+
+test "a package guide loses its title and its list of parts" {
+    let g = package_guide("a/README.md", "a", "A", 1, "# kvasir.a\n\nIt does a lot. And more.\n\n[One](#one) · [Two](#two)\n\n## One")
+    assert g.about == "It does a lot."
+    assert g.body == "It does a lot. And more.\n\n## One"
+}
+
+test "links lead to pages, to files in the repository, and out" {
+    let a = some("docs/guide/a.md", "a", "[b](b.md#x--y) [c](../../actor/README.md) [d](../../examples/d.blood) [e](https://e.org) [f](#here)")
+    let all = [a.clone(), some("docs/guide/b.md", "b", ""), some("actor/README.md", "actor", "")].to_vec()
+    let p = render(a, all, "../../")
+    for want in ["href=\"../../docs/b/#x-y\"", "href=\"../../docs/actor/\"", "href=\"${REPO}/blob/main/examples/d.blood\"", "href=\"https://e.org\"", "href=\"#here\""] { assert p.html.contains(want) }
+    assert p.files == ["examples/d.blood"]
+    assert p.links.len() == 3
+}
+
+test "code is escaped, coloured, and not taken for Markdown" {
+    let a = some("a.md", "a", "```rust\nfn a<T>() { \"**x** & y\" }\n```\n\n- in a list\n\n  ```sh\n  ls\n  ```")
+    let p = render(a, [a.clone()].to_vec(), "")
+    assert p.html.contains("<i class=k>fn</i>") && p.html.contains("&lt;") && p.html.contains("**x** &amp; y")
+    assert !p.html.contains("KVASIRCODE") && !p.html.contains("<strong>")
+    assert p.html.contains("<code>ls</code>")
+}
+
+test "headings have an address, and notes have a name" {
+    let a = some("a.md", "a", "## Every `order` & more\n\n> [!WARNING]\n> Hot\n")
+    let p = render(a, [a.clone()].to_vec(), "")
+    assert p.headings.len() == 1 && p.headings[0].id == "every-order-more" && p.headings[0].html == "Every order &amp; more"
+    assert p.html.contains("<blockquote class=\"warning\"><p class=\"kind\">Warning</p>")
+}
+
+test "a link to nowhere is found" {
+    provide { std.sys.MemFs } {
+        let a = some("a.md", "a", "## Here\n\n[x](#there) [y](#here) [z](gone.blood)")
+        let all = [a.clone()].to_vec()
+        assert wrong(".", all, [render(a, all, "")].to_vec())? == ["a.md: #there", "a.md: gone.blood"]
+    }
+}

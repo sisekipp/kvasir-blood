@@ -1,0 +1,81 @@
+/// A desk asks three suppliers for a price, as in `examples/offers.blood`. Whoever the visitor has
+/// muted never answers.
+namespace kvasir.site.live
+
+@derive(Eq, Hash, Show) enum Trade { Begin, PriceOf(kvasir.actor.Reply<Trade>), Price(u64) }
+impl kvasir.actor.Protocol<Trade> for Trade { fn wrap(move m: Self) -> Trade { m } }
+
+@derive(Copy, Eq, Hash, Show) enum Told { Open, Answered(u64), Unanswered }
+@derive(Copy, Eq, Hash, Show) struct Question { id: kvasir.actor.AskId, told: Told }
+@derive(Eq, Hash, Show)
+enum Trader {
+    Desk { suppliers: Vec<kvasir.actor.Ref<Trade>>, questions: Vec<Question> },
+    Supplier { price: u64, mute: bool },
+}
+
+fn trade(mut a: Trader, move e: kvasir.actor.Event<Trade, u64>, c: kvasir.actor.Context<Trader, Trade, u64>) needs { std.sys.Clock } {
+    match a {
+        .Desk { suppliers, questions } => {
+            let to = suppliers.clone()
+            let all = questions.clone()
+            match move e {
+                .Message(.Begin) => for s in to {
+                    if c.ask(s, std.time.millis(100), { move reply: kvasir.actor.Reply<Trade> => Trade.PriceOf(move reply) }) is .Ok(id) { all.push(Question { id, told: .Open }) }
+                }
+                .Answered { ask, msg: .Price(n) } => for i in 0..all.len() { if all[i].id == ask { all[i].told = .Answered(n) } }
+                .Unanswered { ask } => for i in 0..all.len() { if all[i].id == ask { all[i].told = .Unanswered } }
+                _ => {}
+            }
+            a = .Desk { suppliers: to, questions: all }
+        }
+        .Supplier { price, mute } => if move e is .Message(.PriceOf(reply)) { if !mute { let _ = c.answer(move reply, Trade.Price(price)) } }
+    }
+}
+
+struct Traders {}
+impl kvasir.actor.App<Trader, Trade, u64> for Traders {
+    fn handle(_app: Self, now: u64, mut a: Trader, move e: kvasir.actor.Event<Trade, u64>, c: kvasir.actor.Context<Trader, Trade, u64>) -> Result<kvasir.actor.Next, u64> {
+        provide { kvasir.actor.RehearsalClock(now) } { trade(mut a, move e, c) }
+        .Ok(.Continue)
+    }
+    fn renew(_app: Self, move a: Trader) -> Trader { move a }
+    fn finish(_app: Self, move _a: Trader, _x: kvasir.actor.Exit<u64>) -> Result<(), u64> { .Ok(()) }
+    fn discard(_app: Self, move _m: Trade) {}
+}
+
+/// The three suppliers first, then the desk.
+linear struct DeskStage { r: kvasir.actor.Rehearsal<Traders, Trader, Trade, u64>, all: Vec<kvasir.actor.Ref<Trade>> }
+
+const PRICES: [u64; 3] = [210, 240, 195]
+
+/// Bit `i` of `mute` silences supplier `i`. The questions are on their way when this returns.
+fn DeskStage.new(mute: u32) -> DeskStage {
+    let r = kvasir.actor.Rehearsal.open<Traders, Trader, Trade, u64>(Traders {}, .{ max_actors: 5, mailbox: 8 })
+    let all: Vec<kvasir.actor.Ref<Trade>> = []
+    for i in 0..3 { all.push(r.start(Trader.Supplier { price: PRICES[i], mute: (mute >> i.to_u32()) & 1 == 1 })) }
+    let desk: kvasir.actor.Ref<Trade> = r.start(Trader.Desk { suppliers: all.clone(), questions: [] })
+    all.push(desk)
+    r.settle()
+    let _ = r.me().tell(desk, Trade.Begin)
+    let _ = r.turn(desk.id())
+    DeskStage { r, all }
+}
+fn DeskStage.close(move s: DeskStage) { let DeskStage { r, .. } = move s; r.close() }
+
+/// One event for supplier `who`, or for the desk if it is 3.
+fn DeskStage.turn(s: DeskStage, who: u64) -> bool { who < s.all.len() && s.r.turn(s.all[who].id()) }
+
+/// The time limit passes.
+fn DeskStage.late(s: DeskStage) {
+    while s.r.tick() { s.r.settle() }
+}
+/// 0 if question `i` is open, 1 if it was not answered in time, otherwise the price.
+fn DeskStage.told(s: DeskStage, i: u64) -> u64 {
+    let now = s.r.picture()
+    if now.of(s.all[3].id()) is .Some(seat) {
+        if seat.state is .Some(.Desk { questions, .. }) {
+            if i < questions.len() { return match questions[i].told { .Open => 0, .Unanswered => 1, .Answered(n) => n } }
+        }
+    }
+    0
+}

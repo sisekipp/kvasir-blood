@@ -1,0 +1,65 @@
+/// The account of the README, for the scenes about one message at a time, a failure and a full
+/// mailbox. Three messages can wait for it.
+namespace kvasir.site.live
+
+@derive(Copy, Eq, Hash, Show) struct Account { balance: u64 }
+@derive(Copy, Eq, Hash, Show) enum Order { Deposit(u64), Withdraw(u64) }
+@derive(Copy, Eq, Hash, Show) struct Overdrawn { missing: u64 }
+impl kvasir.actor.Protocol<Order> for Order { fn wrap(move m: Self) -> Order { m } }
+
+fn receive(mut a: Account, m: Order) -> kvasir.actor.Next fails { Overdrawn } {
+    match m {
+        .Deposit(n) => a.balance += n
+        .Withdraw(n) => {
+            if n > a.balance { fail Overdrawn { missing: n - a.balance } }
+            a.balance -= n
+        }
+    }
+    .Continue
+}
+
+/// The account, and why it is broken at the moment.
+@derive(Copy, Eq, Hash, Show) struct Till { account: Account, broken: Option<Overdrawn> }
+
+struct Bank {}
+impl kvasir.actor.App<Till, Order, Overdrawn> for Bank {
+    fn handle(_app: Self, _now: u64, mut t: Till, move e: kvasir.actor.Event<Order, Overdrawn>, _c: kvasir.actor.Context<Till, Order, Overdrawn>) -> Result<kvasir.actor.Next, Overdrawn> {
+        let .Message(m) = e else { return .Ok(.Continue) }
+        let next = try receive(mut t.account, m)
+        if next is .Err(why) { t.broken = .Some(why) }
+        next
+    }
+    fn decide(_app: Self, _t: Till, _f: Overdrawn, _past: kvasir.actor.Past) -> kvasir.actor.Directive { .Restart { after: std.time.millis(1500) } }
+    /// It keeps its balance.
+    fn renew(_app: Self, move t: Till) -> Till { Till { account: t.account, broken: .None } }
+    fn finish(_app: Self, move _t: Till, _x: kvasir.actor.Exit<Overdrawn>) -> Result<(), Overdrawn> { .Ok(()) }
+    fn discard(_app: Self, move _m: Order) {}
+}
+
+linear struct BankStage { r: kvasir.actor.Rehearsal<Bank, Till, Order, Overdrawn>, account: kvasir.actor.Ref<Order> }
+
+fn BankStage.new(balance: u64) -> BankStage {
+    let r = kvasir.actor.Rehearsal.open<Bank, Till, Order, Overdrawn>(Bank {}, .{ max_actors: 2, mailbox: 3 })
+    let account: kvasir.actor.Ref<Order> = r.start(Till { account: Account { balance }, broken: .None })
+    r.settle()
+    BankStage { r, account }
+}
+fn BankStage.close(move s: BankStage) { let BankStage { r, .. } = move s; r.close() }
+
+/// False if the mailbox is full. Then the message is back.
+fn BankStage.tell(s: BankStage, m: Order) -> bool { s.r.me().tell(s.account, m).is_ok() }
+
+fn BankStage.till(s: BankStage) -> Till {
+    if s.r.picture().of(s.account.id()) is .Some(seat) { if seat.state is .Some(t) { return t } }
+    Till { account: Account { balance: 0 }, broken: .None }
+}
+fn BankStage.waiting(s: BankStage) -> u64 { if s.r.picture().of(s.account.id()) is .Some(seat) { seat.mail.len() } else { 0 } }
+
+/// Handles one message. If that fails, the account stays broken until `wake`.
+fn BankStage.turn(s: BankStage) -> bool { s.till().broken is .None && s.r.turn(s.account.id()) }
+/// Lets the pause after a failure pass.
+fn BankStage.wake(s: BankStage) {
+    // First the step towards the restart, then the time, then `Started`.
+    let _ = s.r.turn(s.account.id())
+    if s.r.tick() { let _ = s.r.turn(s.account.id()) }
+}

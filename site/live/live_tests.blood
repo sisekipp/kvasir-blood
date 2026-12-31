@@ -1,0 +1,87 @@
+namespace kvasir.site.live
+
+test "the account does one thing at a time, and a full mailbox refuses" {
+    let s = BankStage.new(0)
+    for _ in 0..3 { assert s.tell(.Deposit(100)) }
+    assert !s.tell(.Deposit(100))
+    assert s.waiting() == 3 && s.till().account.balance == 0
+    assert s.turn()
+    assert s.till().account.balance == 100 && s.waiting() == 2
+    s.close()
+}
+
+test "a failed account keeps its balance and its messages" {
+    let s = BankStage.new(70)
+    for m in [Order.Withdraw(90), Order.Deposit(50), Order.Deposit(10)] { assert s.tell(m) }
+    assert s.turn()
+    assert s.till().broken == .Some(Overdrawn { missing: 20 })
+    assert !s.turn() && s.waiting() == 2
+    s.wake()
+    assert s.till().broken is .None && s.till().account.balance == 70 && s.r.restarts() == 1
+    assert s.turn() && s.turn() && !s.turn()
+    assert s.till().account.balance == 130
+    s.close()
+}
+
+test "the desk hears of every question once" {
+    let s = DeskStage.new(0b100)
+    assert s.told(0) == 0
+    for i in [0u64, 1] { assert s.turn(i); assert s.turn(3); assert s.told(i) == PRICES[i] }
+    assert s.turn(2)
+    assert !s.turn(3) && s.told(2) == 0
+    s.late()
+    assert s.told(2) == 1 && s.told(0) == 210
+    s.close()
+}
+
+test "a session closes when nobody has said anything for five seconds" {
+    let s = SessionStage.new()
+    assert s.pass(4900) && s.say() && s.pass(4900)
+    assert !s.pass(200) && !s.say()
+    s.close()
+}
+
+test "the stream takes the pace of the last one, and loses nothing" {
+    let s = FlowStage.new(120)
+    s.pass(6000)
+    assert s.count(2) > 40
+    s.pace(1000)
+    s.pass(10_000)
+    let was = (s.count(0), s.count(2))
+    s.pass(10_000)
+    // All are as slow as the last one now, and what is on its way has a limit.
+    assert s.count(2) - was.1 == 10 && s.count(0) - was.0 == 10
+    assert s.count(0) >= s.count(1) && s.count(1) >= s.count(2) && s.count(0) - s.count(2) < 20
+    s.close()
+}
+
+test "what was confirmed is there after the plug was pulled" {
+    let s = PiggyStage.start(kvasir.persist.Shelf.new(), 0)
+    assert s.pay()
+    while s.step() != 0 {}
+    assert s.cents() == 5 && s.stored() == 5 && s.confirmed == 5
+    // The next payment is known, but neither stored nor confirmed.
+    assert s.pay()
+    assert s.step() == 2
+    assert s.cents() == 10 && s.stored() == 5 && s.confirmed == 5
+    let shelf = s.shelf()
+    s.close()
+    let t = PiggyStage.start(shelf, 5)
+    assert t.cents() == 5
+    t.close()
+}
+
+test "every order of two tellers, as in the film" {
+    let bad = explore(Tellers { many: 2, careful: false })
+    assert !bad.proved && bad.situations == 36 && bad.spots.len() == 36
+    let all: u32 = 0
+    let lost: u32 = 0
+    for s in bad.spots { if s.end >= 0 { all += s.orders; if s.end != 200 { lost += s.orders } } }
+    assert all == 68 && lost == 60
+    assert bad.way.len() == 10 && bad.spots[bad.way[9].to_u64()].end == 100
+    let good = explore(Tellers { many: 2, careful: true })
+    assert good.proved && good.spots.len() == 12 && good.way == [0u32]
+    let ends: Vec<Spot> = good.spots.clone()
+    ends.retain { s => s.end >= 0 }
+    assert ends.len() == 1 && ends[0].end == 200 && ends[0].orders == 10
+}

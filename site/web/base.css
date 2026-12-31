@@ -1,0 +1,28 @@
+/* Colours, type and the header, for all pages. */
+@font-face { font-family: Anton; src: url(fonts/anton.woff2) format('woff2'); font-display: swap; }
+@font-face { font-family: Mono; src: url(fonts/mono.woff2) format('woff2'); font-weight: 400; font-display: swap; }
+@font-face { font-family: Mono; src: url(fonts/mono-bold.woff2) format('woff2'); font-weight: 700; font-display: swap; }
+@font-face { font-family: Familjen; src: url(fonts/text.woff2) format('woff2'); font-weight: 400 700; font-display: swap; }
+:root {
+  --ground: #0b0b0d; --red: #dc1f3a; --paper: #e8e6e3; --grey: #a3a1a3; --faint: #4a494e; --wine: #5c101e;
+  --cut: polygon(0 6%, 27% 0, 61% 4%, 100% 0, 99.2% 95%, 58% 100%, 22% 96%, .6% 100%);
+  --text: Familjen, system-ui, sans-serif; --code: Mono, ui-monospace, monospace; --loud: Anton, Impact, sans-serif;
+}
+*, ::before, ::after { box-sizing: border-box; }
+html { scroll-padding-top: 5rem; -webkit-text-size-adjust: 100%; }
+body { margin: 0; font: 400 1.125rem/1.6 var(--text); }
+img, svg, canvas { display: block; max-width: 100%; }
+a { color: inherit; text-decoration-color: var(--red); text-decoration-thickness: .12em; text-underline-offset: .2em; }
+a:hover { text-decoration-thickness: .22em; }
+:focus-visible { outline: 3px solid var(--red); outline-offset: 3px; }
+h1, h2, h3 { text-wrap: balance; }
+pre { overflow-x: auto; font: 400 .95rem/1.65 var(--code); }
+pre code { font: inherit; }
+.skip { position: absolute; left: -99rem; z-index: 9; padding: .5rem 1rem; background: var(--red); color: #fff; }
+.skip:focus { left: 1rem; top: 1rem; }
+.top { position: sticky; top: 0; z-index: 5; display: flex; justify-content: space-between; align-items: center; gap: 1rem; padding: .7rem clamp(1rem, 4vw, 3rem); }
+.top a { text-decoration: none; }
+.top nav { display: flex; gap: clamp(.9rem, 3vw, 2rem); font-weight: 600; }
+.top nav a:hover, .top nav [aria-current] { text-decoration: underline; text-decoration-color: var(--red); text-decoration-thickness: .16em; }
+.home img { flex: none; }
+.home { display: flex; align-items: center; gap: .7rem; font: 400 1.35rem/1 var(--loud); text-transform: uppercase; letter-spacing: .02em; }

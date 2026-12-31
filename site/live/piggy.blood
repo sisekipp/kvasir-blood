@@ -1,0 +1,108 @@
+/// The piggy bank of `examples/piggy.blood`. The visitor pulls the plug whenever they like, and what
+/// is left is what the journal had stored.
+namespace kvasir.site.live
+
+@derive(Copy, Eq, Hash, Show, std.Json) struct Purse { cents: u64 }
+@derive(Copy, Eq, Hash, Show, std.Json) struct PaidIn { cents: u64 }
+impl kvasir.persist.Remembers<PaidIn> for Purse { fn apply(mut p: Self, move e: PaidIn) { p.cents += e.cents } }
+
+@derive(Eq, Hash, Show)
+enum Coin {
+    PayIn { cents: u64, reply: kvasir.actor.Reply<Coin> }, Cents(u64),
+    Journal(kvasir.persist.Call<Coin>), Saved(kvasir.persist.Told<Coin>),
+}
+impl kvasir.actor.Protocol<Coin> for Coin { fn wrap(move m: Self) -> Coin { m } }
+impl kvasir.persist.Messages for Coin {
+    fn call(move c: kvasir.persist.Call<Self>) -> Self { Coin.Journal(move c) }
+    fn told(move t: kvasir.persist.Told<Self>) -> Self { Coin.Saved(move t) }
+}
+
+/// An answer that waits until everything before it is safe.
+@derive(Eq, Hash, Show) struct Answer { to: kvasir.actor.Reply<Coin>, cents: u64 }
+@derive(Eq, Hash, Show) struct Piggy { saved: kvasir.persist.Saved<Purse, PaidIn, Answer, Coin> }
+@derive(Eq, Hash, Show) enum Keeper { Journal(kvasir.persist.Journal<Coin>), Piggy(Piggy), Away }
+
+fn keep(mut a: Keeper, move e: kvasir.actor.Event<Coin, kvasir.persist.SaveError>, c: kvasir.actor.Context<Keeper, Coin, kvasir.persist.SaveError>) -> Result<kvasir.actor.Next, kvasir.persist.SaveError> needs { kvasir.persist.Store, std.sys.Clock } {
+    let me = Keeper.Away
+    std.mem.swap(mut a, mut me)
+    match move me {
+        .Journal(x) => {
+            let j = move x
+            if move e is .Message(.Journal(m)) { j.called(move m, c) }
+            let next: Result<kvasir.actor.Next, kvasir.persist.SaveError> = match j.flow() { .Ok(_) => .Ok(.Continue), .Err(why) => .Err(.Store(why)) }
+            a = .Journal(move j)
+            next
+        }
+        .Piggy(x) => {
+            let p = move x
+            match move e {
+                .Message(.PayIn { cents, reply }) => {
+                    p.saved.save(PaidIn { cents })
+                    p.saved.when_saved(Answer { to: move reply, cents: p.saved.state().cents })
+                }
+                .Answered { ask, msg: .Saved(t) } => { let _ = p.saved.heard(ask, move t) }
+                .Unanswered { ask } => { let _ = p.saved.missed(ask) }
+                _ => {}
+            }
+            let next = p.saved.flow(c)
+            while move p.saved.next_saved() is .Some(r) { let _ = c.answer(r.to, Coin.Cents(r.cents)) }
+            a = .Piggy(move p)
+            next
+        }
+        .Away => .Ok(.Stop)
+    }
+}
+
+struct Keepers {}
+impl kvasir.actor.App<Keeper, Coin, kvasir.persist.SaveError> for Keepers {
+    fn handle(_app: Self, now: u64, mut a: Keeper, move e: kvasir.actor.Event<Coin, kvasir.persist.SaveError>, c: kvasir.actor.Context<Keeper, Coin, kvasir.persist.SaveError>) -> Result<kvasir.actor.Next, kvasir.persist.SaveError> {
+        provide { kvasir.actor.RehearsalClock(now), kvasir.persist.NoStore } { keep(mut a, move e, c) }
+    }
+    fn renew(_app: Self, move a: Keeper) -> Keeper { move a }
+    fn finish(_app: Self, move _a: Keeper, _x: kvasir.actor.Exit<kvasir.persist.SaveError>) -> Result<(), kvasir.persist.SaveError> { .Ok(()) }
+    fn discard(_app: Self, move _m: Coin) {}
+}
+
+linear struct PiggyStage {
+    r: kvasir.actor.Rehearsal<Keepers, Keeper, Coin, kvasir.persist.SaveError>,
+    journal: kvasir.actor.Ref<kvasir.persist.Call<Coin>>, piggy: kvasir.actor.Ref<Coin>,
+    /// What the one who pays has been told.
+    confirmed: u64,
+}
+
+/// A program that starts and finds this shelf. When it returns, the piggy bank remembers everything.
+fn PiggyStage.start(shelf: kvasir.persist.Shelf, confirmed: u64) -> PiggyStage {
+    let r = kvasir.actor.Rehearsal.open<Keepers, Keeper, Coin, kvasir.persist.SaveError>(Keepers {}, .{ max_actors: 4, mailbox: 16 })
+    let journal: kvasir.actor.Ref<kvasir.persist.Call<Coin>> = r.start(Keeper.Journal(kvasir.persist.Journal.memory(shelf)))
+    let piggy: kvasir.actor.Ref<Coin> = r.start(Keeper.Piggy(Piggy { saved: kvasir.persist.Saved.new(1, "piggy", journal, Purse { cents: 0 }) }))
+    r.settle()
+    PiggyStage { r, journal, piggy, confirmed }
+}
+fn PiggyStage.close(move s: PiggyStage) { let PiggyStage { r, .. } = move s; r.close() }
+
+fn PiggyStage.pay(s: PiggyStage) -> bool { s.r.ask(s.piggy, std.time.seconds(60), { move reply: kvasir.actor.Reply<Coin> => Coin.PayIn { cents: 5, reply: move reply } }).is_ok() }
+
+/// One turn. 1 if it was the journal's, 2 if it was the piggy bank's, 0 if nobody has anything to do.
+fn PiggyStage.step(mut s: PiggyStage) -> u32 {
+    let all = s.r.ready()
+    if all.len() == 0 { return 0 }
+    let _ = s.r.turn(all[0])
+    while s.r.next() is .Some(e) { if e is .Answered { msg: .Cents(n), .. } { s.confirmed = n } }
+    if all[0] == s.journal.id() { 1 } else { 2 }
+}
+
+fn PiggyStage.shelf(s: PiggyStage) -> kvasir.persist.Shelf {
+    for x in s.r.picture().states() { if x is .Journal(j) { return j.shelf() } }
+    kvasir.persist.Shelf.new()
+}
+fn PiggyStage.cents(s: PiggyStage) -> u64 {
+    for x in s.r.picture().states() { if x is .Piggy(p) { return p.saved.state().cents } }
+    0
+}
+/// What another program would find now.
+fn PiggyStage.stored(s: PiggyStage) -> u64 {
+    let other = PiggyStage.start(s.shelf(), 0)
+    let n = other.cents()
+    other.close()
+    n
+}
