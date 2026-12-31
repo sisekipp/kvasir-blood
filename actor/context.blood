@@ -11,6 +11,13 @@ pub fn Context.self_ref<A: ?Discard, M: ?Discard, F, P: ?Discard + std.Portable 
     Ref { to: c.me }
 }
 
+/// Whether more messages wait for the running actor. If so, it is called again soon, and can do several of them
+/// together.
+pub fn Context.has_more<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(c: Context<A, M, F>) -> bool {
+    let slots = c.sys.slots.view_linear()
+    slots[c.me.slot.to_u64()].with { mut s => s.mail.len > 0 && s.phase == Phase.Running && s.todo != Todo.Held }
+}
+
 /// Sends `msg`. Never waits. A refused message comes back.
 pub fn Context.tell<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable, P: ?Discard + std.Portable + std.Storable + Protocol<M>>(
     c: Context<A, M, F>, to: Ref<P>, move msg: P,

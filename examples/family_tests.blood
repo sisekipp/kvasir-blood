@@ -43,15 +43,36 @@ test "the whole family, on a simulated disk" {
     } }
 }
 
-/// What was known in the best case, and how often the family had no answer.
-struct Weather { best: u64 = 0, failed: u64 = 0 }
+/// What was known in the best case, how often the family had no answer, and whether a crash has left
+/// a hole in a log of `kv`.
+struct Weather { best: u64 = 0, failed: u64 = 0, hole: bool = false }
 /// Lets the power fail somewhere in the next life, unless it is the last one.
 fn cloud(mut tape: std.Tape, life: u64) needs { std.sim.Disk } { let _ = try std.sim.Disk.run(.Cut { at: if life == 4 { 0 } else { 1 + tape.pick(60) }, before: tape.pick(2) == 0 }) }
 /// After a life. `save_up` only answers if the parents know exactly what the children know.
 fn Weather.look(mut w: Weather, mut tape: std.Tape, life: u64, cents: Option<u64>) needs { std.sim.Disk, std.test.Asserts } {
-    if cents is .Some(n) { assert n >= w.best + 15 && n <= 15 * (life + 1); w.best = n } else { w.failed += 1; assert life < 4 }
+    if cents is .Some(n) { assert n >= w.best + 15 && n <= 15 * (life + 1); w.best = n } else { w.failed += 1; assert life < 4 || w.hole }
     let _ = try std.sim.Disk.run(.Cut { at: 0, before: false })
+    let before = provide { std.sys.SimFs } { logs() }
     std.sim.Disk.crash_from(mut tape)
+    if has_hole(before, provide { std.sys.SimFs } { logs() }) { w.hole = true }
+}
+fn logs() -> Vec<(str, Vec<u8>)> needs { std.sys.Fs } {
+    let out: Vec<(str, Vec<u8>)> = []
+    let all: Vec<std.sys.DirEntry> = (try std.sys.Fs.list("family")).ok() ?? []
+    for e in all { if e.name.ends_with(".log") { match move try std.sys.Fs.read("family/${e.name}") { .Ok(b) => out.push((e.name.clone(), move b)), .Err(_) => {} } } }
+    out
+}
+/// The simulated disk may lose a part in the middle of what was not yet safe, and keep what follows.
+/// `kv` refuses such a log untouched, see the tests of `kvasir.persist.files`. So this is the only
+/// reason why the family may have no answer in a life in which the power does not fail.
+fn has_hole(before: Vec<(str, Vec<u8>)>, after: Vec<(str, Vec<u8>)>) -> bool {
+    for (name, old) in before { for (other, now) in after { if name == other {
+        let lost = false
+        for i in 0..std.num.min(old.len(), now.len()) {
+            if old[i] != now[i] { lost = true } else if lost && old[i] != 0 { return true }
+        }
+    } } }
+    false
 }
 @timeout(ms: 120000)
 test "the power fails in the middle, and the parents still know everything" {

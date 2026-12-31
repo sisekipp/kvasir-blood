@@ -2,7 +2,7 @@
 
 ## Context
 
-See `proposal.md` for the motivation. Since `ask-pattern`, a running actor can have deadlines: the time limits of its questions. They are in a heap that belongs to the actor, and only the earliest one has an entry in the scheduler ([decision 4 there](../archive/2026-12-29-ask-pattern/design.md#4-one-deadline-per-actor-not-per-question)). Timers are deadlines of the same kind.
+See `proposal.md` for the motivation. Since `ask-pattern`, a running actor can have deadlines: the time limits of its questions. They are in a heap that belongs to the actor, and only the earliest one has an entry in the scheduler ([decision 4 there](../2026-12-29-ask-pattern/design.md#4-one-deadline-per-actor-not-per-question)). Timers are deadlines of the same kind.
 
 Checked against **Blood 0.0.26** on Linux x86-64, first with a prototype and then with the finished code. The Blood documentation it relies on: [effects](https://github.com/anomalyco/blood/blob/HEAD/docs/guide/effects.md), [testing](https://github.com/anomalyco/blood/blob/HEAD/docs/guide/testing.md) and [`verify`](https://github.com/anomalyco/blood/tree/HEAD/pkg/verify).
 

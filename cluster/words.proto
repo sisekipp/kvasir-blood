@@ -131,4 +131,10 @@ message Parcel {
   bytes body = 3;
   // Only for a question: how long the asker still waits, in nanoseconds.
   uint64 within = 4;
+  // More messages for actors of the same slot, which came after this one. Never with a question.
+  repeated Piece more = 5;
+}
+message Piece {
+  string to = 1;
+  bytes body = 2;
 }

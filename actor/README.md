@@ -149,6 +149,13 @@ from one actor to another, use a [stream](../stream/README.md): then the receive
 Messages from one actor to another arrive in the order in which they were sent. Between different senders there is no order.
 If a message is `linear`, for example because it owns a connection, the compiler refuses a program that ignores the answer.
 
+An actor can ask with `c.has_more()` whether more messages wait for it. So it can do expensive work once for many of them, for example
+write to a disk, and still at once if nothing else waits:
+
+```rust
+            if c.has_more() { a.more += 1 } else { a.sums.push(a.sum); a.sum = 0 }
+```
+
 ## Asking
 
 `tell` says something, `ask` wants to know something. The question carries a `Reply`, the right to answer it, and has a time

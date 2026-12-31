@@ -7,11 +7,44 @@ test "a parcel for another node has the same bytes as Protobuf makes" {
         let within = if t.pick(4) == 0 { 0 } else { t.pick_any() >> t.pick(64) }
         let to = t.utf8(300)
         let body = t.bytes(300)
-        let p = Parcel { to, body, term, within }
+        let more: Vec<Piece> = []
+        for _ in 0..t.pick(4) { more.push(Piece { to: t.utf8(200), body: t.bytes(200) }) }
+        let p = Parcel { to, body, term, within, more }
         let out = std.bytes.Bytes.new()
         kvasir.remote.Wire.write(p, mut out)
         let b = out.into_vec()
         let r: Option<Parcel> = kvasir.remote.Wire.read(b.view_of())
         b == p.encode() && r == .Some(p)
     }
+}
+
+/// Reads a parcel like a place does.
+fn fields_of(b: [u8]) -> Option<Parcel> {
+    let p = Parcel {}
+    let at: u64 = 0
+    while at < b.len {
+        let f = field_at(b, at, b.len)?
+        match f.n {
+            1 => p.to = text_of(b[f.from..f.end]), 2 => p.term = f.value, 3 => p.body = b[f.from..f.end].to_vec(), 4 => p.within = f.value
+            5 => {
+                let (x, i) = (Piece {}, f.from)
+                while i < f.end { let g = field_at(b, i, f.end)?; if g.n == 1 { x.to = text_of(b[g.from..g.end]) }; if g.n == 2 { x.body = b[g.from..g.end].to_vec() }; i = g.next }
+                p.more.push(move x)
+            }
+            _ => {}
+        }
+        at = f.next
+    }
+    .Some(move p)
+}
+test "a parcel is read where it lies, and says the same as Protobuf" {
+    verify.property(.{ name: "fields", trials: 1000 }) { mut t =>
+        let more: Vec<Piece> = []
+        for _ in 0..t.pick(4) { more.push(Piece { to: t.utf8(200), body: t.bytes(200) }) }
+        let p = Parcel { to: t.utf8(200), body: t.bytes(200), term: t.pick_any() >> t.pick(64), within: t.pick_any() >> t.pick(64), more }
+        let b = p.encode()
+        fields_of(b.view_of()) == .Some(p)
+    }
+    // Whatever is in it, nobody reads behind the end.
+    verify.property(.{ name: "bytes", trials: 5000 }) { mut t => { let b = t.bytes(60); let _ = fields_of(b.view_of()); true } }
 }

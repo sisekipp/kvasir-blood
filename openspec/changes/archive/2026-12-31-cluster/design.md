@@ -2,7 +2,7 @@
 
 ## Context
 
-See `proposal.md` for the motivation. What exists: [links](../../../remote/README.md) between two programs, [stored actors](../../../persist/README.md), and [reliable delivery](../../../delivery/README.md), which keeps a message until its receiver lives again. This change decides where an actor lives.
+See `proposal.md` for the motivation. What exists: [links](../../../../remote/README.md) between two programs, [stored actors](../../../../persist/README.md), and [reliable delivery](../../../../delivery/README.md), which keeps a message until its receiver lives again. This change decides where an actor lives.
 
 Checked against **Blood 0.0.26** on Linux x86-64, with two `verify` models, a prototype for the way of a message, and measurements in PostgreSQL 16. It will be built with **0.0.28**, because the library for Raft needs that. The Blood documentation this relies on: [concurrency](https://github.com/anomalyco/blood/blob/HEAD/docs/guide/concurrency.md), [effects](https://github.com/anomalyco/blood/blob/HEAD/docs/guide/effects.md), [packages](https://github.com/anomalyco/blood/blob/HEAD/docs/guide/packages.md), [testing](https://github.com/anomalyco/blood/blob/HEAD/docs/guide/testing.md) and [`verify`](https://github.com/anomalyco/blood/tree/HEAD/pkg/verify).
 
@@ -143,7 +143,7 @@ After a crash, others work after about 17 seconds, and after 20 if it was the le
 
 **Without a majority** all actors of the cluster stop 10 seconds after the last renewal. In a network that has fallen apart, only the smaller part stops. Whoever has to survive longer outages chooses a longer lease, and waits longer after a crash. A node that has lost its lease joins again as a new run, without a restart of the program. **If PostgreSQL is away**, the cluster stays as it is. Only actors that store have to wait.
 
-**What remains:** a program that stands still for longer than its lease, for example a virtual machine that is being moved, does not know that when it wakes up. Until its watch rings, its actors can still answer from memory, and one that does not store lives twice for this moment. It cannot store anything. The model shows both. So an answer that has to be right has to wait for the store, as the [guide of persistence](../../../persist/README.md) already says.
+**What remains:** a program that stands still for longer than its lease, for example a virtual machine that is being moved, does not know that when it wakes up. Until its watch rings, its actors can still answer from memory, and one that does not store lives twice for this moment. It cannot store anything. The model shows both. So an answer that has to be right has to wait for the store, as the [guide of persistence](../../../../persist/README.md) already says.
 
 *Found by the model:* a program that crashes and starts again at once was taken for the owner of its old slots, because the name was the same. Nobody would ever have opened them. So an owner is a name with the mark of its start, and joining gives the old slots back.
 
@@ -294,7 +294,7 @@ A restart by supervision does not touch the membership. What a node owns lies in
 
 ### 13. What came out
 
-Everything is built as planned, apart from what stands here. The [guide](../../../cluster/README.md) describes how it is used.
+Everything is built as planned, apart from what stands here. The [guide](../../../../cluster/README.md) describes how it is used.
 
 **What came to light while it was built:**
 

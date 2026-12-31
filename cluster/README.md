@@ -1,6 +1,6 @@
 # kvasir.cluster
 
-Several programs that work as one, also on different machines. This is the guide. The [design](../openspec/changes/cluster/design.md)
+Several programs that work as one, also on different machines. This is the guide. The [design](../openspec/changes/archive/2026-12-31-cluster/design.md)
 explains why it is built this way. You should know [actors](../actor/README.md) and [messages between programs](../remote/README.md#messages) first.
 
 [What holds](#what-holds) · [Try it](#try-it) · [Add it](#add-it) · [Messages](#messages) · [Joining](#joining) · [Starting actors](#starting-actors) ·
@@ -349,7 +349,7 @@ On one machine with 4 virtual Xeon cores at 2.1 GHz, with programs that share th
 | | |
 | --- | --- |
 | Messages by name in one program, 4 workers | 7.4 million per second. With a `Ref` it is 17 to 21 million |
-| Messages to another program, 2 workers each | 0.9 to 1.0 million per second |
+| Messages to another program, 2 workers each | 2.3 to 3.0 million per second if many are on their way. They travel together then, and one that is alone leaves at once |
 | A question to another program | 0.1 ms |
 | Starting an actor with its first message | 1.4 µs |
 | Three voters agree on something, and an actor begins with it | 0.7 ms, and 5.3 ms at worst |
@@ -359,7 +359,8 @@ On one machine with 4 virtual Xeon cores at 2.1 GHz, with programs that share th
 | Memory | About 120 bytes for each actor in addition to its own, and half a megabyte for each other program |
 
 [`cluster_bench`](../cluster_bench/main.blood) is the program, and `checks/pace.py` runs it. If two actors in one program exchange very many messages, let one send the other its `Ref`. That is faster, but holds only until
-the actor ends.
+the actor ends. Why messages to other programs
+travel together is in the [design](../openspec/changes/cluster-parcels/design.md).
 
 ## Settings
 

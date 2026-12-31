@@ -93,7 +93,7 @@ blood run kvasir.examples.account.main
 | **Boðn** | | |
 | [`remoting`](openspec/changes/archive/2026-12-30-remoting/proposal.md) | [Tell, ask and watch actors in another program](remote/README.md) or on another machine | Works |
 | [`reliable-delivery`](openspec/changes/archive/2026-12-30-reliable-delivery/proposal.md) | [Messages that are kept until they are processed or stored](delivery/README.md) | Works |
-| [`cluster`](openspec/changes/cluster/proposal.md) | [Several machines share the actors](cluster/README.md), and take over for each other | Works |
+| [`cluster`](openspec/changes/archive/2026-12-31-cluster/proposal.md) | [Several machines share the actors](cluster/README.md), and take over for each other | Works |
 
 ## How fast
 
@@ -129,8 +129,8 @@ thousand questions at the same time, 0.5 million per second are answered. A sing
 **Reliable delivery.** Its messages travel in parcels, so 6.6 million per second go from 16 senders through a link, and 11 million from one actor
 to another one in the same program. If both sides store in files, a pair manages 150,000 per second, and a hundred pairs 400,000.
 
-**In a cluster.** A message by name costs about three times as much as one with an address: 7.4 million per second in one program, and up to one
-million to another one. Starting an actor with its first message takes 1.4 µs. If a program joins and takes half of 1,000 actors, no question waits
+**In a cluster.** A message by name costs about three times as much as one with an address: 7.4 million per second in one program, and 2.3 to 3
+million to another one, if many are on their way. Starting an actor with its first message takes 1.4 µs. If a program joins and takes half of 1,000 actors, no question waits
 longer than 37 ms. After a crash it takes about 17 seconds until others go on, and you can choose that.
 
 The designs of [the core](openspec/changes/archive/2026-12-29-actor-core/design.md), of
@@ -142,7 +142,7 @@ The designs of [the core](openspec/changes/archive/2026-12-29-actor-core/design.
 [views](openspec/changes/archive/2026-12-30-projections/design.md#9-performance), of
 [remoting](openspec/changes/archive/2026-12-30-remoting/design.md#13-what-came-out), of
 [reliable delivery](openspec/changes/archive/2026-12-30-reliable-delivery/design.md#11-what-came-out) and of the
-[cluster](openspec/changes/cluster/design.md#13-what-came-out) have all numbers. [`bench`](bench/main.blood),
+[cluster](openspec/changes/archive/2026-12-31-cluster/design.md#13-what-came-out) have all numbers. [`bench`](bench/main.blood),
 [`persist_bench`](persist_bench/main.blood), [`remote_bench`](remote_bench/main.blood), [`delivery_bench`](delivery_bench/main.blood) and
 [`cluster_bench`](cluster_bench/main.blood) are the programs.
 
