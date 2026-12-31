@@ -1,0 +1,108 @@
+/// The real Kvasir for the scenes of the website, as WebAssembly. The page draws, and asks here what
+/// happens. Everything runs in a `Rehearsal`: one step at a time, and time only passes when the page
+/// says so. Each `open` returns a handle, or 0.
+namespace kvasir.site.live
+
+fn held<T: std.Storable + ?Discard>(move got: Result<u64, T>, close: (move T) -> ()) -> u64 { match move got { .Ok(h) => h, .Err(x) => { close(move x); 0 } } }
+
+@export("live_root")
+pub fn root() -> u32 { 28 }
+
+@export("live_bank_open")
+pub fn bank_open(balance: u32) -> u64 { held(std.hot.try_box_new(BankStage.new(balance.to_u64())), { move s => s.close() }) }
+@export("live_bank_close")
+pub fn bank_close(h: u64) { if move std.hot.try_box_into_inner<BankStage>(h) is .Some(s) { s.close() } }
+/// Deposits, or takes out if `out` is 1. 0 if the mailbox was full.
+@export("live_bank_tell")
+pub fn bank_tell(h: u64, out: u32, n: u32) -> u32 { std.hot.with_box<BankStage, u32>(h, { s => if s.tell(if out == 1 { Order.Withdraw(n.to_u64()) } else { Order.Deposit(n.to_u64()) }) { 1 } else { 0 } }) }
+@export("live_bank_turn")
+pub fn bank_turn(h: u64) -> u32 { std.hot.with_box<BankStage, u32>(h, { s => if s.turn() { 1 } else { 0 } }) }
+@export("live_bank_wake")
+pub fn bank_wake(h: u64) { std.hot.with_box<BankStage, ()>(h, { s => s.wake() }) }
+@export("live_bank_balance")
+pub fn bank_balance(h: u64) -> u32 { std.hot.with_box<BankStage, u32>(h, { s => s.till().account.balance.to_u32() }) }
+/// How much was missing, if it is broken, otherwise 0.
+@export("live_bank_missing")
+pub fn bank_missing(h: u64) -> u32 { std.hot.with_box<BankStage, u32>(h, { s => if s.till().broken is .Some(why) { why.missing.to_u32() } else { 0 } }) }
+@export("live_bank_waiting")
+pub fn bank_waiting(h: u64) -> u32 { std.hot.with_box<BankStage, u32>(h, { s => s.waiting().to_u32() }) }
+
+@export("live_desk_open")
+pub fn desk_open(mute: u32) -> u64 { held(std.hot.try_box_new(DeskStage.new(mute)), { move s => s.close() }) }
+@export("live_desk_close")
+pub fn desk_close(h: u64) { if move std.hot.try_box_into_inner<DeskStage>(h) is .Some(s) { s.close() } }
+@export("live_desk_turn")
+pub fn desk_turn(h: u64, who: u32) -> u32 { std.hot.with_box<DeskStage, u32>(h, { s => if s.turn(who.to_u64()) { 1 } else { 0 } }) }
+@export("live_desk_late")
+pub fn desk_late(h: u64) { std.hot.with_box<DeskStage, ()>(h, { s => s.late() }) }
+@export("live_desk_told")
+pub fn desk_told(h: u64, i: u32) -> u32 { std.hot.with_box<DeskStage, u32>(h, { s => s.told(i.to_u64()).to_u32() }) }
+
+@export("live_session_open")
+pub fn session_open() -> u64 { held(std.hot.try_box_new(SessionStage.new()), { move s => s.close() }) }
+@export("live_session_close")
+pub fn session_close(h: u64) { if move std.hot.try_box_into_inner<SessionStage>(h) is .Some(s) { s.close() } }
+@export("live_session_say")
+pub fn session_say(h: u64) -> u32 { std.hot.with_box<SessionStage, u32>(h, { s => if s.say() { 1 } else { 0 } }) }
+@export("live_session_pass")
+pub fn session_pass(h: u64, ms: u32) -> u32 { std.hot.with_box<SessionStage, u32>(h, { s => if s.pass(ms) { 1 } else { 0 } }) }
+
+@export("live_flow_open")
+pub fn flow_open(every: u32) -> u64 { held(std.hot.try_box_new(FlowStage.new(every.to_u64())), { move s => s.close() }) }
+@export("live_flow_close")
+pub fn flow_close(h: u64) { if move std.hot.try_box_into_inner<FlowStage>(h) is .Some(s) { s.close() } }
+@export("live_flow_pace")
+pub fn flow_pace(h: u64, every: u32) { std.hot.with_box<FlowStage, ()>(h, { s => s.pace(every.to_u64()) }) }
+@export("live_flow_pass")
+pub fn flow_pass(h: u64, ms: u32) { std.hot.with_box<FlowStage, ()>(h, { s => s.pass(ms) }) }
+@export("live_flow_count")
+pub fn flow_count(h: u64, who: u32) -> u32 { std.hot.with_box<FlowStage, u32>(h, { s => s.count(who.to_u64()).to_u32() }) }
+
+@export("live_piggy_open")
+pub fn piggy_open() -> u64 { held(std.hot.try_box_new(PiggyStage.start(kvasir.persist.Shelf.new(), 0)), { move s => s.close() }) }
+@export("live_piggy_close")
+pub fn piggy_close(h: u64) { if move std.hot.try_box_into_inner<PiggyStage>(h) is .Some(s) { s.close() } }
+@export("live_piggy_pay")
+pub fn piggy_pay(h: u64) -> u32 { std.hot.with_box<PiggyStage, u32>(h, { s => if s.pay() { 1 } else { 0 } }) }
+@export("live_piggy_step")
+pub fn piggy_step(h: u64) -> u32 { std.hot.with_box_mut<PiggyStage, u32>(h, { mut s => s.step() }) }
+/// The program is killed, and another one starts with what was stored. Returns the new handle.
+@export("live_piggy_kill")
+pub fn piggy_kill(h: u64) -> u64 {
+    let .Some(s) = move std.hot.try_box_into_inner<PiggyStage>(h) else { return 0 }
+    let shelf = s.shelf()
+    let confirmed = s.confirmed
+    s.close()
+    held(std.hot.try_box_new(PiggyStage.start(shelf, confirmed)), { move s => s.close() })
+}
+/// 0: what the piggy bank believes, 1: what is stored, 2: what was confirmed.
+@export("live_piggy_look")
+pub fn piggy_look(h: u64, what: u32) -> u32 { std.hot.with_box<PiggyStage, u32>(h, { s => (match what { 0 => s.cents(), 1 => s.stored(), _ => s.confirmed }).to_u32() }) }
+
+@export("live_orders_open")
+pub fn orders_open(many: u32, careful: u32) -> u64 { std.hot.box_new<Atlas>(explore(Tellers { many: many.to_u64(), careful: careful == 1 })) }
+@export("live_orders_close")
+pub fn orders_close(h: u64) { let _ = std.hot.try_box_drop<Atlas>(h) }
+/// Everything as JSON, as much as fits. Returns the whole length.
+@export("live_orders_tell")
+pub fn orders_tell(h: u64, mut out: [u8]) -> u32 {
+    let text = std.hot.with_box<Atlas, str>(h, { a => a.to_json() })
+    let _ = std.slice.copy_bytes(mut out, std.bytes.of_str(text))
+    text.len().to_u32()
+}
+
+fn Atlas.to_json(a: Atlas) -> str {
+    let spots: Vec<str> = []
+    for s in a.spots { spots.push("[${s.deep},${s.orders},${s.end}]") }
+    let steps: Vec<str> = []
+    for s in a.steps { steps.push("[${s.0},${s.1}]") }
+    let way: Vec<str> = []
+    for w in a.way { way.push("$w") }
+    let course: Vec<str> = []
+    for c in a.course { course.push(std.json.encode<str>(c)) }
+    let all = ["\"spots\":[", std.text.join(spots, ","), "],\"steps\":[", std.text.join(steps, ","), "],\"way\":[", std.text.join(way, ","), "],\"course\":[", std.text.join(course, ","), "],\"proved\":${a.proved},\"situations\":${a.situations}"]
+    let text = "{"
+    for x in all { text.push(x) }
+    text.push("}")
+    text
+}

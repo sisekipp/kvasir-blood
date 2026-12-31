@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{title}} · Kvasir</title>
+<meta name="description" content="{{about}}">
+<link rel="icon" href="{{up}}mark.svg" type="image/svg+xml">
+<link rel="stylesheet" href="{{up}}base.css">
+<link rel="stylesheet" href="{{up}}docs.css">
+<script type="module" src="{{up}}docs.js"></script>
+</head>
+<body data-up="{{up}}">
+<a class="skip" href="#main">Skip to the content</a>
+<header class="top">
+  <a class="home" href="{{up}}" aria-label="Kvasir, start page"><img src="{{up}}mark.svg" alt="" width="22" height="39"><span>Kvasir</span></a>
+  <search><input type="search" placeholder="Search the docs" aria-label="Search the docs" autocomplete="off" aria-controls="found"><ul id="found" hidden></ul></search>
+  <nav aria-label="Main"><a href="{{up}}docs/" aria-current="true">Docs</a> <a href="https://github.com/sisekipp/kvasir-blood">GitHub</a></nav>
+</header>
+<div class="frame">
+  <details class="side" open><summary>All pages</summary><nav aria-label="All pages">{{sidebar}}</nav></details>
+  <main id="main">
+    <h1>{{title}}</h1>
+    {{body}}
+    <nav class="on" aria-label="Neighbouring pages">{{neighbours}}</nav>
+    <p class="source"><a href="{{source}}">This page on GitHub</a></p>
+  </main>
+  <nav class="parts" aria-label="On this page">{{parts}}</nav>
+</div>
+</body>
+</html>

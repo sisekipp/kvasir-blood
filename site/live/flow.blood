@@ -1,0 +1,114 @@
+/// A stream through three actors, with Kvasir's own `Outlet` and `Inlet`. The last one takes an
+/// element whenever its timer rings, and nobody tells the others to slow down but the stream.
+namespace kvasir.site.live
+
+@derive(Copy, Eq, Hash, Show) struct Item { n: u64 }
+@derive(Eq, Hash, Show) enum Wave { Want(kvasir.stream.Pull<Item>), Items(kvasir.stream.Batch<Item>), Pace(u64) }
+impl kvasir.actor.Protocol<Wave> for Wave { fn wrap(move m: Self) -> Wave { m } }
+impl kvasir.stream.Element<Wave> for Item {
+    fn pull(move p: kvasir.stream.Pull<Item>) -> Wave { Wave.Want(move p) }
+    fn batch(move b: kvasir.stream.Batch<Item>) -> Wave { Wave.Items(move b) }
+}
+
+const OUT: u64 = 1
+const IN: u64 = 2
+const BEAT: u64 = 3
+/// How often the first one reads, in milliseconds.
+const READS: u64 = 120
+
+@derive(Eq, Hash, Show)
+enum Part {
+    Reader { next: u64, out: kvasir.stream.Outlet<Item> },
+    Middle { done: u64, from: kvasir.stream.Inlet<Item>, out: kvasir.stream.Outlet<Item> },
+    Last { done: u64, from: kvasir.stream.Inlet<Item>, every: u64 },
+    Away,
+}
+
+fn flow(mut a: Part, move e: kvasir.actor.Event<Wave, u64>, c: kvasir.actor.Context<Part, Wave, u64>) -> bool needs { std.sys.Clock } {
+    let me: Part = .Away
+    std.mem.swap(mut a, mut me)
+    let ok = true
+    match move me {
+        .Reader { next, out } => {
+            let n = next
+            let o = move out
+            match move e {
+                .Started => ok = c.set_ticks(BEAT, std.time.millis(READS.to_i64())).is_ok()
+                .Message(.Want(p)) => o.pulled(move p)
+                .WatchedEnded { id } => o.gone(id)
+                .Timer { key } => if key == BEAT && o.room() > 0 { let _ = o.push(Item { n }); n += 1 }
+                _ => {}
+            }
+            ok = o.flow(c).is_ok() && ok
+            a = .Reader { next: n, out: move o }
+        }
+        .Middle { done, from, out } => {
+            let n = done
+            let i = move from
+            let o = move out
+            match move e {
+                .Message(.Items(b)) => { let _ = i.arrived(move b) }
+                .Message(.Want(p)) => o.pulled(move p)
+                .WatchedEnded { id } => { i.gone(id); o.gone(id) }
+                _ => {}
+            }
+            // Only as long as the next one has room.
+            while o.room() > 0 {
+                let .Some(x) = i.next() else { break }
+                let _ = o.push(x)
+                n += 1
+            }
+            ok = i.flow(c).is_ok() && o.flow(c).is_ok()
+            a = .Middle { done: n, from: move i, out: move o }
+        }
+        .Last { done, from, every } => {
+            let n = done
+            let i = move from
+            let pace = every
+            match move e {
+                .Started => ok = c.set_timer(BEAT, std.time.millis(pace.to_i64())).is_ok()
+                .Message(.Items(b)) => { let _ = i.arrived(move b) }
+                .Message(.Pace(ms)) => { pace = ms; ok = c.set_timer(BEAT, std.time.millis(pace.to_i64())).is_ok() }
+                .WatchedEnded { id } => i.gone(id)
+                .Timer { key } => if key == BEAT {
+                    if i.next() is .Some(_) { n += 1 }
+                    ok = c.set_timer(BEAT, std.time.millis(pace.to_i64())).is_ok()
+                }
+                _ => {}
+            }
+            ok = i.flow(c).is_ok() && ok
+            a = .Last { done: n, from: move i, every: pace }
+        }
+        .Away => {}
+    }
+    ok
+}
+
+struct Parts {}
+impl kvasir.actor.App<Part, Wave, u64> for Parts {
+    fn handle(_app: Self, now: u64, mut a: Part, move e: kvasir.actor.Event<Wave, u64>, c: kvasir.actor.Context<Part, Wave, u64>) -> Result<kvasir.actor.Next, u64> {
+        if provide { kvasir.actor.RehearsalClock(now) } { flow(mut a, move e, c) } { .Ok(.Continue) } else { .Err(1) }
+    }
+    fn renew(_app: Self, move a: Part) -> Part { move a }
+    fn finish(_app: Self, move _a: Part, _x: kvasir.actor.Exit<u64>) -> Result<(), u64> { .Ok(()) }
+    fn discard(_app: Self, move _m: Wave) {}
+}
+
+linear struct FlowStage { r: kvasir.actor.Rehearsal<Parts, Part, Wave, u64>, last: kvasir.actor.Ref<Wave> }
+fn FlowStage.new(every: u64) -> FlowStage {
+    let r = kvasir.actor.Rehearsal.open<Parts, Part, Wave, u64>(Parts {}, .{ max_actors: 4, mailbox: 16 })
+    let first: kvasir.actor.Ref<kvasir.stream.Pull<Item>> = r.start(Part.Reader { next: 0, out: kvasir.stream.Outlet.new(OUT, 1) })
+    let middle: kvasir.actor.Ref<kvasir.stream.Pull<Item>> = r.start(Part.Middle { done: 0, from: kvasir.stream.Inlet.new(IN, first, 4), out: kvasir.stream.Outlet.new(OUT, 1) })
+    let last: kvasir.actor.Ref<Wave> = r.start(Part.Last { done: 0, from: kvasir.stream.Inlet.new(IN, middle, 4), every })
+    r.settle()
+    FlowStage { r, last }
+}
+fn FlowStage.close(move s: FlowStage) { let FlowStage { r, .. } = move s; r.close() }
+fn FlowStage.pace(s: FlowStage, every: u64) { let _ = s.r.me().tell(s.last, Wave.Pace(every)) }
+fn FlowStage.pass(s: FlowStage, ms: u32) { s.r.advance(std.time.millis(ms.to_i64())) }
+/// How many elements the actor `who` has passed on or taken so far.
+fn FlowStage.count(s: FlowStage, who: u64) -> u64 {
+    let all = s.r.picture().states()
+    if who >= all.len() { return 0 }
+    match all[who] { .Reader { next, .. } => next, .Middle { done, .. } => done, .Last { done, .. } => done, .Away => 0 }
+}

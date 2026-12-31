@@ -1,0 +1,49 @@
+/// The session of `examples/session.blood`: every message sets its timer again, and when nobody has
+/// said anything for five seconds, it closes.
+namespace kvasir.site.live
+
+@derive(Copy, Eq, Hash, Show) struct Say {}
+impl kvasir.actor.Protocol<Say> for Say { fn wrap(move m: Self) -> Say { m } }
+@derive(Copy, Eq, Hash, Show) struct Session { lines: u64 }
+
+const IDLE: u64 = 1
+const PATIENCE: i64 = 5000
+
+struct Sessions {}
+impl kvasir.actor.App<Session, Say, u64> for Sessions {
+    fn handle(_app: Self, now: u64, mut s: Session, move e: kvasir.actor.Event<Say, u64>, c: kvasir.actor.Context<Session, Say, u64>) -> Result<kvasir.actor.Next, u64> {
+        match e {
+            .Started | .Message(_) => {
+                if e is .Message(_) { s.lines += 1 }
+                // Replaces the old one, so the wait begins again.
+                provide { kvasir.actor.RehearsalClock(now) } { let _ = c.set_timer(IDLE, std.time.millis(PATIENCE)) }
+                .Ok(.Continue)
+            }
+            .Timer { .. } => .Ok(.Stop)
+            _ => .Ok(.Continue)
+        }
+    }
+    fn renew(_app: Self, move s: Session) -> Session { s }
+    fn finish(_app: Self, move _s: Session, _x: kvasir.actor.Exit<u64>) -> Result<(), u64> { .Ok(()) }
+    fn discard(_app: Self, move _m: Say) {}
+}
+
+linear struct SessionStage { r: kvasir.actor.Rehearsal<Sessions, Session, Say, u64>, at: kvasir.actor.Ref<Say> }
+fn SessionStage.new() -> SessionStage {
+    let r = kvasir.actor.Rehearsal.open<Sessions, Session, Say, u64>(Sessions {}, .{ max_actors: 2, mailbox: 8 })
+    let at: kvasir.actor.Ref<Say> = r.start(Session { lines: 0 })
+    r.settle()
+    SessionStage { r, at }
+}
+fn SessionStage.close(move s: SessionStage) { let SessionStage { r, .. } = move s; r.close() }
+/// False if it has closed.
+fn SessionStage.say(s: SessionStage) -> bool {
+    let ok = s.r.me().tell(s.at, Say {}).is_ok()
+    s.r.settle()
+    ok
+}
+/// Lets `ms` pass. False if it has closed.
+fn SessionStage.pass(s: SessionStage, ms: u32) -> bool {
+    s.r.advance(std.time.millis(ms.to_i64()))
+    s.r.picture().of(s.at.id()) is .Some(_)
+}

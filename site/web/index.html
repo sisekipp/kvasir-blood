@@ -1,0 +1,254 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kvasir. Actors for the Blood language</title>
+<meta name="description" content="An actor toolkit for Blood: supervision, streams, persistence, remoting and a cluster. Try it here, it runs in your browser.">
+<meta name="theme-color" content="#0b0b0d">
+<meta property="og:title" content="Kvasir. Actors for the Blood language">
+<meta property="og:description" content="One blood, many vessels. An actor toolkit whose promises are checked in every order.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://sisekipp.github.io/kvasir-blood/">
+<meta property="og:image" content="https://sisekipp.github.io/kvasir-blood/card.png">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="mark.svg" type="image/svg+xml">
+<link rel="preload" href="fonts/anton.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="base.css">
+<link rel="stylesheet" href="home.css">
+<script>document.documentElement.classList.add('js')</script>
+<script type="module" src="home.js"></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to the content</a>
+<header class="top">
+  <a class="home" href="./" aria-label="Kvasir, start page"><img src="mark.svg" alt="" width="22" height="39"><span>Kvasir</span></a>
+  <nav aria-label="Main">
+    <a href="docs/">Docs</a>
+    <a href="kvasir.mp4">Film</a>
+    <a href="https://github.com/sisekipp/kvasir-blood">GitHub</a>
+  </nav>
+</header>
+
+<main id="main">
+<section class="hero">
+  <canvas class="rain" aria-hidden="true"></canvas>
+  <div class="wrap">
+    {{logo}}
+    <h1><mark>Actors</mark> for the Blood language. One blood, <mark>many vessels.</mark></h1>
+    <p>Small programs that own their state and send each other messages. Kvasir runs millions of them, starts them again when they fail, and spreads them over several machines.</p>
+    <p class="go"><a class="button" href="docs/">Read the docs</a> <a class="quiet" href="#race">Or lose some money first</a></p>
+  </div>
+</section>
+
+<section class="scene" id="race" data-scene="race">
+  <div class="wrap">
+    <h2>Two pay in 100 each. <mark>100 is gone.</mark></h2>
+    <p class="lead">Press the buttons quickly. Both accounts get exactly the same payments, at the same moment.</p>
+    <div class="two">
+      <figure data-without>
+        <figcaption><h3>A number that both change</h3><p data-says aria-live="polite">Both read, add 100, and write back.</p></figcaption>
+        <canvas data-stage role="img" aria-label="Anna and Ben both read a number, add 100 and write it back"></canvas>
+      </figure>
+      <figure data-with>
+        <figcaption><h3>An actor</h3><p data-says aria-live="polite">Both send a message. The account adds up.</p></figcaption>
+        <canvas data-stage role="img" aria-label="Anna and Ben send messages to an actor, which handles one after the other"></canvas>
+      </figure>
+    </div>
+    <div class="play">
+      <button data-pay="0">Anna pays 100</button>
+      <button data-pay="1">Ben pays 100</button>
+      <button data-both>Both at once</button>
+      <button class="quiet" data-reset>Start over</button>
+    </div>
+    <p class="note live">The account on the right is an actor in the real Kvasir, compiled from Blood to WebAssembly. It runs in this page, and so do the scenes below.</p>
+  </div>
+</section>
+
+<section class="scene code" id="actor">
+  <div class="wrap">
+    <h2>This is <mark>an actor in Blood.</mark></h2>
+    <div class="listing">
+<pre tabindex="0" aria-label="The account as an actor"><code>{{actor}}</code></pre>
+    <ol>
+      <li><b>Its state.</b> Nobody else can touch it.</li>
+      <li><b>Its messages.</b> The compiler refuses all others.</li>
+      <li><b>What it does with one.</b> Never two at the same time.</li>
+      <li><b>How it can fail.</b> With a type, so that somebody can decide what follows.</li>
+    </ol>
+    </div>
+    <p class="more"><a href="docs/actor/">How to start one, and what else it can do</a></p>
+  </div>
+</section>
+
+<section class="scene split" id="fails" data-scene="fails">
+  <div class="wrap">
+    <div class="words">
+      <h2>Something fails? <mark>It starts again.</mark></h2>
+      <p class="lead">It keeps its state, and its messages have waited. You decide whether it goes on, starts again after a pause, or stops.</p>
+      <p class="says" data-says aria-live="polite"></p>
+      <div class="play"><button data-withdraw>Withdraw 90</button><button data-deposit>Deposit 50</button></div>
+      <p class="more"><a href="docs/actor/#supervision">Supervision</a></p>
+    </div>
+    <canvas data-stage role="img" aria-label="An account breaks into pieces, starts again and goes on with the messages that have waited"></canvas>
+  </div>
+</section>
+
+<section class="scene split turned" id="full" data-scene="full">
+  <div class="wrap">
+    <div class="words">
+      <h2>Too much at once? The sender gets it <mark>back.</mark></h2>
+      <p class="lead">Every mailbox has a limit. A message that does not fit is never lost in silence.</p>
+      <p class="says" data-says aria-live="polite"></p>
+      <div class="play"><button data-send>Send a message</button><button data-work>Let it work</button></div>
+      <p class="more"><a href="docs/actor/#sending">Sending</a></p>
+    </div>
+    <canvas data-stage role="img" aria-label="A sender fills a mailbox with three places. The fourth message comes back"></canvas>
+  </div>
+</section>
+
+<section class="scene split" id="asks" data-scene="asks">
+  <div class="wrap">
+    <div class="words">
+      <h2>Every question has <mark>an outcome.</mark></h2>
+      <p class="lead">The answer, or that there was none in time. Exactly one of the two, and exactly once.</p>
+      <p class="says" data-says aria-live="polite"></p>
+      <div class="play">
+        <button data-ask>Ask all three</button>
+        <span class="group" role="group" aria-label="Who stays silent"><button data-mute aria-pressed="false">Silence 1</button><button data-mute aria-pressed="false">Silence 2</button><button data-mute aria-pressed="true">Silence 3</button></span>
+      </div>
+      <p class="more"><a href="docs/actor/#asking">Asking</a></p>
+    </div>
+    <canvas data-stage role="img" aria-label="A desk asks three suppliers. Each question ends with an answer or with none in time"></canvas>
+  </div>
+</section>
+
+<section class="scene split turned" id="timer" data-scene="timer">
+  <div class="wrap">
+    <div class="words">
+      <h2>An actor can <mark>wake itself up.</mark></h2>
+      <p class="lead">Once or regularly. A session that hears nothing for a while closes by itself.</p>
+      <p class="says" data-says aria-live="polite"></p>
+      <div class="play"><button data-say>Say something</button></div>
+      <p class="more"><a href="docs/actor/#timers">Timers</a></p>
+    </div>
+    <canvas data-stage role="img" aria-label="A clock runs down around an actor and starts again with every message"></canvas>
+  </div>
+</section>
+
+<section class="scene" id="stream" data-scene="stream">
+  <div class="wrap">
+    <h2>A stream takes the pace <mark>of the slower one.</mark></h2>
+    <p class="says" data-says aria-live="polite"></p>
+    <canvas data-stage role="img" aria-label="Drops flow through three actors. If the last one is slow, all of them are"></canvas>
+    <div class="play">
+      <label>The last one manages <output data-much></output><input type="range" data-pace min="1" max="8" step="1" value="8"></label>
+      <button data-pause>Pause</button>
+    </div>
+    <p class="more"><a href="docs/stream/">Streams</a> At full speed, 130 million elements per second go through such a chain with one worker.</p>
+  </div>
+</section>
+
+<section class="scene" id="every" data-scene="every">
+  <div class="wrap">
+    <h2>Test your own actors <mark>in every order.</mark></h2>
+    <p class="lead">Tellers pay 100 each into one account. Each dot is a situation, each line is something that can happen next. Kvasir plays all of it and shows a shortest way to the mistake.</p>
+    <div class="play">
+      <span class="group" role="group" aria-label="What the tellers do"><button data-careful="0" aria-pressed="true">They read, add and write back</button><button data-careful="1" aria-pressed="false">The account adds up</button></span>
+      <span class="group" role="group" aria-label="How many tellers"><button data-many="2" aria-pressed="true">2 tellers</button><button data-many="3" aria-pressed="false">3 tellers</button></span>
+    </div>
+    <p class="says" data-says aria-live="polite"></p>
+    <canvas data-stage role="img" aria-label="A graph of all situations that are possible, with the way to a lost payment in red"></canvas>
+    <ol class="course" data-course aria-label="A shortest way to the mistake"></ol>
+    <p class="more"><a href="docs/actor/#every-order">Your own scenes, in a test</a> Kvasir's protocols are explored in the same way, up to 819,592 states of a single model.</p>
+  </div>
+</section>
+
+<section class="scene split" id="piggy" data-scene="piggy">
+  <div class="wrap">
+    <div class="words">
+      <h2>What was confirmed <mark>is there.</mark></h2>
+      <p class="lead">An answer goes out when everything before it is safe on the disk. So pull the plug whenever you like.</p>
+      <p class="says" data-says aria-live="polite"></p>
+      <div class="play"><button data-pay>Pay in 5</button><button data-kill>Pull the plug</button></div>
+      <p class="more"><a href="docs/persist/">Persistence</a> In files, SQLite, PostgreSQL or a store of your own. Here, the disk is in the memory of this page.</p>
+    </div>
+    <canvas data-stage role="img" aria-label="A piggy bank stores a payment before it confirms it, and remembers it after the program was killed"></canvas>
+  </div>
+</section>
+
+<section class="scene" id="cluster" data-scene="cluster">
+  <div class="wrap">
+    <h2>Several programs <mark>work as one.</mark></h2>
+    <p class="lead">Send a message to account 4711, wherever it lives. If its program is killed, another one goes on with it. They agree among themselves, without a server beside them.</p>
+    <p class="says" data-says aria-live="polite"></p>
+    <canvas data-stage role="img" aria-label="Twelve accounts live in three programs and move to the others if one is killed"></canvas>
+    <div class="play"><button data-node>Kill program 1</button><button data-node>Kill program 2</button><button data-node>Kill program 3</button></div>
+    <p class="more"><a href="docs/cluster/">The cluster</a> This scene is a drawing, because a page cannot start three programs. The real ones are killed, stopped and cut off in the tests.</p>
+  </div>
+</section>
+
+<section class="fast">
+  <div class="wrap">
+    <p class="big">23 million</p>
+    <h2>messages a second.</h2>
+    <p>1,000 pairs of actors, 4 workers, 4 virtual cores at 2.1 GHz.</p>
+  </div>
+</section>
+
+<section class="scene small">
+  <div class="wrap">
+    <h2><span class="red">160 bytes</span> an actor.</h2>
+    <ul class="sizes">
+      <li style="--b:160"><i class="disc"></i><span>Kvasir<b>160</b></span></li>
+      <li style="--b:742"><i class="disc"></i><span>Pekko<b>742</b></span></li>
+      <li style="--b:750"><i class="disc"></i><span>Akka<b>750</b></span></li>
+    </ul>
+    <p class="more">A million idle actors, each with 16 bytes of state. After its first message, a Kvasir actor takes about 300 bytes and one in Pekko 844. <a href="https://github.com/sisekipp/kvasir-blood#how-fast">All measurements, and where Kvasir is slower</a></p>
+  </div>
+</section>
+
+<section class="scene vessels">
+  <div class="wrap">
+    <h2>Three vessels, <mark>all full.</mark></h2>
+    <p class="lead">In Norse mythology, Kvasir's blood is kept in Són, Óðrerir and Boðn. Each of them is a part of the toolkit.</p>
+    <div class="three">
+      <div class="vessel"><h3>Són</h3><ul>
+        <li><a href="docs/actor/">Actors</a>, mailboxes and life cycles</li>
+        <li><a href="docs/actor/#supervision">Supervision</a> and watching</li>
+        <li><a href="docs/actor/#asking">Questions</a> with a time limit</li>
+        <li><a href="docs/actor/#timers">Timers</a></li>
+        <li><a href="docs/actor/#testing">Tests</a> in every order</li></ul></div>
+      <div class="vessel"><h3>Óðrerir</h3><ul>
+        <li><a href="docs/stream/">Streams</a> between actors</li>
+        <li><a href="docs/persist/">State that survives</a> the end of the program</li>
+        <li><a href="docs/persist/#the-events-of-all-actors">Views</a> over all actors</li></ul></div>
+      <div class="vessel"><h3>Boðn</h3><ul>
+        <li><a href="docs/remote/">Actors in other programs</a>, or on other machines</li>
+        <li><a href="docs/delivery/">Reliable delivery</a>, exactly once</li>
+        <li><a href="docs/cluster/">A cluster</a> that takes over by itself</li></ul></div>
+    </div>
+  </div>
+</section>
+
+<section class="scene start">
+  <div class="wrap">
+    <h2>Now you.</h2>
+    <p class="lead">You need <a href="https://github.com/anomalyco/blood">Blood 0.0.28</a>. This runs the account from above:</p>
+<pre tabindex="0"><code>git clone https://github.com/sisekipp/kvasir-blood
+cd kvasir-blood
+blood run kvasir.examples.account.main</code></pre>
+    <p class="go"><a class="button" href="docs/">Read the docs</a> <a class="quiet" href="https://github.com/sisekipp/kvasir-blood">Look at the code</a></p>
+    <p class="note">This is a first version. The core works and is tested thoroughly, but its API may still change, and Blood itself is early pre-alpha.</p>
+  </div>
+</section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <p><a href="kvasir.mp4">The film</a> <a href="docs/">Docs</a> <a href="https://github.com/sisekipp/kvasir-blood">GitHub</a> <a href="https://github.com/sisekipp/kvasir-blood/tree/main/site">How this page works</a></p>
+    <p>The ideas come from <a href="https://github.com/apache/pekko">Apache Pekko</a>. Apache License 2.0.</p>
+  </div>
+</footer>
+</body>
+</html>

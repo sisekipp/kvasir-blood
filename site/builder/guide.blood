@@ -1,0 +1,221 @@
+/// Turns a guide in Markdown into the inside of a page.
+namespace kvasir.site.builder
+
+/// One guide. `path` is where it is in the repository, `at` its folder below `docs/`.
+@derive(Eq, Show) struct Guide { path: str, at: str, title: str, about: str, section: str, order: u64, body: str }
+struct Heading { level: u64, id: str, html: str }
+/// What came out. `links` are those to other guides: the folder, the part, and how it was written.
+struct Page { html: str, headings: Vec<Heading>, links: Vec<(str, str, str)>, files: Vec<str> }
+
+const REPO: str = "https://github.com/sisekipp/kvasir-blood"
+
+fn escape(s: str) -> str { s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;") }
+fn unescape(s: str) -> str { s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&amp;", "&") }
+
+fn find(s: str, what: str, from: u64) -> Option<u64> { try { Option<u64>.Some(s.find_from(what, from)?) } catch { std.NotFound {} => Option<u64>.None } }
+
+/// The part before `what` and the part behind it.
+fn cut(s: str, what: str) -> Option<(str, str)> {
+    let .Some(i) = find(s, what, 0) else { return .None }
+    .Some((s[0..i].clone(), s[i + what.len()..s.len()].clone()))
+}
+
+/// Reads the lines between two `---` at the beginning, such as `title: Actors`.
+fn read_guide(path: str, at: str, text: str) -> Guide fails { std.Malformed, std.Overflow } {
+    let g = Guide { path: path.clone(), at: at.clone(), title: "", about: "", section: "Guide", order: 0, body: text.clone() }
+    if !text.starts_with("---\n") { return g }
+    let .Some((head, body)) = cut(text[4..text.len()], "\n---\n") else { return g }
+    for line in head.lines() {
+        let .Some((key, value)) = cut(line, ":") else { continue }
+        let v = value.trim().clone()
+        if v.len() >= 2 && v.starts_with("\"") && v.ends_with("\"") { v = v[1..v.len() - 1].clone() }
+        match key.trim() {
+            "title" => g.title = v
+            "description" => g.about = v
+            "section" => g.section = v
+            "order" => g.order = std.num.parse_u64(v)?
+            _ => {}
+        }
+    }
+    g.body = body
+    g
+}
+
+/// The guide of a package has its title in the first line, and links to its own parts below. The
+/// page has a list of its parts anyway.
+fn package_guide(path: str, at: str, title: str, order: u64, text: str) -> Guide {
+    let about = ""
+    let body: Vec<str> = []
+    let parts = text.split("\n\n")
+    for i in 0..parts.len() {
+        let p = parts[i].trim().clone()
+        if i == 0 && p.starts_with("# ") { continue }
+        if i < 5 && p.starts_with("[") && p.contains("](#") && p.contains(" · ") { continue }
+        if about.is_empty() && !p.is_empty() { about = first_sentence(p) }
+        body.push(parts[i].clone())
+    }
+    Guide { path: path.clone(), at: at.clone(), title: title.clone(), about, section: "Package guides", order, body: std.text.join(body, "\n\n") }
+}
+fn first_sentence(p: str) -> str {
+    let line = p.replace("\n", " ")
+    if find(line, ". ", 0) is .Some(i) { line[0..i + 1].clone() } else { line }
+}
+
+// ── Code ─────────────────────────────────────────────────────────────────────
+
+/// The class that a piece of code gets, or nothing if it looks like the rest.
+fn class_of(t: syntax.Tone) -> str {
+    match t {
+        .Keyword => "k", .StringLit => "s", .Comment => "c", .Number | .Constant => "n", .Type => "t", .Function => "f"
+        _ => ""
+    }
+}
+
+fn colored(lang: str, code: str) -> str {
+    let lexer = syntax.start(if lang == "rust" { "blood" } else { lang })
+    let out = ""
+    let lines = code.lines()
+    for i in 0..lines.len() {
+        if i > 0 { out.push("\n") }
+        let line = lines[i].clone()
+        let spans: Vec<syntax.Span> = []
+        syntax.lex_line(mut lexer, line, mut spans)
+        let at = 0u64
+        for s in spans {
+            if s.start > at { out.push(escape(line[at..s.start].clone())) }
+            let name = class_of(s.tone)
+            let piece = escape(line[s.start..s.end].clone())
+            if name.is_empty() { out.push(piece) } else { out.push("<i class=${name}>${piece}</i>") }
+            at = s.end
+        }
+        if at < line.len() { out.push(escape(line[at..line.len()].clone())) }
+    }
+    out
+}
+
+fn drawn(lang: str, code: str) -> str {
+    if lang == "mermaid" {
+        let style = mermaid.Style { node_border: color.from_rgba_u32(0xdc1f3aff), node_fill: color.from_rgba_u32(0xf3f1eeff), ..mermaid.Style.light() }
+        let svg = try { mermaid.render_svg_bare(code, style)? } catch { _ => "" }
+        if !svg.is_empty() { return "<div class=\"diagram\">${svg}</div>" }
+    }
+    "<pre tabindex=\"0\"><code>${colored(lang, code)}</code></pre>"
+}
+
+/// Takes the code blocks out and leaves a mark for each, so that nothing else touches them.
+fn take_code(body: str, mut blocks: Vec<str>) -> str {
+    let out: Vec<str> = []
+    let open: Option<(str, u64)> = .None
+    let code: Vec<str> = []
+    for line in body.lines() {
+        let bare = line.trim().clone()
+        if open is .Some(x) {
+            let lang = x.0.clone()
+            let deep = x.1
+            if bare == "```" {
+                out.push("${" ".repeat(deep)}KVASIRCODE${blocks.len()}END")
+                blocks.push(drawn(lang, std.text.join(code, "\n")))
+                code.clear()
+                open = .None
+            } else { code.push(if line.len() >= deep && line[0..deep].trim().is_empty() { line[deep..line.len()].clone() } else { line.clone() }) }
+        } else if bare.starts_with("```") {
+            open = .Some((bare[3..bare.len()].trim().clone(), find(line, "```", 0) ?? 0))
+        } else { out.push(line.clone()) }
+    }
+    std.text.join(out, "\n")
+}
+
+// ── Links ────────────────────────────────────────────────────────────────────
+
+/// Where a link of a guide leads. `up` goes from its page to the start page.
+fn target(g: Guide, all: Vec<Guide>, up: str, href: str, mut page: Page) -> str {
+    if href.starts_with("http:") || href.starts_with("https:") || href.starts_with("mailto:") { return href.clone() }
+    let part = ""
+    let file = href.clone()
+    if cut(href, "#") is .Some(x) { file = x.0.clone(); part = x.1.replace("--", "-") }
+    let hash = if part.is_empty() { "" } else { "#${part}" }
+    if file.is_empty() { page.links.push((g.at.clone(), part.clone(), href.clone())); return hash }
+    let path = std.path.normalize(std.path.join(std.path.parent(g.path) catch { std.NotFound {} => "." }, file))
+    for o in all {
+        if o.path == path {
+            page.links.push((o.at.clone(), part.clone(), href.clone()))
+            return "${up}docs/${if o.at.is_empty() { "" } else { "${o.at}/" }}${hash}"
+        }
+    }
+    page.files.push(path.clone())
+    "${REPO}/blob/main/${path}${hash}"
+}
+
+/// Goes through all places between `before` and `after`, and puts there what `f` says.
+fn exchange(s: str, before: str, after: str, f: (str) -> str) -> str {
+    let out = ""
+    let at = 0u64
+    while find(s, before, at) is .Some(i) {
+        let from = i + before.len()
+        let .Some(to) = find(s, after, from) else { break }
+        out.push(s[at..from])
+        out.push(f(s[from..to].clone()))
+        at = to
+    }
+    out.push(s[at..s.len()])
+    out
+}
+
+const KINDS: [str; 5] = ["Note", "Tip", "Important", "Warning", "Caution"]
+
+fn render(g: Guide, all: Vec<Guide>, up: str) -> Page {
+    let page = Page { html: "", headings: [], links: [], files: [] }
+    let blocks: Vec<str> = []
+    let html = md.to_html_with(take_code(g.body, mut blocks), md.Options { flavor: .Gfm, heading_ids: true })
+    for k in KINDS {
+        let mark = "[!${std.text.ascii_upper_str(k)}]"
+        for between in ["\n", ""] { html = html.replace("<blockquote>${between}<p>${mark}", "<blockquote class=\"${std.text.ascii_lower_str(k)}\"><p class=\"kind\">${k}</p><p>") }
+    }
+    html = exchange(html, "href=\"", "\"", { h => escape(target(g, all, up, unescape(h), mut page)) })
+    html = html.replace("<table>", "<div class=\"table\" tabindex=\"0\"><table>").replace("</table>", "</table></div>")
+    for level in 2..4u64 { html = with_anchors(html, level) }
+    page.headings = headings(html)
+    // The code comes last, so that nothing above changes it.
+    for i in 0..blocks.len() { html = html.replace("<p>KVASIRCODE${i}END</p>", blocks[i]).replace("KVASIRCODE${i}END", blocks[i]) }
+    page.html = html
+    page
+}
+
+/// Every heading is a link to itself.
+fn with_anchors(html: str, level: u64) -> str {
+    exchange(html, "<h${level} id=", "</h${level}>", { h =>
+        match cut(h, ">") {
+            .Some((id, text)) => "${id}><a class=\"self\" href=\"#${id.replace("\"", "")}\">${text}</a>"
+            .None => h.clone()
+        }
+    })
+}
+
+fn headings(html: str) -> Vec<Heading> {
+    let out: Vec<Heading> = []
+    let at = 0u64
+    while find(html, "<h", at) is .Some(i) {
+        at = i + 2
+        if at + 5 > html.len() || html[at + 1..at + 5] != " id=" { continue }
+        let level = html.byte(at).to_u64() - 48
+        let .Some(end) = find(html, "</h${level}>", at) else { continue }
+        let .Some((id, text)) = cut(html[at + 5..end], ">") else { continue }
+        out.push(Heading { level, id: id.replace("\"", ""), html: plain_text(text) })
+        at = end
+    }
+    out
+}
+
+/// The words without the tags, still escaped.
+fn plain_text(html: str) -> str {
+    let out = ""
+    let inside = false
+    let from = 0u64
+    for i in 0..html.len() {
+        let b = html.byte(i)
+        if b == '<' { if !inside { out.push(html[from..i]) }; inside = true }
+        if b == '>' && inside { inside = false; from = i + 1 }
+    }
+    if !inside { out.push(html[from..html.len()]) }
+    out
+}
