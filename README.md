@@ -198,7 +198,8 @@ kept in three vessels, [Són, Boðn and Óðrerir](https://en.wikipedia.org/wiki
 ## Working on it
 
 ```sh
-blood check && blood lint && blood test
+blood check && blood lint
+checks/tests.py                                 # every test, in release mode or on Blood's VM
 checks/kill.py                                  # programs that are killed while they store
 checks/cut.py                                   # two programs whose connection breaks
 checks/deliver.py                               # two programs that both store and are both killed
@@ -219,6 +220,8 @@ openspec list                                   # the changes in progress
 openspec show timers                            # one of them
 openspec validate --all --strict
 ```
+
+[GitHub runs all of this](.github/workflows/tests.yml) for each pull request, except the lints.
 
 With a coding agent, start with `/openspec-explore` or `/openspec-propose`.
 

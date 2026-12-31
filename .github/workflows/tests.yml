@@ -1,0 +1,79 @@
+# Everything that has to hold before a change goes to `main`. The same commands work on your own machine,
+# see "Working on it" in the README.
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A new commit in a pull request ends what still runs for the one before. On `main` every commit is tested.
+concurrency:
+  group: tests-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  OPENSPEC_TELEMETRY: "0"
+
+jobs:
+  tests:
+    name: All tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    services: &postgres
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: only-for-tests
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      KVASIR_POSTGRES: postgres://postgres:only-for-tests@127.0.0.1:5432/postgres?sslmode=disable
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - &blood
+        uses: anomalyco/blood/.github/actions/setup-blood@c3b7430d145ebedb7248e0b92a86780d14c8c211 # v0.0.28
+      - run: blood check
+      - run: python3 checks/tests.py
+
+  programs:
+    name: Programs that are killed
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    services: *postgres
+    env:
+      SERVER: postgres://postgres:only-for-tests@127.0.0.1:5432
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - *blood
+      - name: A database for each of them
+        run: for d in kill deliver town; do psql "$SERVER/postgres" -c "CREATE DATABASE $d"; done
+      - run: KVASIR_POSTGRES="$SERVER/kill?sslmode=disable" python3 checks/kill.py
+      - run: python3 checks/cut.py
+        if: ${{ !cancelled() }}
+      - run: KVASIR_POSTGRES="$SERVER/deliver?sslmode=disable" python3 checks/deliver.py
+        if: ${{ !cancelled() }}
+      - run: KVASIR_POSTGRES="$SERVER/town?sslmode=disable" python3 checks/town.py
+        if: ${{ !cancelled() }}
+
+  guides:
+    name: Guides and refused programs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - *blood
+      - run: python3 checks/docs.py
+      - run: python3 checks/use.py
+        if: ${{ !cancelled() }}
+      - run: checks/run.sh
+        if: ${{ !cancelled() }}
+      - name: OpenSpec
+        run: npx --yes @fission-ai/openspec@2.4.2 validate --all --strict
+        if: ${{ !cancelled() }}
