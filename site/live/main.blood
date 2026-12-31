@@ -8,24 +8,19 @@ fn held<T: std.Storable + ?Discard>(move got: Result<u64, T>, close: (move T) ->
 @export("live_root")
 pub fn root() -> u32 { 28 }
 
-@export("live_bank_open")
-pub fn bank_open(balance: u32) -> u64 { held(std.hot.try_box_new(BankStage.new(balance.to_u64())), { move s => s.close() }) }
-@export("live_bank_close")
-pub fn bank_close(h: u64) { if move std.hot.try_box_into_inner<BankStage>(h) is .Some(s) { s.close() } }
-/// Deposits, or takes out if `out` is 1. 0 if the mailbox was full.
-@export("live_bank_tell")
-pub fn bank_tell(h: u64, out: u32, n: u32) -> u32 { std.hot.with_box<BankStage, u32>(h, { s => if s.tell(if out == 1 { Order.Withdraw(n.to_u64()) } else { Order.Deposit(n.to_u64()) }) { 1 } else { 0 } }) }
-@export("live_bank_turn")
-pub fn bank_turn(h: u64) -> u32 { std.hot.with_box<BankStage, u32>(h, { s => if s.turn() { 1 } else { 0 } }) }
-@export("live_bank_wake")
-pub fn bank_wake(h: u64) { std.hot.with_box<BankStage, ()>(h, { s => s.wake() }) }
-@export("live_bank_balance")
-pub fn bank_balance(h: u64) -> u32 { std.hot.with_box<BankStage, u32>(h, { s => s.till().account.balance.to_u32() }) }
-/// How much was missing, if it is broken, otherwise 0.
-@export("live_bank_missing")
-pub fn bank_missing(h: u64) -> u32 { std.hot.with_box<BankStage, u32>(h, { s => if s.till().broken is .Some(why) { why.missing.to_u32() } else { 0 } }) }
-@export("live_bank_waiting")
-pub fn bank_waiting(h: u64) -> u32 { std.hot.with_box<BankStage, u32>(h, { s => s.waiting().to_u32() }) }
+@export("live_sum_open")
+pub fn sum_open() -> u64 { held(std.hot.try_box_new(SumStage.new()), { move s => s.close() }) }
+@export("live_sum_close")
+pub fn sum_close(h: u64) { if move std.hot.try_box_into_inner<SumStage>(h) is .Some(s) { s.close() } }
+/// 0 if the mailbox was full.
+@export("live_sum_tell")
+pub fn sum_tell(h: u64, kw: u32) -> u32 { std.hot.with_box<SumStage, u32>(h, { s => if s.tell(kw.to_u64()) { 1 } else { 0 } }) }
+@export("live_sum_turn")
+pub fn sum_turn(h: u64) -> u32 { std.hot.with_box<SumStage, u32>(h, { s => if s.turn() { 1 } else { 0 } }) }
+@export("live_sum_kw")
+pub fn sum_kw(h: u64) -> u32 { std.hot.with_box<SumStage, u32>(h, { s => s.kw().to_u32() }) }
+@export("live_sum_waiting")
+pub fn sum_waiting(h: u64) -> u32 { std.hot.with_box<SumStage, u32>(h, { s => s.waiting().to_u32() }) }
 
 @export("live_desk_open")
 pub fn desk_open(mute: u32) -> u64 { held(std.hot.try_box_new(DeskStage.new(mute)), { move s => s.close() }) }
@@ -38,14 +33,33 @@ pub fn desk_late(h: u64) { std.hot.with_box<DeskStage, ()>(h, { s => s.late() })
 @export("live_desk_told")
 pub fn desk_told(h: u64, i: u32) -> u32 { std.hot.with_box<DeskStage, u32>(h, { s => s.told(i.to_u64()).to_u32() }) }
 
-@export("live_session_open")
-pub fn session_open() -> u64 { held(std.hot.try_box_new(SessionStage.new()), { move s => s.close() }) }
-@export("live_session_close")
-pub fn session_close(h: u64) { if move std.hot.try_box_into_inner<SessionStage>(h) is .Some(s) { s.close() } }
-@export("live_session_say")
-pub fn session_say(h: u64) -> u32 { std.hot.with_box<SessionStage, u32>(h, { s => if s.say() { 1 } else { 0 } }) }
-@export("live_session_pass")
-pub fn session_pass(h: u64, ms: u32) -> u32 { std.hot.with_box<SessionStage, u32>(h, { s => if s.pass(ms) { 1 } else { 0 } }) }
+@export("live_link_open")
+pub fn link_open() -> u64 { held(std.hot.try_box_new(LinkStage.new()), { move s => s.close() }) }
+@export("live_link_close")
+pub fn link_close(h: u64) { if move std.hot.try_box_into_inner<LinkStage>(h) is .Some(s) { s.close() } }
+@export("live_link_say")
+pub fn link_say(h: u64) -> u32 { std.hot.with_box<LinkStage, u32>(h, { s => if s.say() { 1 } else { 0 } }) }
+@export("live_link_pass")
+pub fn link_pass(h: u64, ms: u32) -> u32 { std.hot.with_box<LinkStage, u32>(h, { s => if s.pass(ms) { 1 } else { 0 } }) }
+
+@export("live_fleet_open")
+pub fn fleet_open(regions: u32, each: u32) -> u64 { held(std.hot.try_box_new(FleetStage.new(regions.to_u64(), each.to_u64())), { move s => s.close() }) }
+@export("live_fleet_pass")
+pub fn fleet_pass(h: u64, ms: u32) { std.hot.with_box_mut<FleetStage, ()>(h, { mut s => s.pass(ms) }) }
+/// What one battery is told. 0: live, 1: fill up, 2: give, 3: the connection is gone, 4: it is back.
+@export("live_fleet_tell")
+pub fn fleet_tell(h: u64, number: u32, what: u32) { std.hot.with_box<FleetStage, ()>(h, { s => s.tell(number.to_u64(), match what { 0 => Msg.Follow(.Live), 1 => Msg.Follow(.Fill), 2 => Msg.Follow(.Give), 3 => Msg.Online(false), _ => Msg.Online(true) }) }) }
+/// The same for all batteries of a region, by way of the region. 5: the region fails.
+@export("live_fleet_order")
+pub fn fleet_order(h: u64, area: u32, what: u32) { std.hot.with_box<FleetStage, ()>(h, { s => s.order(area.to_u64(), match what { 0 => Msg.All(.Live), 1 => Msg.All(.Fill), 2 => Msg.All(.Give), _ => Msg.Break }) }) }
+/// One number for each battery, see `FleetStage.seen`.
+@export("live_fleet_seen")
+pub fn fleet_seen(h: u64, mut out: [u32]) { std.hot.with_box<FleetStage, ()>(h, { s => for i in 0..std.num.min<u64>(out.len, s.seen.len()) { out[i] = s.seen[i] } }) }
+@export("live_fleet_heard")
+pub fn fleet_heard(h: u64) -> u32 { std.hot.with_box<FleetStage, u32>(h, { s => s.heard }) }
+/// In kilowatts.
+@export("live_fleet_power")
+pub fn fleet_power(h: u64) -> i32 { std.hot.with_box<FleetStage, i32>(h, { s => (s.watts / 1000).to_i32() }) }
 
 @export("live_flow_open")
 pub fn flow_open(every: u32) -> u64 { held(std.hot.try_box_new(FlowStage.new(every.to_u64())), { move s => s.close() }) }
@@ -58,29 +72,29 @@ pub fn flow_pass(h: u64, ms: u32) { std.hot.with_box<FlowStage, ()>(h, { s => s.
 @export("live_flow_count")
 pub fn flow_count(h: u64, who: u32) -> u32 { std.hot.with_box<FlowStage, u32>(h, { s => s.count(who.to_u64()).to_u32() }) }
 
-@export("live_piggy_open")
-pub fn piggy_open() -> u64 { held(std.hot.try_box_new(PiggyStage.start(kvasir.persist.Shelf.new(), 0)), { move s => s.close() }) }
-@export("live_piggy_close")
-pub fn piggy_close(h: u64) { if move std.hot.try_box_into_inner<PiggyStage>(h) is .Some(s) { s.close() } }
-@export("live_piggy_pay")
-pub fn piggy_pay(h: u64) -> u32 { std.hot.with_box<PiggyStage, u32>(h, { s => if s.pay() { 1 } else { 0 } }) }
-@export("live_piggy_step")
-pub fn piggy_step(h: u64) -> u32 { std.hot.with_box_mut<PiggyStage, u32>(h, { mut s => s.step() }) }
+@export("live_given_open")
+pub fn given_open() -> u64 { held(std.hot.try_box_new(GivenStage.start(kvasir.persist.Shelf.new(), 0)), { move s => s.close() }) }
+@export("live_given_close")
+pub fn given_close(h: u64) { if move std.hot.try_box_into_inner<GivenStage>(h) is .Some(s) { s.close() } }
+@export("live_given_give")
+pub fn given_give(h: u64) -> u32 { std.hot.with_box<GivenStage, u32>(h, { s => if s.give() { 1 } else { 0 } }) }
+@export("live_given_step")
+pub fn given_step(h: u64) -> u32 { std.hot.with_box_mut<GivenStage, u32>(h, { mut s => s.step() }) }
 /// The program is killed, and another one starts with what was stored. Returns the new handle.
-@export("live_piggy_kill")
-pub fn piggy_kill(h: u64) -> u64 {
-    let .Some(s) = move std.hot.try_box_into_inner<PiggyStage>(h) else { return 0 }
+@export("live_given_kill")
+pub fn given_kill(h: u64) -> u64 {
+    let .Some(s) = move std.hot.try_box_into_inner<GivenStage>(h) else { return 0 }
     let shelf = s.shelf()
     let confirmed = s.confirmed
     s.close()
-    held(std.hot.try_box_new(PiggyStage.start(shelf, confirmed)), { move s => s.close() })
+    held(std.hot.try_box_new(GivenStage.start(shelf, confirmed)), { move s => s.close() })
 }
-/// 0: what the piggy bank believes, 1: what is stored, 2: what was confirmed.
-@export("live_piggy_look")
-pub fn piggy_look(h: u64, what: u32) -> u32 { std.hot.with_box<PiggyStage, u32>(h, { s => (match what { 0 => s.cents(), 1 => s.stored(), _ => s.confirmed }).to_u32() }) }
+/// 0: what the counter knows, 1: what is stored, 2: what was confirmed.
+@export("live_given_look")
+pub fn given_look(h: u64, what: u32) -> u32 { std.hot.with_box<GivenStage, u32>(h, { s => (match what { 0 => s.kwh(), 1 => s.stored(), _ => s.confirmed }).to_u32() }) }
 
 @export("live_orders_open")
-pub fn orders_open(many: u32, careful: u32) -> u64 { std.hot.box_new<Atlas>(explore(Tellers { many: many.to_u64(), careful: careful == 1 })) }
+pub fn orders_open(many: u32, careful: u32) -> u64 { std.hot.box_new<Atlas>(explore(Givers { many: many.to_u64(), careful: careful == 1 })) }
 @export("live_orders_close")
 pub fn orders_close(h: u64) { let _ = std.hot.try_box_drop<Atlas>(h) }
 /// Everything as JSON, as much as fits. Returns the whole length.

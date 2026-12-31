@@ -1,0 +1,108 @@
+/// Counts what a home has given to the grid, in the way of `examples/piggy.blood`. The visitor pulls the plug whenever they like, and what
+/// is left is what the journal had stored.
+namespace kvasir.site.live
+
+@derive(Copy, Eq, Hash, Show, std.Json) struct Given { kwh: u64 }
+@derive(Copy, Eq, Hash, Show, std.Json) struct Gave { kwh: u64 }
+impl kvasir.persist.Remembers<Gave> for Given { fn apply(mut p: Self, move e: Gave) { p.kwh += e.kwh } }
+
+@derive(Eq, Hash, Show)
+enum Word {
+    Give { kwh: u64, reply: kvasir.actor.Reply<Word> }, Kwh(u64),
+    Journal(kvasir.persist.Call<Word>), Saved(kvasir.persist.Told<Word>),
+}
+impl kvasir.actor.Protocol<Word> for Word { fn wrap(move m: Self) -> Word { m } }
+impl kvasir.persist.Messages for Word {
+    fn call(move c: kvasir.persist.Call<Self>) -> Self { Word.Journal(move c) }
+    fn told(move t: kvasir.persist.Told<Self>) -> Self { Word.Saved(move t) }
+}
+
+/// An answer that waits until everything before it is safe.
+@derive(Eq, Hash, Show) struct Answer { to: kvasir.actor.Reply<Word>, kwh: u64 }
+@derive(Eq, Hash, Show) struct Counter { saved: kvasir.persist.Saved<Given, Gave, Answer, Word> }
+@derive(Eq, Hash, Show) enum Keeper { Journal(kvasir.persist.Journal<Word>), Counter(Counter), Away }
+
+fn keep(mut a: Keeper, move e: kvasir.actor.Event<Word, kvasir.persist.SaveError>, c: kvasir.actor.Context<Keeper, Word, kvasir.persist.SaveError>) -> Result<kvasir.actor.Next, kvasir.persist.SaveError> needs { kvasir.persist.Store, std.sys.Clock } {
+    let me = Keeper.Away
+    std.mem.swap(mut a, mut me)
+    match move me {
+        .Journal(x) => {
+            let j = move x
+            if move e is .Message(.Journal(m)) { j.called(move m, c) }
+            let next: Result<kvasir.actor.Next, kvasir.persist.SaveError> = match j.flow() { .Ok(_) => .Ok(.Continue), .Err(why) => .Err(.Store(why)) }
+            a = .Journal(move j)
+            next
+        }
+        .Counter(x) => {
+            let p = move x
+            match move e {
+                .Message(.Give { kwh, reply }) => {
+                    p.saved.save(Gave { kwh })
+                    p.saved.when_saved(Answer { to: move reply, kwh: p.saved.state().kwh })
+                }
+                .Answered { ask, msg: .Saved(t) } => { let _ = p.saved.heard(ask, move t) }
+                .Unanswered { ask } => { let _ = p.saved.missed(ask) }
+                _ => {}
+            }
+            let next = p.saved.flow(c)
+            while move p.saved.next_saved() is .Some(r) { let _ = c.answer(r.to, Word.Kwh(r.kwh)) }
+            a = .Counter(move p)
+            next
+        }
+        .Away => .Ok(.Stop)
+    }
+}
+
+struct Keepers {}
+impl kvasir.actor.App<Keeper, Word, kvasir.persist.SaveError> for Keepers {
+    fn handle(_app: Self, now: u64, mut a: Keeper, move e: kvasir.actor.Event<Word, kvasir.persist.SaveError>, c: kvasir.actor.Context<Keeper, Word, kvasir.persist.SaveError>) -> Result<kvasir.actor.Next, kvasir.persist.SaveError> {
+        provide { kvasir.actor.RehearsalClock(now), kvasir.persist.NoStore } { keep(mut a, move e, c) }
+    }
+    fn renew(_app: Self, move a: Keeper) -> Keeper { move a }
+    fn finish(_app: Self, move _a: Keeper, _x: kvasir.actor.Exit<kvasir.persist.SaveError>) -> Result<(), kvasir.persist.SaveError> { .Ok(()) }
+    fn discard(_app: Self, move _m: Word) {}
+}
+
+linear struct GivenStage {
+    r: kvasir.actor.Rehearsal<Keepers, Keeper, Word, kvasir.persist.SaveError>,
+    journal: kvasir.actor.Ref<kvasir.persist.Call<Word>>, counter: kvasir.actor.Ref<Word>,
+    /// What the home has been told.
+    confirmed: u64,
+}
+
+/// A program that starts and finds this shelf. When it returns, the counter remembers everything.
+fn GivenStage.start(shelf: kvasir.persist.Shelf, confirmed: u64) -> GivenStage {
+    let r = kvasir.actor.Rehearsal.open<Keepers, Keeper, Word, kvasir.persist.SaveError>(Keepers {}, .{ max_actors: 4, mailbox: 16 })
+    let journal: kvasir.actor.Ref<kvasir.persist.Call<Word>> = r.start(Keeper.Journal(kvasir.persist.Journal.memory(shelf)))
+    let counter: kvasir.actor.Ref<Word> = r.start(Keeper.Counter(Counter { saved: kvasir.persist.Saved.new(1, "home", journal, Given { kwh: 0 }) }))
+    r.settle()
+    GivenStage { r, journal, counter, confirmed }
+}
+fn GivenStage.close(move s: GivenStage) { let GivenStage { r, .. } = move s; r.close() }
+
+fn GivenStage.give(s: GivenStage) -> bool { s.r.ask(s.counter, std.time.seconds(60), { move reply: kvasir.actor.Reply<Word> => Word.Give { kwh: 5, reply: move reply } }).is_ok() }
+
+/// One turn. 1 if it was the journal's, 2 if it was the counter's, 0 if nobody has anything to do.
+fn GivenStage.step(mut s: GivenStage) -> u32 {
+    let all = s.r.ready()
+    if all.len() == 0 { return 0 }
+    let _ = s.r.turn(all[0])
+    while s.r.next() is .Some(e) { if e is .Answered { msg: .Kwh(n), .. } { s.confirmed = n } }
+    if all[0] == s.journal.id() { 1 } else { 2 }
+}
+
+fn GivenStage.shelf(s: GivenStage) -> kvasir.persist.Shelf {
+    for x in s.r.picture().states() { if x is .Journal(j) { return j.shelf() } }
+    kvasir.persist.Shelf.new()
+}
+fn GivenStage.kwh(s: GivenStage) -> u64 {
+    for x in s.r.picture().states() { if x is .Counter(p) { return p.saved.state().kwh } }
+    0
+}
+/// What another program would find now.
+fn GivenStage.stored(s: GivenStage) -> u64 {
+    let other = GivenStage.start(s.shelf(), 0)
+    let n = other.kwh()
+    other.close()
+    n
+}
