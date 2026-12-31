@@ -1,5 +1,5 @@
 /// How fast persistent actors are, for each store: `main STORE [CASE]`, with `memory`, `files`,
-/// `sqlite` or `postgres`. The data goes to the path or address in `KVASIR_STORE`.
+/// `sqlite`, `postgres` or `shared`. The data goes to the path or address in `KVASIR_STORE`.
 ///
 /// `main STORE work` is for `checks/kill.py`: it goes on until it is killed, and says what is safe.
 namespace kvasir.persist.bench
@@ -30,7 +30,7 @@ impl kvasir.persist.Follows for Tally { fn follow(mut t: Self, e: kvasir.persist
 /// `ahead` is the number of payments that an actor makes before it waits. Without `each`, it only
 /// recovers. If `speaks`, it prints every number that is safe. If `same`, all have one name.
 /// At most `at_once` exist at the same time.
-@derive(Copy) struct Plan { actors: u64, each: u64, ahead: u64, speaks: bool = false, same: bool = false, at_once: u64 = 1_000, whole_after: u64 = 1_000, log: Log = Log.None, timed: bool = false }
+@derive(Copy) struct Plan { actors: u64, each: u64, ahead: u64, speaks: bool = false, same: bool = false, at_once: u64 = 1_000, whole_after: u64 = 1_000, log: Log = Log.None, timed: bool = false, titled: bool = false }
 /// Numbers that the actors add to: payments that were recovered, clerks that are done and when the last one was, and
 /// how long payments took until they were safe, and until the view had them.
 struct Marks { count: std.sync.Atomic<u64>, done: std.sync.Atomic<u64>, at: std.sync.Atomic<u64>, safe: std.sync.Atomic<u64>, seen: std.sync.Atomic<u64> }
@@ -98,7 +98,7 @@ fn step(mut a: Actor, move e: kvasir.actor.Event<Msg, kvasir.persist.SaveError>,
             }
             if !idle && to is .Some(j) {
                 while n < p.actors && left < p.at_once {
-                    let saved = kvasir.persist.Saved.new(1, if p.same { "account/1234567" } else { "account/${1_000_000 + n}" }, j, Purse { cents: 0, payments: 0 }, kvasir.persist.Saving { whole_after: p.whole_after })
+                    let saved = kvasir.persist.Saved.new(1, if p.same { "account/1234567" } else { "account/${1_000_000 + n}" }, j, Purse { cents: 0, payments: 0 }, kvasir.persist.Saving { whole_after: p.whole_after }, if p.titled { .Some(kvasir.persist.Title { group: "slot ${n % 64}", term: 1 }) } else { .None })
                     let _ = hire(c, .Clerk(Clerk { saved: move saved, number: n, made: 0, safe: 0, begun: false }))
                     n += 1
                     left += 1
@@ -165,6 +165,8 @@ fn measure(name: str, p: Plan, workers: u64) needs { kvasir.persist.Store, std.t
 fn cases(only: str, crew: [u64]) needs { kvasir.persist.Store, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
     if only == "work" { let _ = course(Plan { actors: 50, each: std.u64.MAX, ahead: 5, speaks: true, whole_after: 100, log: .First { view: 0, total: std.u64.MAX } }, 4, marks()); return }
     if only == "have" { let _ = course(Plan { actors: 50, each: 0, ahead: 0, speaks: true, log: .First { view: 0, total: 0 } }, 4, marks()); return }
+    // Compare this with `titled` in a shared store, where each actor has a title as in a cluster.
+    if only == "plain" || only == "titled" { measure("100 actors that wait", Plan { actors: 100, each: 500, ahead: 1, titled: only == "titled" }, 4); return }
     // Compare these two with `many`. A store that has grown is slower, so each needs an empty one.
     let many: u64 = 1_000 * 50
     if only == "logged" { measure("1,000 actors that wait, with a log", Plan { actors: 1_000, each: 50, ahead: 1, log: .Kept }, 4); return }
@@ -207,6 +209,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.En
         if store == "files" { provide { kvasir.persist.files.Files(place) } { cases(only, crew) } }
         else if store == "sqlite" { provide { kvasir.persist.sqlite.Sqlite(place) } { cases(only, crew) } }
         else if store == "postgres" { provide { kvasir.persist.postgres.Postgres(place) } { cases(only, crew) } }
+        else if store == "shared" { provide { kvasir.persist.postgres.Shared(place) } { cases(only, crew) } }
         else { provide { kvasir.persist.Memory } { cases(only, crew) } }
     }
     0

@@ -67,7 +67,7 @@ def moves(program):
     one = Program(program, 1, "n1", port, 2, "watch", "here", 1000, 12000)
     one.wait("ready"); time.sleep(5)
     two = Program(program, 2, "n2", port, 2)
-    out = one.wait("question")
+    out = one.wait("question") + ", " + one.wait("slots are")
     two.end(); one.end()
     return out
 

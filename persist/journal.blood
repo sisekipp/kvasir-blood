@@ -258,24 +258,35 @@ pub fn Journal.flow<M>(mut j: Journal<M>) -> Result<(), StoreError> needs { Stor
 
 /// Opens the store. What it shows may not be safe yet, if only the program has crashed in the middle
 /// of a batch. A record behind it makes sure, and nobody hears anything earlier.
+///
+/// In a store that is shared, another program can do the same at this moment. Then one of them has to look again.
 priv fn Journal.begin<M>(mut j: Journal<M>) needs { Store } fails { StoreError } {
-    if j.shelf is .None { Store.reopen()?; j.shares = Store.shares() }
-    if j.shares && j.diary.len() > 0 { fail StoreError.Shared }
-    let old = j.look("", 0, 2)?
+    for turn in 0..5 {
+        if j.shelf is .None { Store.reopen()?; j.shares = Store.shares() }
+        if j.shares && j.diary.len() > 0 { fail StoreError.Shared }
+        let all = j.mark_of()?
+        match try j.keep(all) { .Ok(_) => { return }, .Err(e) => if !j.shares || turn == 4 { fail e } }
+    }
+}
+/// The record that replaces the ones before.
+priv fn Journal.mark_of<M>(mut j: Journal<M>) -> Vec<Change> needs { Store } fails { StoreError } {
+    let old = j.look("", 0, 100)?
     let last: u64 = 0
     let was = Marker { kvasir: 1 }
-    if old.len() > 1 { fail StoreError.Foreign }
-    if old.len() == 1 {
-        last = old[0].number
-        was = match try std.json.decode<Marker>(old[0].body) { .Ok(m) => m, .Err(_) => fail StoreError.Foreign }
+    // Three programs that begin at once can leave more than one.
+    if old.len() > 1 && !j.shares { fail StoreError.Foreign }
+    if old.len() > 0 {
+        let latest = old[old.len() - 1].clone()
+        last = latest.number
+        was = match try std.json.decode<Marker>(latest.body) { .Ok(m) => m, .Err(_) => fail StoreError.Foreign }
         if was.kvasir != 1 { fail StoreError.Foreign }
     }
     let all: Vec<Change> = []
     let from = if j.diary.len() > 0 { j.begin_log(was, last == 0, mut all)? } else { was.from }
     all.push(.Put { name: "", record: Record { number: last + 1, whole: true, body: std.json.encode(Marker { kvasir: 1, from, logs: j.diary.len() > 0 }) } })
-    if last > 0 { all.push(.Drop { name: "", first: last, last }) }
-    j.keep(all)?
+    if last > 0 { all.push(.Drop { name: "", first: old[0].number, last }) }
     j.life = last + 1
+    all
 }
 
 /// Finds out where the log begins and ends. Answers its first record.

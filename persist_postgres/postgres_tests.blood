@@ -143,7 +143,7 @@ test "postgres: whoever claims waits for a batch that is just being stored" {
     // What the owner before does, up to the moment before it is safe.
     let c = pg.Config.from_url(url)?
     let other = pg.connect(c)?
-    let _ = try other.simple_query("BEGIN; ${under("('${kvasir.persist.term_name("a")}',1)", 1)} INSERT INTO kvasir_record VALUES ('a1', 1, false, 'late')")
+    let _ = try other.simple_query("$HOLDS; BEGIN; ${under("'${kvasir.persist.term_name("a")}'", "1")} INSERT INTO kvasir_record VALUES ('a1', 1, false, 'late')")
     let seen: std.sync.Atomic<u64> = std.sync.Atomic.new(9u64)
     scope {
         let next = fork {

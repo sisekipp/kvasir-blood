@@ -154,3 +154,39 @@ test "terms: random courses with owners that come and go" {
     }
     if n.moves < 1000 || n.heard < 1000 { std.test.fail_msg("moves ${n.moves} heard ${n.heard} late ${n.late}") }
 }
+
+/// Whenever our journal wants to write its first record, another program has just written the same one.
+layer Raced(at: u64, races: u64): Store {
+    fn append(changes: [Change]) fails { StoreError } {
+        if changes.len > 0 && changes[0] is .Put { name, record } && name == "" && std.hot.with_box_mut<u64, bool>(races, { mut n => if n > 0 { n -= 1; true } else { false } }) {
+            let theirs: Vec<Change> = [.Put { name: "", record: record.clone() }]
+            if record.number > 1 { theirs.push(.Drop { name: "", first: record.number - 1, last: record.number - 1 }) }
+            let _ = std.hot.with_box_mut<Shelf, Option<StoreError>>(at) { mut s => s.append(theirs) }
+        }
+        if (std.hot.with_box_mut<Shelf, Option<StoreError>>(at) { mut s => s.append(changes) }) is .Some(e) { fail e }
+    }
+    fn read(name: str, from: u64, most: u64) -> Vec<Record> fails { StoreError } { std.hot.with_box_mut<Shelf, Vec<Record>>(at) { mut s => s.read(name, from, most) } }
+    fn reopen() fails { StoreError } {}
+    fn shares() -> bool { true }
+}
+test "programs that open a shared store at the same moment do not disturb each other" {
+    let at = std.hot.box_new<Shelf>(Shelf.new())
+    let races = std.hot.box_new<u64>(3u64)
+    provide { Raced(at, races) } {
+        let j: Journal<Bm> = Journal.new()
+        assert j.flow() == .Ok(()) && std.hot.with_box_mut<u64, bool>(races) { mut n => n == 0 }
+        assert Store.read("", 0, 9)?.len() == 1 && Store.read("", 0, 9)?[0].number == 4
+        // It gives up when that does not end, and what is there stays as it is.
+        std.hot.with_box_mut<u64, ()>(races) { mut n => n = 100 }
+        let k: Journal<Bm> = Journal.new()
+        assert k.flow().is_err() && Store.read("", 0, 9)?.len() == 1
+        std.hot.with_box_mut<u64, ()>(races) { mut n => n = 0 }
+        // Two of three were faster than each other, and both records are there.
+        let n = Store.read("", 0, 9)?[0].number
+        Store.append([.Put { name: "", record: Record { number: n + 1, whole: true, body: std.json.encode(Marker { kvasir: 1 }) } }])?
+        let l: Journal<Bm> = Journal.new()
+        assert l.flow() == .Ok(()) && Store.read("", 0, 9)?.len() == 1
+    }
+    std.hot.box_drop<Shelf>(at)
+    std.hot.box_drop<u64>(races)
+}

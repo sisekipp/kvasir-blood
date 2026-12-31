@@ -69,6 +69,9 @@ layer Hasty(url: str): kvasir.persist.Store needs { std.sys.Net, std.sys.Dns, st
 priv const LOCK: str = "SELECT pg_try_advisory_lock(1802924915, hashtext(current_schema()))"
 priv const LOCK_SHARED: str = "SELECT pg_try_advisory_lock_shared(1802924915, hashtext(current_schema()))"
 priv const SETUP: str = "SELECT pg_advisory_lock(1802924916, hashtext(current_schema())); SET client_min_messages = warning; SET tcp_keepalives_idle = 30; SET tcp_keepalives_interval = 10; SET tcp_keepalives_count = 6; SET tcp_user_timeout = 90000; SET standard_conforming_strings = on; SELECT set_config('synchronous_commit', CASE WHEN current_setting('synchronous_commit') = 'off' THEN 'on' ELSE current_setting('synchronous_commit') END, false); CREATE TABLE IF NOT EXISTS kvasir_record(name text COLLATE \"C\" NOT NULL, number bigint NOT NULL, whole boolean NOT NULL, body text NOT NULL, PRIMARY KEY(name, number)); SELECT pg_advisory_unlock(1802924916, hashtext(current_schema()))"
+/// Which terms hold. The server plans it once, because that would take longer than everything else. At that
+/// time the table can be empty, and then it would choose to read all of it.
+priv const HOLDS: str = "SET enable_seqscan = off; SET enable_hashjoin = off; SET enable_mergejoin = off; PREPARE kvasir_holds(text[], bigint[]) AS SELECT 1 / (CASE WHEN count(*) = cardinality($$1) THEN 1 ELSE 0 END) FROM (SELECT 1 FROM unnest($$1, $$2) AS t(name, number) JOIN kvasir_record AS r ON r.name = t.name AND r.number = t.number ORDER BY r.name FOR KEY SHARE OF r) AS held"
 
 /// How long a write or a read may take. Without a limit, a server that disappears without a word
 /// would hold up the journal for good.
@@ -95,7 +98,7 @@ priv fn Line.reopen(mut l: Line) -> Option<kvasir.persist.StoreError> needs { st
                 let db = move x
                 let alone = match try db.simple_query(if l.shared { LOCK_SHARED } else { LOCK }) { .Ok(r) => cell(r, 0, 0) == .Some("t"), .Err(_) => { hang_up(.Some(move db)); return .Some(.Failed) } }
                 if !alone { hang_up(.Some(move db)); return .Some(.Locked) }
-                if (try db.simple_query(SETUP)).is_err() { hang_up(.Some(move db)); return .Some(.Failed) }
+                if (try db.simple_query(SETUP)).is_err() || (l.shared && (try db.simple_query(HOLDS)).is_err()) { hang_up(.Some(move db)); return .Some(.Failed) }
                 hang_up(l.change(.Some(move db)))
                 .None
             }
@@ -129,22 +132,23 @@ priv fn write(mut db: pg.Conn, changes: [kvasir.persist.Change]) needs { std.sys
     for x in changes { if !(x is .Put { .. }) { mixed = true } }
     let orders = if mixed { "BEGIN;" } else { "" }
     let rows: Vec<u8> = []
-    // The terms that have to hold, as rows of SQL.
+    // The groups and the terms that have to hold, as lists of SQL.
+    let groups = ""
     let terms = ""
-    let many: u64 = 0
     let seen: std.Map<str, bool> = std.Map.new()
     for x in changes {
         if x is .Under { group, term } {
-            let one = "(${pg.quote_literal(kvasir.persist.term_name(group))?},$term)"
+            let name = pg.quote_literal(kvasir.persist.term_name(group))?
+            let one = "$name $term"
             // The same one twice would be found only once.
             if seen.lookup_str(one) is .Some(_) { continue }
             let _ = seen.insert(one.clone(), true)
-            if many > 0 { terms.push(",") }
-            terms.push(one)
-            many += 1
+            if terms.len() > 0 { groups.push(","); terms.push(",") }
+            groups.push(name)
+            terms.push("$term")
             continue
         }
-        if many > 0 { orders.push(under(terms, many)); terms = ""; many = 0; seen = std.Map.new() }
+        if terms.len() > 0 { orders.push(under(groups, terms)); groups = ""; terms = ""; seen = std.Map.new() }
         match x {
             .Put { name, record } => {
                 if orders.len() > 0 { let _ = db.simple_query(orders)?; orders = "" }
@@ -162,14 +166,12 @@ priv fn write(mut db: pg.Conn, changes: [kvasir.persist.Change]) needs { std.sys
         }
     }
     copy(mut db, mut rows)?
-    if many > 0 { orders.push(under(terms, many)) }
+    if terms.len() > 0 { orders.push(under(groups, terms)) }
     if mixed { orders.push("COMMIT"); let _ = db.simple_query(orders)? }
 }
 /// Keeps everybody from claiming these groups until the batch is stored. In one order, so that two
 /// programs cannot wait for each other.
-priv fn under(terms: str, many: u64) -> str {
-    "SELECT 1 / (CASE WHEN count(*) = $many THEN 1 ELSE 0 END) FROM (SELECT 1 FROM kvasir_record WHERE (name, number) IN ($terms) ORDER BY name FOR KEY SHARE) AS held;"
-}
+priv fn under(groups: str, terms: str) -> str { "EXECUTE kvasir_holds(ARRAY[$groups]::text[], ARRAY[$terms]::bigint[]);" }
 /// The first lock is for two that claim a new group at the same time. `DELETE` waits for a batch of
 /// the owner before that is just being stored.
 priv fn claim(name: str, term: u64) -> str {
