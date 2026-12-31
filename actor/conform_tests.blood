@@ -120,7 +120,7 @@ fn world_in(x: Vec<System<Link, Cmd, u64>>) -> World { let v = x.view_linear(); 
 fn world_of(sys: System<Link, Cmd, u64>) -> World {
     let w = World { u0: Unit {} }
     let v = sys.slots.view_linear()
-    for i: u8 in 0..3 { w = with_unit(w, i, v[i.to_u64()].with { mut s => let u = unit_of(s); Unit { stale: stale_of(sys, i.to_u32(), s.gen, s.phase == Phase.Waiting), ..u } }) }
+    for i: u8 in 0..3 { w = with_unit(w, i, v[i.to_u64()].slot.with { mut s => let u = unit_of(s); Unit { stale: stale_of(sys, i.to_u32(), s.gen, s.phase == Phase.Waiting), ..u } }) }
     let end = sys.result.with { mut x => if x is .Some(e) { end_of(e) } else { End.None } }
     World { shutting: sys.shutting.load(.Acquire), end, ..w }
 }
@@ -138,7 +138,7 @@ fn alarms_of(sys: System<Link, Cmd, u64>) -> Vec<Alarm> {
 /// Lets the deadline of the actor in place `i` pass, or one of an earlier actor there.
 fn enact_ring(sys: System<Link, Cmd, u64>, i: u32, old: bool) -> bool {
     let v = sys.slots.view_linear()
-    let (gen, waits) = v[i.to_u64()].with { mut s => (s.gen, s.phase == Phase.Waiting) }
+    let (gen, waits) = v[i.to_u64()].slot.with { mut s => (s.gen, s.phase == Phase.Waiting) }
     let hit: Option<Alarm> = .None
     let rest: Vec<Alarm> = []
     for a in alarms_of(sys) { if hit is .None && a.slot == i && (a.gen != gen || !waits) == old { hit = .Some(a) } else { rest.push(a) } }
@@ -154,7 +154,7 @@ fn enact(sys: System<Link, Cmd, u64>, t: Tally, a: Act) -> bool {
     let v = sys.slots.view_linear()
     match a {
         .Tell { to, cmd } => {
-            let gen = v[to.to_u64()].with { mut s => s.gen }
+            let gen = v[to.to_u64()].slot.with { mut s => s.gen }
             let ok = sys.tell(Ref<Cmd> { to: Id { slot: to.to_u32(), gen } }, cmd).is_ok()
             if ok { bump(t.told) }
             ok
@@ -166,8 +166,8 @@ fn enact(sys: System<Link, Cmd, u64>, t: Tally, a: Act) -> bool {
         .Turn(i) => {
             if !dequeue(sys, i.to_u32()) { return false }
             // The model counts news that a restart drops as heard.
-            if v[i.to_u64()].with({ mut s => s.phase == Phase.Restarting && !sys.shutting.load(.Acquire) && unit_of(s).note != End.None }) { bump(t.heard[i.to_u64()]) }
-            take_turn(sys, 0, i.to_u32(),
+            if v[i.to_u64()].slot.with({ mut s => s.phase == Phase.Restarting && !sys.shutting.load(.Acquire) && unit_of(s).note != End.None }) { bump(t.heard[i.to_u64()]) }
+            take_turn(sys, 0, 1, i.to_u32(),
                 { (mut l: Link, move e: Event<Cmd, u64>, c: Context<Link, Cmd, u64>) -> Result<Next, u64> => react(mut l, e, c, t) },
                 { (_l: Link, f: u64, _p: Past) -> Directive => decision(f) },
                 { (move l: Link) -> Link => { let _ = l; bump(t.given); bump(t.made); Link { kid: .None } } },

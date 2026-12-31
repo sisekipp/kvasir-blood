@@ -15,7 +15,7 @@ fn office_system() -> Vec<System<u64, u64, u64>> {
     let c: Context<u64, u64, u64> = Context { sys: all[0], worker: 0, me: ROOT }
     let _: Result<Ref<u64>, SpawnRefused<u64>> = c.spawn(0u64)
     let slots = all[0].slots.view_linear()
-    slots[1].with { mut s => s.todo = .Nothing; s.scheduled = false }
+    slots[1].slot.with { mut s => s.todo = .Nothing; s.scheduled = false }
     v
 }
 fn clerk_new() -> Clerk { Clerk { sys: Mutex.new(office_system()), desk: Mutex.new(Desk {}) } }
@@ -27,12 +27,12 @@ const NOTE: u64 = 99
 /// One turn of the asker, long enough for one event.
 fn office_turn(sys: System<u64, u64, u64>, mut d: Desk, fails: bool, ends: bool) {
     let slots = sys.slots.view_linear()
-    slots[1].with { mut s => s.scheduled = true; if ends { slot_stop(mut s, false) } }
+    slots[1].slot.with { mut s => s.scheduled = true; if ends { slot_stop(mut s, false) } }
     let heard: Mutex<(u64, bool)> = Mutex.new((0u64, false))
     // It waits until it has heard of both.
     let waits = d.held
     let both = d.q0.owed && d.q1.owed
-    take_turn(sys, 0, 1,
+    take_turn(sys, 0, 1, 1,
         { (mut _a: u64, move e: Event<u64, u64>, _c: Context<u64, u64, u64>) -> Result<Next, u64> =>
             match e { .Answered { ask, msg } => heard.with { mut h => h = (ask.number, msg != ask.number) }, .Unanswered { ask } => heard.with { mut h => h = (ask.number, false) }, .Message(m) => heard.with { mut h => h = (m, false) }, _ => {} }
             if fails { .Err(1) } else { .Ok(if waits && both { .Await } else { .Continue }) } },
@@ -40,7 +40,7 @@ fn office_turn(sys: System<u64, u64, u64>, mut d: Desk, fails: bool, ends: bool)
         { (move a: u64) -> u64 => a },
         { (move _a: u64, _x: Exit<u64>) -> Result<(), u64> => .Ok(()) },
         { move _m: u64 => () }, { () -> u64 => 1 })
-    slots[1].with { mut s => s.scheduled = false }
+    slots[1].slot.with { mut s => s.scheduled = false }
     let (number, wrong) = heard.into_inner()
     if number == NOTE { d = Desk { note: 2, slipped: d.slipped || waits, ..d } } else if number > 0 {
         let q = (number - 1).to_u8()
@@ -61,7 +61,7 @@ fn office_step(sys: System<u64, u64, u64>, mut d: Desk, a: Quill) -> bool {
         // The parts of `Context.ask`, one at a time.
         .Go => match d.pen {
             .Rest => { return false }
-            .Enter { q, due } => match slots[1].with({ mut s => slot_enter(mut s, due.to_u64(), 4) }) {
+            .Enter { q, due } => match slots[1].slot.with({ mut s => slot_enter(mut s, due.to_u64(), 4) }) {
                 .At { number, arm, .. } => { if number != q.to_u64() + 1 { return false }; d.pen = if arm { .Arm { q, due } } else { .Send { q } } }
                 _ => { return false }
             }
@@ -69,7 +69,7 @@ fn office_step(sys: System<u64, u64, u64>, mut d: Desk, a: Quill) -> bool {
             .Send { q } => d = Desk { pen: .Rest, ..with_quest(d, q, Quest { sent: true, owed: true, ..quest(d, q) }) }
             .Remove { q } => {
                 let place = place_of(sys, q)
-                slots[1].with { mut s => slot_withdraw(mut s, q.to_u64() + 1, place) }
+                slots[1].slot.with { mut s => slot_withdraw(mut s, q.to_u64() + 1, place) }
                 d.pen = .Rest
             }
         }
@@ -85,12 +85,12 @@ fn office_step(sys: System<u64, u64, u64>, mut d: Desk, a: Quill) -> bool {
         .Ring(due) => {
             if !remove_alarm(sys, due.to_u64()) { return false }
             // `ring_actor` without the last step, which is `Rearm`.
-            let r = slots[1].with { mut s => slot_ring(mut s, id.gen, due.to_u64(), d.time.to_u64(), false) }
+            let r = slots[1].slot.with { mut s => slot_ring(mut s, id.gen, due.to_u64(), d.time.to_u64(), false) }
             if r is .Limit { next, .. } { if next != NEVER { d.rearm = next.to_u8() } }
         }
         .Rearm => { set_alarm(sys, Alarm { due: d.rearm.to_u64(), slot: 1, gen: id.gen }); d.rearm = 0 }
         .Purge(due) => {
-            if slots[1].with({ mut s => s.gen == id.gen && slot_waits(s, due.to_u64()) }) { return false }
+            if slots[1].slot.with({ mut s => s.gen == id.gen && slot_waits(s, due.to_u64()) }) { return false }
             return remove_alarm(sys, due.to_u64())
         }
         .Read => office_turn(sys, mut d, false, false)
@@ -110,14 +110,14 @@ fn office_step(sys: System<u64, u64, u64>, mut d: Desk, a: Quill) -> bool {
             if (deliver(sys, 0, to, NOTE)).is_err() { return false }
             d.note = 1
         }
-        .Await => slots[1].with { mut s => s.todo = .Held }
+        .Await => slots[1].slot.with { mut s => s.todo = .Held }
     }
     true
 }
 /// Where question `q` is or was.
 fn place_of(sys: System<u64, u64, u64>, q: u8) -> u32 {
     let slots = sys.slots.view_linear()
-    slots[1].with { mut s => if has_asks(s) { with_asks(mut s) { mut k => let at: u32 = 0; for i in 0..k.places.len() { if k.places[i].number == q.to_u64() + 1 { at = i.to_u32() } }; at } } else { 0 } }
+    slots[1].slot.with { mut s => if has_asks(s) { with_asks(mut s) { mut k => let at: u32 = 0; for i in 0..k.places.len() { if k.places[i].number == q.to_u64() + 1 { at = i.to_u32() } }; at } } else { 0 } }
 }
 fn remove_alarm(sys: System<u64, u64, u64>, due: u64) -> bool {
     let hit = false
@@ -138,7 +138,7 @@ fn numbers(q: std.VecDeque<u64>) -> Vec<u64> {
 fn office_look(sys: System<u64, u64, u64>, known: Desk) -> Desk {
     let d = Desk { q0: Quest { open: false, ready: 0, ..known.q0 }, q1: Quest { open: false, ready: 0, ..known.q1 }, armed: 0, bell1: 0, bell2: 0, first: known.first, held: false, behind: 0, ..known }
     let slots = sys.slots.view_linear()
-    slots[1].with { mut s => if s.gen == ASKER.gen && s.phase == Phase.Running && has_asks(s) {
+    slots[1].slot.with { mut s => if s.gen == ASKER.gen && s.phase == Phase.Running && has_asks(s) {
         d.held = s.todo == Todo.Held
         let room = s.mail.cells.len()
         for i in 0..s.mail.len.to_u64() { if s.mail.cells[(s.mail.head.to_u64() + i) % room] is .Some(m) { if m == NOTE { d.behind = i.to_u8() } } }

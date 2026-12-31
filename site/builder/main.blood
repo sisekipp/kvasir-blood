@@ -2,7 +2,7 @@
 /// A link that leads nowhere is an error.
 namespace kvasir.site.builder
 
-const PACKAGES: [(str, str); 6] = [("actor", "Actors"), ("stream", "Streams"), ("persist", "Persistence"), ("remote", "Remoting"), ("delivery", "Reliable delivery"), ("cluster", "Cluster")]
+const PACKAGES: [(str, str); 7] = [("actor", "Actors"), ("stream", "Streams"), ("persist", "Persistence"), ("remote", "Remoting"), ("delivery", "Reliable delivery"), ("cluster", "Cluster"), ("insight", "Insight")]
 
 fn guides(repo: str) -> Vec<Guide> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
     let out: Vec<Guide> = []

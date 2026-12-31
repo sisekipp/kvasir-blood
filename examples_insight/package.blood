@@ -1,0 +1,6 @@
+Package {
+    name: "kvasir.examples.insight"
+    entry: "kvasir.examples.insight.main"
+    deps: [Dep { name: "kvasir.actor", caps: [.Clock, .Scheduler] }, Dep { name: "kvasir.insight", caps: [.Clock, .Scheduler] }, Dep { name: "kvasir.insight.metrics", caps: [.Clock, .Scheduler] }, Dep { name: "metrics", source: .Blood }, Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }]
+    caps: [.Scheduler, .Stdio, .Clock, .Fs, .Net, .Random, .Process, .Env]
+}

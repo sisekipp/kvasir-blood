@@ -1,0 +1,109 @@
+/// What actors note down for those who look, as a model: two workers take turns with one actor, a sender is refused,
+/// and somebody looks. One step is one atomic operation or one critical section. The questions are whether every event
+/// is counted once and for the right actor, and whether a turn that looks like the same one is the same one.
+namespace kvasir.actor
+
+/// Where a worker is in `take_turn`.
+@derive(Copy, Eq, Hash)
+enum Pace {
+    Idle,
+    /// Has taken the actor out of the queue.
+    Popped,
+    /// Has written down its turn, and runs the actor.
+    Runs,
+    /// Has read the number of events, and is about to write the next one.
+    Counts,
+    /// Has given the actor back, or it has ended.
+    Gave,
+    /// Only with the planted mistake: counts after giving the actor back.
+    LateRead, LateWrite,
+}
+@derive(Copy, Eq, Hash) struct Racer { pace: Pace = Pace.Idle, turns: u8 = 0, note: u8 = 0, read: u8 = 0 }
+@derive(Copy, Eq, Hash)
+struct Notebook {
+    h0: Racer = Racer {}, h1: Racer = Racer {},
+    /// Somebody has the actor.
+    held: bool = false,
+    gen: u8 = 1,
+    /// What is written down for the place, and what the actor in it has really done.
+    done: u8 = 0, truth: u8 = 0, refused: u8 = 0, truly: u8 = 0,
+    /// The sender was refused by this actor and has not counted it yet, or 0.
+    pen: u8 = 0, sends: u8 = 0,
+    /// What the observer has seen of the first worker, and whether that turn has ended since.
+    eye: u8 = 0, broke: bool = false, fooled: bool = false,
+}
+@derive(Copy, Eq, Hash) enum Tick { Go(u8), Rest(u8), End(u8), Refuse, Count, Look, LookAgain }
+@derive(Copy, Eq) enum Flaw { None, Late, NoReset, AnyActor, NoTurns }
+@derive(Copy) struct Books { flaw: Flaw = Flaw.None }
+
+fn racer(l: Notebook, i: u8) -> Racer { if i == 0 { l.h0 } else { l.h1 } }
+fn with_racer(l: Notebook, i: u8, h: Racer) -> Notebook { if i == 0 { Notebook { h0: h, ..l } } else { Notebook { h1: h, ..l } } }
+fn paced(l: Notebook, i: u8, p: Pace) -> Notebook { with_racer(l, i, Racer { pace: p, ..racer(l, i) }) }
+/// The turn of the first worker is over.
+fn over(l: Notebook, i: u8) -> Notebook { if i == 0 && l.eye != 0 { Notebook { broke: true, ..l } } else { l } }
+
+fn book_step(m: Books, l: Notebook, a: Tick) -> Option<Notebook> {
+    match a {
+        .Go(i) => {
+            let h = racer(l, i)
+            match h.pace {
+                .Idle => if l.held || h.turns == 2 { .None } else { .Some(Notebook { held: true, ..with_racer(l, i, Racer { pace: .Popped, turns: h.turns + 1, ..h }) }) }
+                .Popped => .Some(with_racer(l, i, Racer { pace: .Runs, note: if m.flaw == Flaw.NoTurns { 1 } else { h.turns }, ..h }))
+                .Runs => if m.flaw == Flaw.Late || l.truth == 3 { .None } else { .Some(with_racer(l, i, Racer { pace: .Counts, read: l.done, ..h })) }
+                .Counts => .Some(Notebook { done: h.read + 1, truth: l.truth + 1, ..paced(l, i, .Runs) })
+                .Gave => .Some(with_racer(l, i, Racer { pace: .Idle, note: 0, read: 0, ..h }))
+                .LateRead => .Some(with_racer(l, i, Racer { pace: .LateWrite, read: l.done, ..h }))
+                .LateWrite => .Some(Notebook { done: h.read + 1, ..paced(l, i, .Gave) })
+            }
+        }
+        .Rest(i) => {
+            if racer(l, i).pace != Pace.Runs { return .None }
+            let x = over(Notebook { held: false, ..l }, i)
+            .Some(if m.flaw == Flaw.Late { Notebook { truth: l.truth + 1, ..paced(x, i, .LateRead) } } else { paced(x, i, .Gave) })
+        }
+        .End(i) => {
+            if racer(l, i).pace != Pace.Runs || l.gen == 2 { return .None }
+            let x = paced(over(Notebook { held: false, gen: 2, truth: 0, truly: 0, ..l }, i), i, .Gave)
+            .Some(if m.flaw == Flaw.NoReset { x } else { Notebook { done: 0, refused: 0, ..x } })
+        }
+        .Refuse => if l.pen != 0 || l.sends == 2 { .None } else { .Some(Notebook { pen: l.gen, sends: l.sends + 1, truly: l.truly + 1, ..l }) }
+        .Count => if l.pen == 0 { .None } else { .Some(Notebook { pen: 0, refused: if l.pen == l.gen || m.flaw == Flaw.AnyActor { l.refused + 1 } else { l.refused }, ..l }) }
+        .Look => if l.eye != 0 || l.h0.note == 0 || l.h0.pace == Pace.Gave { .None } else { .Some(Notebook { eye: l.h0.note, broke: false, ..l }) }
+        .LookAgain => if l.eye == 0 { .None } else { .Some(Notebook { eye: 0, broke: false, fooled: l.eye == l.h0.note && l.broke && l.h0.pace != Pace.Gave, ..l }) }
+    }
+}
+
+impl verify.Named<Tick> for Books {
+    fn action_name(_m: Self, a: Tick) -> str { match a { .Go(i) => "worker $i goes on", .Rest(i) => "worker $i gives it back", .End(i) => "worker $i ends it", .Refuse => "refuse", .Count => "count the refusal", .Look => "look", .LookAgain => "look again" } }
+}
+impl verify.Model<Notebook, Tick> for Books {
+    fn init(_m: Self, mut out: Vec<Notebook>) { out.push(Notebook {}) }
+    fn actions(m: Self, l: Notebook, mut out: Vec<Tick>) {
+        for a in [Tick.Go(0), Tick.Go(1), Tick.Rest(0), Tick.Rest(1), Tick.End(0), Tick.End(1), Tick.Refuse, Tick.Count, Tick.Look, Tick.LookAgain] { if book_step(m, l, a) is .Some(_) { out.push(a) } }
+    }
+    fn step(m: Self, l: Notebook, a: Tick) -> Option<Notebook> { book_step(m, l, a) }
+    fn check(_m: Self, l: Notebook, mut broken: Vec<verify.FailureId>) {
+        let late = l.h0.pace == Pace.LateRead || l.h0.pace == Pace.LateWrite || l.h1.pace == Pace.LateRead || l.h1.pace == Pace.LateWrite
+        if l.done != l.truth && !late { flag(mut broken, "events_lost_or_counted_twice") }
+        // One that is not counted yet is still in the sender's hand.
+        if l.refused + (if l.pen == l.gen { 1 } else { 0 }) != l.truly { flag(mut broken, "refusals_do_not_add_up") }
+        if l.fooled { flag(mut broken, "two_turns_taken_for_one") }
+    }
+}
+fn books(m: Books) -> verify.Spec<Books, Notebook, Tick, verify.Exact<Books, Notebook>> { verify.spec<Books, Notebook, Tick>(m) }
+
+test "notes: every event is counted once, and no two turns look like one" {
+    let space = books(Books {}).explore(.{ name: "notes" })
+    assert space.states_len() > 1000
+}
+
+fn flawed(name: str, f: Flaw) -> verify.BreakVerdict { verify.breaks(name, books(Books { flaw: f }).try_explore(.{ name: "flaw" }).verdict, .{}) }
+
+test "notes: planted mistakes are caught" {
+    verify.assert_all_break([
+        flawed("events that are counted after giving the actor back", .Late),
+        flawed("numbers that stay for the next actor", .NoReset),
+        flawed("a refusal that is counted for whoever lives there now", .AnyActor),
+        flawed("turns without a number", .NoTurns),
+    ])
+}

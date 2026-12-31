@@ -5,10 +5,10 @@ import re
 import sys
 
 root = pathlib.Path(__file__).resolve().parent.parent
-code = [p.read_text() for d in ("examples", "examples_http", "actor", "stream", "persist", "remote", "delivery", "cluster", "checks") for p in sorted((root / d).rglob("*.blood"))]
+code = [p.read_text() for d in ("examples", "examples_http", "examples_insight", "insight", "insight_metrics", "actor", "stream", "persist", "remote", "delivery", "cluster", "checks") for p in sorted((root / d).rglob("*.blood"))]
 diagram = (root / "actor/diagram_tests.blood").read_text()
 bad = 0
-docs = ["README.md", "actor/README.md", "stream/README.md", "persist/README.md", "remote/README.md", "delivery/README.md", "cluster/README.md"]
+docs = ["README.md", "actor/README.md", "stream/README.md", "persist/README.md", "remote/README.md", "delivery/README.md", "cluster/README.md", "insight/README.md"]
 guide = [str(p.relative_to(root)) for p in sorted((root / "docs/guide").glob("*.md"))]
 
 

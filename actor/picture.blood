@@ -109,7 +109,7 @@ pub fn Rehearsal.picture<T: App<A, M, F>, A: std.Portable + std.Storable + std.C
     let calm = ns_of(r.sys.config.calm)
     let now = r.now()
     let seats: Vec<Seat<A, M, F>> = []
-    for i in 0..v.len() { seats.push(v[i].with { mut s => seat_of(s, i.to_u32(), ready, now, calm) }) }
+    for i in 0..v.len() { seats.push(v[i].slot.with { mut s => seat_of(s, i.to_u32(), ready, now, calm) }) }
     Picture { seats, free: r.sys.free.with { mut f => f.clone() }, shutting: r.sys.shutting.load(.Acquire) }
 }
 

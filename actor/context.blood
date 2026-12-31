@@ -15,7 +15,7 @@ pub fn Context.self_ref<A: ?Discard, M: ?Discard, F, P: ?Discard + std.Portable 
 /// together.
 pub fn Context.has_more<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(c: Context<A, M, F>) -> bool {
     let slots = c.sys.slots.view_linear()
-    slots[c.me.slot.to_u64()].with { mut s => s.mail.len > 0 && s.phase == Phase.Running && s.todo != Todo.Held }
+    slots[c.me.slot.to_u64()].slot.with { mut s => s.mail.len > 0 && s.phase == Phase.Running && s.todo != Todo.Held }
 }
 
 /// Sends `msg`. Never waits. A refused message comes back.
@@ -33,11 +33,11 @@ pub fn Context.spawn<A: ?Discard + std.Portable + std.Storable, M: ?Discard + st
     let rank = sys.rank.view_linear()
     // Under the parent's lock, so that a refused spawn never holds a place that somebody else could
     // have used. Nobody but this handler can reach the child before `spawn` returns.
-    let got = slots[c.me.slot.to_u64()].with { mut p => adopt_free(mut p, sys.free, rank) }
+    let got = slots[c.me.slot.to_u64()].slot.with { mut p => adopt_free(mut p, sys.free, rank) }
     match got {
         .Place(k) => {
             let parent = c.me.slot
-            let gen = slots[k.to_u64()].with { mut s => slot_settle(mut s, parent, move state) }
+            let gen = slots[k.to_u64()].slot.with { mut s => slot_settle(mut s, parent, move state) }
             push_actor(sys.ready, c.worker, k)
             .Ok(Ref { to: Id { slot: k, gen } })
         }
@@ -66,7 +66,7 @@ pub fn Context.stop<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std
     let sys = c.sys
     if child.slot.to_u64() >= sys.config.max_actors { return .Err(NotAChild {}) }
     let v = sys.slots.view_linear()
-    let (answer, wake) = v[child.slot.to_u64()].with { mut s => slot_stop_child(mut s, child, c.me.slot) }
+    let (answer, wake) = v[child.slot.to_u64()].slot.with { mut s => slot_stop_child(mut s, child, c.me.slot) }
     if wake { push_actor(sys.ready, c.worker, child.slot) }
     answer
 }

@@ -33,6 +33,8 @@ priv struct Trouble<F> {
     /// Why it ends.
     why: Option<F>,
     failures: u64,
+    /// How often it was started again.
+    restarts: u64,
     /// When it failed or was started again.
     since: u64,
     /// The delay before it starts again, in nanoseconds, and when it is over.
@@ -206,7 +208,7 @@ priv fn slot_break<A: ?Discard, M: ?Discard, F: std.Portable + std.Storable>(mut
 
 /// Takes the box out of its slot, or makes one. The caller puts it back.
 priv fn trouble_of<A: ?Discard, M: ?Discard, F: std.Portable + std.Storable>(mut s: Slot<A, M, F>) -> Box<Trouble<F>> {
-    match move std.mem.take(mut s.trouble) { .Some(b) => move b, .None => Box.new(Trouble<F> { why: .None, failures: 0, since: 0, after: 0, due: 0 }) }
+    match move std.mem.take(mut s.trouble) { .Some(b) => move b, .None => Box.new(Trouble<F> { why: .None, failures: 0, restarts: 0, since: 0, after: 0, due: 0 }) }
 }
 
 /// Counts a failure. `None` means that the actor is stopping, so that there is nothing to decide.
@@ -284,6 +286,7 @@ priv fn slot_restart<A: ?Discard, M: ?Discard, F: std.Portable + std.Storable>(m
     let b = trouble_of(mut s)
     let all = b.view_of_mut()
     all[0].since = now
+    all[0].restarts += 1
     s.trouble = .Some(move b)
 }
 

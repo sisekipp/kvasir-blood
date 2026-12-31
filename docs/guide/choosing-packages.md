@@ -17,6 +17,7 @@ Start with `kvasir.actor` alone. Everything else can come later, and an actor st
 | A sum or a list over all actors that store | [Views](../../persist/README.md#the-events-of-all-actors) in `kvasir.persist` | |
 | Two programs that talk to each other | [`kvasir.remote`](../../remote/README.md) | you really have two programs |
 | Messages that must not get lost, whatever crashes | [`kvasir.delivery`](../../delivery/README.md) | asking for each one is not enough |
+| To see full mailboxes, stuck actors and constant restarts | [`kvasir.insight`](../../insight/README.md) | the program runs for longer than you watch it |
 | Several machines, and one takes over for another | [`kvasir.cluster`](../../cluster/README.md) | one machine is too small, or may not fail |
 
 Each step costs something: more to set up, and more that can go wrong. One program on one machine sends

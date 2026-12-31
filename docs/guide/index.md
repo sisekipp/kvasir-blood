@@ -49,6 +49,7 @@ Each package has a guide with everything it can do. They are the place to look t
 | [`kvasir.remote`](../../remote/README.md) | Actors in another program or on another machine |
 | [`kvasir.delivery`](../../delivery/README.md) | Messages that are kept until they are finished |
 | [`kvasir.cluster`](../../cluster/README.md) | Several programs that work as one |
+| [`kvasir.insight`](../../insight/README.md) | See what the actors of a running program are doing |
 
 ## How finished is it?
 

@@ -135,3 +135,20 @@ test "every order: a question ends in both ways, and always in one" {
     assert f.reaches { p => outcome(p) == .Some(.None) }
     assert !f.reaches({ p => outcome(p) == .Some(.Some(4)) })
 }
+
+fn side(s: Side) -> u8 { match s { .Buyer { .. } => 1, .Seller => 2 } }
+test "every order: a look after each step changes nothing" {
+    let f = every_order<Deal, Deal, Side, Note, u64>(Deal {}, .{ name: "looked at" })
+    f.assert_proved()
+    for i in 0..f.space.states_len() {
+        let .Some(m) = f.space.get_cloned(i) else { continue }
+        let r = replay<Deal, Deal, Side, Note, u64>(Deal {}, [])
+        for s in m.steps {
+            for p in 0..r.system().places() { let _ = r.system().look(p, r.now(), side) }
+            let _ = r.system().workers()
+            assert take_step(r, s)
+        }
+        assert r.picture() == m.now
+        r.close()
+    }
+}

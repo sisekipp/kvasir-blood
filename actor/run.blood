@@ -102,6 +102,6 @@ priv fn wind_up<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Por
     let hunt = hunt_new(0)
     while !sys.over.load(.Acquire) {
         sys.shutdown()
-        if anywhere(sys.ready, mut hunt) is .Some(i) { take_turn(sys, 0, i, handle, decide, renew, finish, discard, now) }
+        if anywhere(sys.ready, mut hunt) is .Some(i) { take_turn(sys, 0, 1, i, handle, decide, renew, finish, discard, now) }
     }
 }

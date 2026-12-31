@@ -51,7 +51,7 @@ It SHALL be possible to look while no worker makes progress, and also during a s
 - **THEN** the look returns, and the run returns after it
 
 ### Requirement: Report by kind
-The observer SHALL put the actors of a look together by kind: how many there are, how many messages wait and the most for one actor, and what was processed, refused and started again since the last look. It SHALL also name the actors with the most waiting messages, up to a number that the application chooses. The size of a report SHALL NOT depend on the number of actors.
+The observer SHALL put the actors of a look together by kind: how many there are, how many messages wait and the most for one actor, and what was processed, refused and started again since the last look. It SHALL also name the actors with the most waiting messages, up to a number that the application chooses. The size of a report SHALL NOT depend on the number of actors, and at most 64 kinds are told apart.
 
 #### Scenario: Two kinds
 - **GIVEN** 1,000 actors of one kind and one of another
@@ -61,7 +61,7 @@ The observer SHALL put the actors of a look together by kind: how many there are
 #### Scenario: An actor whose kind is unknown
 - **GIVEN** an actor that was running at each look so far
 - **WHEN** a report is made
-- **THEN** it is counted under an unknown kind, and named together with the kind of its parent
+- **THEN** it is counted under an unknown kind, and a finding about it names the kind of its parent
 
 ### Requirement: Find a full mailbox
 The observer SHALL report an actor as full if it has refused a message since the last look, or if its mailbox is filled beyond a share that the application chooses.
@@ -72,7 +72,7 @@ The observer SHALL report an actor as full if it has refused a message since the
 - **THEN** the actor is reported as full
 
 ### Requirement: Find an actor that is behind
-The observer SHALL report an actor as behind if its waiting messages would take longer than a limit at the pace since the last look. An actor with waiting messages that has processed nothing SHALL count as behind once this has lasted for the limit.
+The observer SHALL report an actor as behind if its waiting messages would take longer than a limit at the pace since the last look. The pace SHALL count only if messages waited at both looks. An actor with waiting messages that has processed nothing SHALL count as behind once this has lasted for the limit.
 
 #### Scenario: Too slow for its work
 - **GIVEN** a limit of five seconds and an actor that processes ten messages per second
@@ -83,6 +83,11 @@ The observer SHALL report an actor as behind if its waiting messages would take 
 - **GIVEN** the same limit and an actor that processes 100,000 messages per second
 - **WHEN** a thousand messages wait for it
 - **THEN** it is not reported
+
+#### Scenario: Work after a pause
+- **GIVEN** an actor that had nothing to do for ten seconds
+- **WHEN** a hundred messages have just arrived at the next look
+- **THEN** it is not reported, because its pace is not known yet
 
 ### Requirement: Find a slow actor
 The observer SHALL report an actor as slow if a worker has been running it without a break for at least as long as a limit. It SHALL never report one that had a break in between.

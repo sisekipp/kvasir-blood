@@ -1,0 +1,32 @@
+namespace kvasir.insight
+
+/// How often to look.
+@derive(Copy, Eq, Show)
+pub struct Pace {
+    /// Between two glances at the workers.
+    pub glance: std.time.Duration = std.time.Duration { ns: 10_000_000 },
+    /// Between two looks at all actors.
+    pub look: std.time.Duration = std.time.Duration { ns: 10_000_000_000 },
+}
+
+/// Watches a system until it has ended. Call it in the `beside` of `run_beside`, or in a thread of its own next to
+/// other work. It notices the end at the next glance.
+///
+/// `report` gets every report, and `news` what begins and ends, as soon as it is known. Both run in this thread, so
+/// they may take their time: the actors do not wait for them, but the next glance does.
+pub fn observe<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable, K: std.Copy + std.Eq + std.Storable + std.Clone>(
+    sys: kvasir.actor.System<A, M, F>, mut watch: Watch<K>, pace: Pace, kind: (A) -> K, report: (Report<K>) -> (), news: (News<K>) -> (),
+) needs { std.sys.Clock } {
+    let next = std.sys.Clock.now()
+    while sys.is_running() {
+        let now = std.sys.Clock.now()
+        for n in watch.glance(sys, now, kind) { news(n) }
+        if now >= next {
+            let r = watch.look(sys, now, kind)
+            for n in r.news { news(n) }
+            report(r)
+            next = now.saturating_add(if pace.look.ns < 0 { 0 } else { pace.look.ns.to_u64() })
+        }
+        std.sys.Clock.sleep(pace.glance)
+    }
+}

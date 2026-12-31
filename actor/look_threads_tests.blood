@@ -1,0 +1,89 @@
+/// Looks at actors while real workers run them.
+namespace kvasir.actor
+
+@derive(Copy) enum Toil { Work(Ref<Toil>), Stay }
+impl Protocol<Toil> for Toil { fn wrap(move p: Self) -> Toil { p } }
+
+/// Eight actors send each other balls. Somebody looks all the time, and the numbers add up in the end.
+test "look: every event is counted once with several workers" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock = std.sys.Clock.Live } {
+        let heard = std.sync.Atomic.new(0u64)
+        let sum = std.sync.Atomic.new(0u64)
+        let all = std.sync.Atomic.new(0u64)
+        let looks = std.sync.Atomic.new(0u64)
+        run_beside<u64, Toil, u64>(0, .{ workers: 4, max_actors: 9, budget: 3 },
+            { (mut a: u64, move e: Event<Toil, u64>, c: Context<u64, Toil, u64>) -> Result<Next, u64> =>
+                let _ = heard.fetch_add(1, .AcqRel)
+                match e {
+                    .Started => if a == 0 {
+                        let kids: Vec<Ref<Toil>> = []
+                        for i in 1..9u64 { let r: Result<Ref<Toil>, SpawnRefused<u64>> = c.spawn(i * 1000); if r is .Ok(x) { kids.push(x) } }
+                        for i in 0..8u64 { for _ in 0..4 { let _ = c.tell(kids[i], Toil.Work(kids[(i + 3) % 8])) } }
+                    }
+                    .Message(m) => if m is .Work(to) { a += 1; if a % 1000 < 900 { let _ = c.tell(to, Toil.Work(c.self_ref())) } }
+                    _ => {}
+                }
+                .Ok(.Continue)
+            },
+            { (move _a: u64, _x: Exit<u64>) -> Result<(), u64> => .Ok(()) }, { move _m: Toil => () },
+            { sys: System<u64, Toil, u64> =>
+                let before = 0u64
+                let calm = 0u64
+                // At rest: nothing waits, nobody runs, and the number stays the same for a while.
+                while calm < 50 {
+                    let n: u64 = 0
+                    let waits: u64 = 0
+                    for i in 0..sys.places() { if sys.look(i, 0, { (a: u64) -> u64 => a / 1000 }) is .Some(l) { n += l.done.to_u64(); waits += l.mail } }
+                    let runs = 0u64
+                    for w in sys.workers() { if w is .Some(_) { runs += 1 } }
+                    calm = if n == before && waits == 0 && runs == 0 { calm + 1 } else { 0 }
+                    before = n
+                    let _ = looks.fetch_add(1, .Relaxed)
+                    if calm > 0 { std.time.sleep(std.time.Duration { ns: 200_000 }) }
+                }
+                sum.store(before, .Release)
+                // Later the root hears of the end of its children.
+                all.store(heard.load(.Acquire), .Release)
+                sys.shutdown()
+            })
+        assert sum.load(.Acquire) == all.load(.Acquire)
+        assert sum.load(.Acquire) > 5000 && looks.load(.Acquire) >= 50
+    }
+}
+
+/// Both workers are stuck, and somebody can still see where.
+test "look: finds the actors that all workers are stuck in, also during a shutdown" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock = std.sys.Clock.Live } {
+        let free = std.sync.Atomic.new(false)
+        let found = std.sync.Atomic.new(0u64)
+        let named = std.sync.Atomic.new(0u64)
+        run_beside<u64, Toil, u64>(0, .{ workers: 2, max_actors: 4 },
+            { (mut a: u64, move e: Event<Toil, u64>, c: Context<u64, Toil, u64>) -> Result<Next, u64> =>
+                match e {
+                    .Started => if a == 0 { for i in 1..3u64 { let r: Result<Ref<Toil>, SpawnRefused<u64>> = c.spawn(i); if r is .Ok(x) { let _ = c.tell(x, Toil.Stay) } } }
+                    .Message(m) => if m is .Stay { while !free.load(.Acquire) { std.time.sleep(std.time.Duration { ns: 100_000 }) } }
+                    _ => {}
+                }
+                .Ok(.Continue)
+            },
+            { (move _a: u64, _x: Exit<u64>) -> Result<(), u64> => .Ok(()) }, { move _m: Toil => () },
+            { sys: System<u64, Toil, u64> =>
+                for round in 0..2u64 {
+                    while true {
+                        let a = sys.workers()
+                        std.time.sleep(std.time.millis(2))
+                        let b = sys.workers()
+                        if a[0] is .Some(x) { if a[1] is .Some(y) { if a == b && x.place != y.place && x.place + y.place == 3 {
+                            // Its state is with the worker.
+                            if sys.look(x.place, 0, { (_a: u64) -> u8 => 0 }) is .Some(l) { if l.id == x.id && l.kind is .None { let _ = named.fetch_add(1, .AcqRel) } }
+                            break
+                        } } }
+                    }
+                    let _ = found.fetch_add(1, .AcqRel)
+                    if round == 0 { sys.shutdown() }
+                }
+                free.store(true, .Release)
+            })
+        assert found.load(.Acquire) == 2 && named.load(.Acquire) == 2
+    }
+}

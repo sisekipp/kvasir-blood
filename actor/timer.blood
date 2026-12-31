@@ -116,7 +116,7 @@ requires every.ns > 0
 priv fn set_at<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(c: Context<A, M, F>, key: u64, due: u64, every: u64) -> Result<(), TimerRefused> {
     let v = c.sys.slots.view_linear()
     let most: u64 = c.sys.config.mailbox
-    match v[c.me.slot.to_u64()].with({ mut s => slot_set(mut s, key, due, every, most) }) {
+    match v[c.me.slot.to_u64()].slot.with({ mut s => slot_set(mut s, key, due, every, most) }) {
         .Ok(arm) => { if arm { set_alarm(c.sys, Alarm { due, slot: c.me.slot, gen: c.me.gen }) }; .Ok(()) }
         .Err(e) => .Err(e)
     }
@@ -126,7 +126,7 @@ priv fn set_at<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Port
 /// there was none, or if it was to ring once and the handler has been told.
 pub fn Context.cancel_timer<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(c: Context<A, M, F>, key: u64) -> bool {
     let v = c.sys.slots.view_linear()
-    v[c.me.slot.to_u64()].with { mut s => slot_unset(mut s, key) }
+    v[c.me.slot.to_u64()].slot.with { mut s => slot_unset(mut s, key) }
 }
 
 /// Something that rings the timer `key` of this actor, from anywhere. Ringing takes no place in the
@@ -143,7 +143,7 @@ pub fn Context.ring<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std
 priv fn ring_now<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(sys: System<A, M, F>, at: u64, bell: Bell) {
     if bell.to.slot.to_u64() >= sys.config.max_actors { return }
     let v = sys.slots.view_linear()
-    if v[bell.to.slot.to_u64()].with({ mut s => slot_call(mut s, bell) }) { push_actor(sys.ready, at, bell.to.slot) }
+    if v[bell.to.slot.to_u64()].slot.with({ mut s => slot_call(mut s, bell) }) { push_actor(sys.ready, at, bell.to.slot) }
 }
 /// True if the actor has to be put into a queue.
 priv fn slot_call<A: ?Discard, M: ?Discard, F: std.Portable + std.Storable>(mut s: Slot<A, M, F>, bell: Bell) -> bool {

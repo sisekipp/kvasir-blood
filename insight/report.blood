@@ -1,0 +1,152 @@
+namespace kvasir.insight
+
+/// From when on something is worth saying.
+@derive(Copy, Eq, Show)
+pub struct Rules {
+    /// A mailbox is full from this many percent of `Config.mailbox` on, or as soon as it has refused a message.
+    pub full: Percent = 80,
+    /// An actor is behind if the messages that wait would take it longer than this.
+    pub behind: std.time.Duration = std.time.Duration { ns: 5_000_000_000 },
+    /// An actor is slow if a worker runs it for this long without a break.
+    pub slow: std.time.Duration = std.time.Duration { ns: 100_000_000 },
+    /// An actor keeps failing from this many failures in a row on.
+    pub failing: Count = 5,
+}
+pub type Percent = u64 where self >= 1 && self <= 100
+pub type Count = u64 where self >= 1
+
+/// What is wrong with an actor.
+@derive(Copy, Eq, Show)
+pub enum Trouble {
+    /// Its mailbox is full or nearly so: this many messages wait, of at most `limit`, and `refused` have been sent
+    /// back since the last look.
+    Full { mail: u64, limit: u64, refused: u64 },
+    /// It does not keep up: this many messages wait, and at its present pace they need `wait`. `None` if it has
+    /// not done anything for too long.
+    Behind { mail: u64, wait: Option<std.time.Duration> },
+    /// A worker has been running it at least for this long without a break.
+    Slow { lasts: std.time.Duration },
+    /// This many failures in a row, and how long it still waits before it starts again, if it does.
+    Failing { failures: u64, again: Option<std.time.Duration> },
+}
+/// The sort of a `Trouble`, from 0 to 3, and its name.
+pub fn Trouble.sort(t: Trouble) -> u64 { match t { .Full { .. } => 0, .Behind { .. } => 1, .Slow { .. } => 2, .Failing { .. } => 3 } }
+pub fn Trouble.name(t: Trouble) -> str { name_of(t.sort()) }
+pub fn name_of(sort: u64) -> str { match sort { 0 => "full", 1 => "behind", 2 => "slow", _ => "failing" } }
+
+/// Something is wrong with this actor.
+@derive(Copy, Eq, Show)
+pub struct Finding<K> {
+    pub id: kvasir.actor.Id,
+    /// `None` if a worker was running it at every look so far. `parent` helps to find out who it is.
+    pub kind: Option<K>,
+    pub parent: Option<K>,
+    /// As it was the last time.
+    pub trouble: Trouble,
+    /// When it was found, by the clock of the system.
+    pub since: u64,
+}
+
+/// A finding begins, or it ends because it is over or the actor has ended.
+@derive(Copy, Eq, Show)
+pub enum News<K> { Begins(Finding<K>), Ends { finding: Finding<K>, lasted: std.time.Duration } }
+
+/// All actors of one kind.
+@derive(Copy, Eq, Show)
+pub struct Line<K> {
+    /// `None` stands for all whose kind is not known.
+    pub kind: Option<K>,
+    pub actors: u64 = 0,
+    /// The messages that wait for all of them, and for the one with the most.
+    pub mail: u64 = 0,
+    pub longest: u64 = 0,
+    /// Events, refused messages and restarts since the last report.
+    pub done: u64 = 0,
+    pub refused: u64 = 0,
+    pub restarts: u64 = 0,
+    /// How many of the glances since the last report have found a worker with one of them, in thousandths. All
+    /// workers together are 1,000.
+    pub share: u64 = 0,
+}
+
+/// What `Watch.look` has seen.
+pub struct Report<K> {
+    /// The time of the look, and how long the one before is ago. This is zero for the first one.
+    pub at: u64,
+    pub span: std.time.Duration,
+    /// In the order in which the kinds were found. A kind stays here when its last actor has ended.
+    pub lines: Vec<Line<K>>,
+    /// The actors with the most messages, the one with the most first.
+    pub longest: Vec<kvasir.actor.Look<K>>,
+    /// What has begun or ended since the last look, without what `glance` has told already.
+    pub news: Vec<News<K>>,
+    /// What is wrong now, the oldest first.
+    pub open: Vec<Finding<K>>,
+    /// More of them that are not in `open`, by `Trouble.sort`.
+    pub more: Vec<u64>,
+    /// All messages that went to `discard` and all restarts since the system runs.
+    pub discarded: u64,
+    pub restarts: u64,
+}
+
+pub fn Report.actors<K>(r: Report<K>) -> u64 { let n: u64 = 0; for l in r.lines { n += l.actors }; n }
+
+priv const SPACE: std.text.Char = std.text.Char(32)
+
+/// The text of a kind. A derived `Show` of an enum puts the type in front, as in `Kind.Order`. This is left out.
+pub fn kind_text<K: std.Show>(kind: K) -> str {
+    let all = "$kind"
+    let .Ok(at) = try all.find(".") else { return all }
+    if capital(all, 0) && capital(all, at + 1) { all[at + 1..].clone() } else { all }
+}
+priv fn capital(s: str, at: u64) -> bool { let i: u64 = 0; for c in std.text.chars(s) { if i == at { return c >= 65 && c <= 90 }; i += 1 }; false
+}
+priv fn kind_name<K: std.Show>(k: Option<K>) -> str { if k is .Some(x) { kind_text(x) } else { "?" } }
+/// A short duration in words: `78 s`, `4.2 ms`.
+priv fn spell(d: std.time.Duration) -> str {
+    let ns = if d.ns < 0 { 0u64 } else { d.ns.to_u64() }
+    for u in [(1_000_000_000u64, "s"), (1_000_000u64, "ms"), (1_000u64, "µs")] {
+        if ns >= u.0 { return if ns >= 10 * u.0 { "${ns / u.0} ${u.1}" } else { "${ns / u.0}.${ns % u.0 / (u.0 / 10)} ${u.1}" } }
+    }
+    "$ns ns"
+}
+
+pub fn Finding.text<K: std.Show + std.Copy>(f: Finding<K>) -> str {
+    let who = if f.kind is .None && f.parent is .Some(p) { "${f.id} (?, a child of ${kind_text(p)})" } else { "${f.id} (${kind_name(f.kind)})" }
+    let what = match f.trouble {
+        .Full { mail, limit, refused } => if refused == 0 { "$mail of $limit messages wait" } else { "$mail of $limit messages wait, $refused refused" }
+        .Behind { mail, wait } => if wait is .Some(w) { "$mail messages wait, about ${spell(w)}" } else { "$mail messages wait, and nothing happens" }
+        .Slow { lasts } => "for ${spell(lasts)} without a break"
+        .Failing { failures, again } => if again is .Some(a) { "$failures failures in a row, starts again in ${spell(a)}" } else { "$failures failures in a row" }
+    }
+    "${f.trouble.name()}: $who, $what"
+}
+/// One line for a log.
+pub fn News.text<K: std.Show + std.Copy>(n: News<K>) -> str {
+    match n {
+        .Begins(f) => f.text()
+        .Ends { finding, lasted } => "over: ${finding.id} (${kind_name(finding.kind)}) was ${finding.trouble.name()} for ${spell(lasted)}"
+    }
+}
+
+priv fn width(s: str) -> u64 { let n: u64 = 0; for _ in s.chars() { n += 1 }; n }
+
+/// A table for a terminal, and below it what is wrong.
+pub fn Report.text<K: std.Show + std.Copy>(r: Report<K>) -> str {
+    let rows: Vec<Vec<str>> = [["kind", "actors", "waiting", "longest", "events/s", "refused", "restarts", "time"]]
+    for l in r.lines {
+        let pace = if r.span.ns <= 0 { "-" } else { "${(l.done.to_f64() * 1e9 / r.span.ns.to_f64()).round().to_u64()}" }
+        rows.push([kind_name(l.kind), "${l.actors}", "${l.mail}", "${l.longest}", pace, "${l.refused}", "${l.restarts}", "${l.share / 10}.${l.share % 10} %"])
+    }
+    let wide: Vec<u64> = [0, 0, 0, 0, 0, 0, 0, 0]
+    for row in rows { for i in 0..8 { wide[i] = std.num.max(wide[i], width(row[i])) } }
+    let out = ""
+    for row in rows {
+        std.text.push_pad_end(mut out, row[0], wide[0], SPACE)
+        for i in 1..8 { out.push("  "); std.text.push_pad_start(mut out, row[i], wide[i], SPACE) }
+        out.push("\n")
+    }
+    for f in r.open { out.push(f.text()); out.push("\n") }
+    for i in 0..r.more.len() { if r.more[i] > 0 { out.push("${r.more[i]} more are ${name_of(i)}\n") } }
+    out
+}

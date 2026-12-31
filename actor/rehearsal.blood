@@ -73,8 +73,8 @@ pub fn Rehearsal.start<T, A: ?Discard + std.Portable + std.Storable, M: ?Discard
 /// others, with `next_of`. Traps if the system is full or was shut down.
 pub fn Rehearsal.part<T, A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(r: Rehearsal<T, A, M, F>) -> Context<A, M, F> {
     let v = r.sys.slots.view_linear()
-    let k = match v[0].with({ mut p => adopt_free(mut p, r.sys.free, r.sys.rank.view_linear()) }) { .Place(k) => k, .NoPlace | .Stops => { stuck(false); 0 } }
-    let gen = v[k.to_u64()].with { mut s => s.parent = ROOT.slot; s.phase = .Running; s.todo = .Nothing; s.shutdown = false; s.scheduled = true; s.gen }
+    let k = match v[0].slot.with({ mut p => adopt_free(mut p, r.sys.free, r.sys.rank.view_linear()) }) { .Place(k) => k, .NoPlace | .Stops => { stuck(false); 0 } }
+    let gen = v[k.to_u64()].slot.with { mut s => s.parent = ROOT.slot; s.phase = .Running; s.todo = .Nothing; s.shutdown = false; s.scheduled = true; s.gen }
     let me = Id { slot: k, gen }
     r.parts.with { mut p => p.push(me) }
     Context<A, M, F> { sys: r.sys, worker: 0, me }
@@ -94,8 +94,8 @@ pub fn Rehearsal.next_of<T: App<A, M, F>, A: ?Discard + std.Portable + std.Stora
     r.tend()
     let v = r.sys.slots.view_linear()
     let place = part.me.slot.to_u64()
-    if v[place].with({ mut s => s.gen != part.me.gen }) { return .None }
-    let (chore, none) = v[place].with { mut s => let x = slot_rare(mut s, .None, false, false); s.scheduled = true; move x }
+    if v[place].slot.with({ mut s => s.gen != part.me.gen }) { return .None }
+    let (chore, none) = v[place].slot.with { mut s => let x = slot_rare(mut s, .None, false, false); s.scheduled = true; move x }
     gone(move none)
     match move chore { .Handle(e) => .Some(move e), .Finish(_) | .Close | .Renew | .Rest => .None }
 }
@@ -113,6 +113,10 @@ pub fn Rehearsal.ask_as<T, A: ?Discard + std.Portable + std.Storable, M: ?Discar
 /// The time since the beginning, in nanoseconds.
 pub fn Rehearsal.now<T, A: ?Discard, M: ?Discard, F>(r: Rehearsal<T, A, M, F>) -> u64 { r.time.load(.Acquire) }
 
+/// The system, as code beside the actors has it in `run_beside`. So a test can try such code, or look at the
+/// actors with `System.look`.
+pub fn Rehearsal.system<T, A: ?Discard, M: ?Discard, F>(r: Rehearsal<T, A, M, F>) -> view System<A, M, F> { r.sys }
+
 /// How many times an actor was started again.
 pub fn Rehearsal.restarts<T, A: ?Discard, M: ?Discard, F>(r: Rehearsal<T, A, M, F>) -> u64 { r.sys.restarts.load(.Acquire) }
 
@@ -123,7 +127,7 @@ pub fn Rehearsal.ready<T: App<A, M, F>, A: ?Discard + std.Portable + std.Storabl
     let v = r.sys.slots.view_linear()
     let all = r.ready.with { mut q => q.clone() }
     let out: Vec<Id> = []
-    for i in all { out.push(Id { slot: i, gen: v[i.to_u64()].with { mut s => s.gen } }) }
+    for i in all { out.push(Id { slot: i, gen: v[i.to_u64()].slot.with { mut s => s.gen } }) }
     out
 }
 
@@ -135,7 +139,7 @@ priv fn Rehearsal.collect<T, A: ?Discard + std.Portable + std.Storable, M: ?Disc
     let new: Vec<u32> = []
     for k in 0..q.len() { q[k].value.with { mut d => while d.pop_front() is .Some(i) { new.push(i) } } }
     for i in new {
-        if v[i.to_u64()].with({ mut s => slot_quiet(mut s) }) { continue }
+        if v[i.to_u64()].slot.with({ mut s => slot_quiet(mut s) }) { continue }
         r.ready.with { mut all => all.push(i) }
     }
 }
@@ -162,10 +166,10 @@ pub fn Rehearsal.turn<T: App<A, M, F>, A: ?Discard + std.Portable + std.Storable
     r.tend()
     r.collect()
     let v = r.sys.slots.view_linear()
-    if v[id.slot.to_u64()].with({ mut s => s.gen != id.gen }) { return false }
+    if v[id.slot.to_u64()].slot.with({ mut s => s.gen != id.gen }) { return false }
     let found = r.ready.with { mut q => let n = q.len(); q.retain { i => i != id.slot }; q.len() < n }
     if !found { return false }
-    take_turn(r.sys, 0, id.slot,
+    take_turn(r.sys, 0, 1, id.slot,
         { (mut a: A, move e: Event<M, F>, c: Context<A, M, F>) -> Result<Next, F> => r.app.handle(r.now(), mut a, move e, c) },
         { (a: A, f: F, p: Past) -> Directive => r.app.decide(a, f, p) },
         { (move a: A) -> A => r.app.renew(move a) },
@@ -243,7 +247,7 @@ priv fn Rehearsal.next_due<T, A: ?Discard + std.Portable + std.Storable, M: ?Dis
     while true {
         let first = r.sys.ready.alarms.with { mut h => if h.peek_view() is .Some(x) { Option<Alarm>.Some(x.value) } else { Option<Alarm>.None } }
         let .Some(a) = first else { return NEVER }
-        if v[a.slot.to_u64()].with({ mut s => s.gen == a.gen && slot_waits(s, a.due) }) { return a.due }
+        if v[a.slot.to_u64()].slot.with({ mut s => s.gen == a.gen && slot_waits(s, a.due) }) { return a.due }
         r.sys.ready.alarms.with { mut h => let _ = h.pop(); let _ = set_next(r.sys.ready, h) }
     }
     NEVER
@@ -263,20 +267,20 @@ priv fn Rehearsal.tend<T: App<A, M, F>, A: ?Discard + std.Portable + std.Storabl
 /// True if this actor is stopping and has no children left.
 priv fn Rehearsal.tend_one<T: App<A, M, F>, A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(r: Rehearsal<T, A, M, F>, id: Id) -> bool {
     let v = r.sys.slots.view_linear()
-    let first = v[id.slot.to_u64()].with { mut s => if s.phase == Phase.Stopping { s.phase = .Closed; true } else { false } }
+    let first = v[id.slot.to_u64()].slot.with { mut s => if s.phase == Phase.Stopping { s.phase = .Closed; true } else { false } }
     if first { close_actor(r.sys, 0, id.slot, { move m: M => r.app.discard(move m) }) }
-    v[id.slot.to_u64()].with { mut s => s.phase == Phase.Closed && (if s.family is .Some(f) { f.view().kids.len() == 0 } else { true }) }
+    v[id.slot.to_u64()].slot.with { mut s => s.phase == Phase.Closed && (if s.family is .Some(f) { f.view().kids.len() == 0 } else { true }) }
 }
 
 /// Like `system_new`, but the test plays the root, which has no state and never gets a turn. This
 /// is a copy, because sharing the code with `system_new` changes programs without a rehearsal.
 priv fn system_played<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(config: Config) -> System<A, M, F> {
-    let slots: Vec<Mutex<Slot<A, M, F>>> = Vec.new_linear()
+    let slots: Vec<Nook<A, M, F>> = Vec.new_linear()
     let rank: Vec<std.sync.Atomic<u32>> = Vec.new_linear()
     let free: Vec<u32> = []
     for i in 0..config.max_actors {
         let root = i == 0
-        slots.push_linear(Mutex.new(Slot<A, M, F> {
+        slots.push_linear(nook_new(Slot<A, M, F> {
             state: .None, mail: mail_new(), family: .None, trouble: .None, gen: ROOT.gen, parent: NOBODY,
             phase: if root { .Running } else { .Free }, todo: if root { .Nothing } else { .Start }, scheduled: root, shutdown: false,
         }))
@@ -285,6 +289,7 @@ priv fn system_played<A: ?Discard + std.Portable + std.Storable, M: ?Discard + s
     }
     System<A, M, F> {
         slots, free: Mutex.new(move free), callers: Mutex.new(Callers<M> { waiting: Vec.new_linear(), last: 0 }), rank, ready: scheduler_new(config.workers),
+        booths: booths_new(config.workers),
         shutting: std.sync.Atomic.new(false), over: std.sync.Atomic.new(false),
         discarded: std.sync.Atomic.new(0u64), restarts: std.sync.Atomic.new(0u64), result: Mutex.new(Option<Exit<F>>.None), config,
     }

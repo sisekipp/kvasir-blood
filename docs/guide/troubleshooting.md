@@ -27,7 +27,7 @@ Blood's compiler refuses a lot, and usually says what to do. These are the messa
 
 ## It stands still
 
-**Nothing happens at all.** All workers are probably busy waiting. Look for `sleep`, `sys.ask` or a slow call in a handler. [Do slow work](recipes.md#do-slow-work) says where that belongs.
+**Nothing happens at all.** All workers are probably busy waiting. [`kvasir.insight`](../../insight/README.md) names the actors that they are stuck in. Look for `sleep`, `sys.ask` or a slow call in a handler. [Do slow work](recipes.md#do-slow-work) says where that belongs.
 
 **The program does not end.** `run` returns when the first actor has ended. Somebody has to return `.Stop` there or call `shutdown`. After that, it waits for handlers that are still working.
 

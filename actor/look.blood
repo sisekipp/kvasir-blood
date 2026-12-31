@@ -1,0 +1,111 @@
+namespace kvasir.actor
+
+/// What can be seen of one actor from outside, while it lives. `K` is what the application calls its kind.
+@derive(Copy, Eq, Show)
+pub struct Look<K> {
+    pub id: Id,
+    /// The place of its parent, as in `System.look`. `None` for the root.
+    pub parent: Option<u64>,
+    /// `None` if a worker is running the actor right now, because then its state is not here.
+    pub kind: Option<K>,
+    pub condition: Condition,
+    /// The messages that wait.
+    pub mail: u64,
+    /// How many events its handler has got. After four billion this begins again at zero, so only the difference
+    /// between two looks says something: `later.done.wrapping_sub(earlier.done)`.
+    pub done: u32,
+    /// How many messages were refused because its mailbox was full. The same goes for this number.
+    pub refused: u32,
+    /// How often it was started again.
+    pub restarts: u64,
+    /// How many failures there were in a row, as `Past.failures` counts them. Zero after a calm time.
+    pub failures: u64,
+}
+
+/// Where an actor is in its life, seen from outside.
+@derive(Copy, Eq, Show)
+pub enum Condition {
+    Running,
+    /// Has failed, and waits for its children to end.
+    Restarting,
+    /// Has failed, and starts again when the clock of the system shows `due`, in nanoseconds.
+    Waiting { due: u64 },
+    /// Takes no more messages, and ends soon or when its children have ended.
+    Stopping,
+}
+
+/// What a worker is running.
+@derive(Copy, Eq, Show)
+pub struct Busy {
+    /// Tells the turns of one worker apart. Who finds the same number twice knows that the worker was in this turn
+    /// all the time in between.
+    pub turn: u64,
+    /// The place of the actor, as in `System.look`.
+    pub place: u64,
+    /// The actor that lives there. It may be the next one already if the turn has ended in the meantime. This is
+    /// not so if the turn is still the same the next time.
+    pub id: Id,
+}
+
+/// How many places there are, which is `Config.max_actors`.
+pub fn System.places<A: ?Discard, M: ?Discard, F>(sys: System<A, M, F>) -> u64 { sys.config.max_actors }
+/// How the system was set up.
+pub fn System.config<A: ?Discard, M: ?Discard, F>(sys: System<A, M, F>) -> Config { sys.config }
+/// How many messages have gone to `discard` so far.
+pub fn System.discarded<A: ?Discard, M: ?Discard, F>(sys: System<A, M, F>) -> u64 { sys.discarded.load(.Acquire) }
+/// How many times an actor was started again so far.
+pub fn System.restarts<A: ?Discard, M: ?Discard, F>(sys: System<A, M, F>) -> u64 { sys.restarts.load(.Acquire) }
+
+/// Looks at the actor in one place. `None` if nobody lives there.
+///
+/// It holds up the actor for as long as one other sender would. `kind` is called in this time, so it should do
+/// no more than look at a field. `now` is the time of `std.sys.Clock`.
+///
+/// Several looks are not one moment: in between, the others go on.
+pub fn System.look<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable, K: std.Copy + std.Storable>(
+    sys: System<A, M, F>, place: u64, now: u64, kind: (A) -> K,
+) -> Option<Look<K>> {
+    if place >= sys.config.max_actors { return .None }
+    let v = sys.slots.view_linear()
+    let calm = ns_of(sys.config.calm)
+    patient(v[place].slot)
+    v[place].slot.with { mut s => slot_look(s, v[place].deeds, place, now, calm, kind) }
+}
+
+priv fn slot_look<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable, K: std.Copy + std.Storable>(
+    s: Slot<A, M, F>, d: Deeds, place: u64, now: u64, calm: u64, kind: (A) -> K,
+) -> Option<Look<K>> {
+    if s.phase == Phase.Free { return .None }
+    let restarts: u64 = 0
+    let failures: u64 = 0
+    let due: u64 = 0
+    if s.trouble is .Some(b) {
+        restarts = b.view().restarts
+        due = b.view().due
+        // As `slot_judge` would count them.
+        if s.phase != Phase.Running || now.saturating_sub(b.view().since) < calm { failures = b.view().failures }
+    }
+    let what: Option<K> = if s.state is .Some(a) { .Some(kind(a)) } else { .None }
+    .Some(Look<K> {
+        id: Id { slot: place.to_u32(), gen: s.gen },
+        parent: if s.parent == NOBODY { .None } else { .Some(s.parent.to_u64()) },
+        kind: what,
+        condition: match s.phase { .Running | .Free => .Running, .Restarting => .Restarting, .Waiting => .Waiting { due }, .Stopping | .Closed => .Stopping },
+        mail: s.mail.len.to_u64(), done: d.done.load(.Relaxed), refused: d.refused.load(.Relaxed), restarts, failures,
+    })
+}
+
+/// What each worker is running right now, or `None` if it looks for work.
+pub fn System.workers<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(sys: System<A, M, F>) -> Vec<Option<Busy>> {
+    let booths = sys.booths.view_linear()
+    let v = sys.slots.view_linear()
+    let out: Vec<Option<Busy>> = []
+    for w in 0..sys.config.workers {
+        let seen = booths[w].value.now.load(.Acquire)
+        if seen == 0 { out.push(.None); continue }
+        let place = (seen & 0xFFFF_FFFF) - 1
+        let gen = v[place].slot.with { mut s => s.gen }
+        out.push(.Some(Busy { turn: seen, place, id: Id { slot: place.to_u32(), gen } }))
+    }
+    out
+}

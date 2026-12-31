@@ -167,7 +167,7 @@ test "await: pictures tell whether an actor waits" {
     r.settle()
     let one = r.picture()
     let v = r.sys.slots.view_linear()
-    v[a.id().slot.to_u64()].with { mut s => s.todo = .News }
+    v[a.id().slot.to_u64()].slot.with { mut s => s.todo = .News }
     assert one != r.picture() && one.hash() != r.picture().hash()
     r.close()
 }

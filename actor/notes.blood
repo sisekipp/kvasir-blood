@@ -1,0 +1,52 @@
+namespace kvasir.actor
+
+/// What a worker is running: the number of its turn in the upper half, and the place of the actor
+/// plus one in the lower half. Zero between two turns. Both are in one number, so that nobody sees
+/// the place of one turn with the number of another.
+///
+/// Who finds the same number twice knows that the worker was in this turn all the time.
+priv struct Booth { now: std.sync.Atomic<u64> }
+
+/// What an actor has done. This is not in its slot, because the slot has to stay in registers.
+///
+/// Both numbers begin again at zero after four billion. Only the difference between two looks counts.
+priv struct Deeds {
+    /// Events that its handler has got. Only the worker that runs the actor writes this.
+    done: std.sync.Atomic<u32>,
+    /// Messages that did not fit into the mailbox. Changed under the lock of the slot.
+    refused: std.sync.Atomic<u32>,
+}
+
+priv fn booths_new(workers: u64) -> Vec<std.sync.CachePadded<Booth>> {
+    let v: Vec<std.sync.CachePadded<Booth>> = Vec.new_linear()
+    for _ in 0..workers { v.push_linear(std.sync.CachePadded.new(Booth { now: std.sync.Atomic.new(0u64) })) }
+    move v
+}
+priv fn booths_close(move v: Vec<std.sync.CachePadded<Booth>>) { v.drain_with() { move p => { let _ = p.into_inner() } } }
+
+/// The place of an actor: its slot, and beside it what it has done. The two are next to each other on purpose. In a
+/// list of their own the numbers of eight actors would share a cache line, and the workers would take it away from each
+/// other with every message.
+priv struct Nook<A, M, F> { slot: Mutex<Slot<A, M, F>>, deeds: Deeds }
+
+priv fn nook_new<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(move s: Slot<A, M, F>) -> Nook<A, M, F> {
+    Nook<A, M, F> { slot: Mutex.new(move s), deeds: Deeds { done: std.sync.Atomic.new(0u32), refused: std.sync.Atomic.new(0u32) } }
+}
+priv fn nook_close<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(move n: Nook<A, M, F>) -> Slot<A, M, F> {
+    let Nook { slot, .. } = move n
+    slot.into_inner()
+}
+
+/// The worker begins its turn number `turn` with the actor in `place`.
+@inline
+priv fn booth_begin(p: Booth, turn: u64, place: u32) { p.now.store((turn << 32) | (place.to_u64() + 1), .Release) }
+/// The worker is done with this turn. Somebody else may already run the same actor.
+@inline
+priv fn booth_end(p: Booth) { p.now.store(0, .Release) }
+
+/// One more event. It is written before the handler runs, while the worker has the actor for sure.
+@inline
+priv fn deeds_done(t: Deeds) { t.done.store(t.done.load(.Relaxed).wrapping_add(1), .Relaxed) }
+priv fn deeds_refuse(t: Deeds) { let _ = t.refused.fetch_add(1, .Relaxed) }
+/// The next actor in this place begins at zero. Runs under the lock of the slot.
+priv fn deeds_clear(t: Deeds) { t.done.store(0, .Relaxed); t.refused.store(0, .Relaxed) }

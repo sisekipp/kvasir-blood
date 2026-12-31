@@ -1,0 +1,322 @@
+/// The observer on a rehearsal, so that each number is known in advance.
+namespace kvasir.insight
+
+@derive(Copy, Eq, Hash, Show) enum Kind { Shop, Order, Mailer }
+@derive(Copy, Eq, Hash, Show) struct Worker { kind: Kind, last: u64 = 0 }
+@derive(Copy, Eq, Hash, Show) enum Job { Note(u64), Fail(u64), Hire(Kind), Halt, Doze(u64) }
+impl kvasir.actor.Protocol<Job> for Job { fn wrap(move p: Self) -> Job { p } }
+
+fn labour(mut a: Worker, e: kvasir.actor.Event<Job, u64>, c: kvasir.actor.Context<Worker, Job, u64>) -> Result<kvasir.actor.Next, u64> {
+    if e is .Message(m) { match m {
+        .Note(n) => a.last = n
+        .Fail(n) => { return .Err(n) }
+        .Hire(k) => { let _: Result<kvasir.actor.Ref<Job>, kvasir.actor.SpawnRefused<Worker>> = c.spawn(Worker { kind: k }) }
+        .Halt => { return .Ok(.Stop) }
+        .Doze(_) => {}
+    } }
+    .Ok(.Continue)
+}
+/// A failure names its delay in milliseconds.
+@derive(Copy) struct Works {}
+impl kvasir.actor.App<Worker, Job, u64> for Works {
+    fn handle(_app: Self, _now: u64, mut a: Worker, move e: kvasir.actor.Event<Job, u64>, c: kvasir.actor.Context<Worker, Job, u64>) -> Result<kvasir.actor.Next, u64> { labour(mut a, e, c) }
+    fn decide(_app: Self, _a: Worker, f: u64, _p: kvasir.actor.Past) -> kvasir.actor.Directive { .Restart { after: std.time.millis(f.to_i64()) } }
+    fn renew(_app: Self, move a: Worker) -> Worker { a }
+    fn finish(_app: Self, move _a: Worker, _x: kvasir.actor.Exit<u64>) -> Result<(), u64> { .Ok(()) }
+    fn discard(_app: Self, move _m: Job) {}
+}
+fn kind_of(a: Worker) -> Kind { a.kind }
+fn works(places: u64, mailbox: u64) -> kvasir.actor.Rehearsal<Works, Worker, Job, u64> { kvasir.actor.Rehearsal.open(Works {}, .{ max_actors: kvasir.actor.MaxActors(places), mailbox: kvasir.actor.MailboxSize(mailbox) }) }
+fn look(mut w: Watch<Kind>, r: kvasir.actor.Rehearsal<Works, Worker, Job, u64>) -> Report<Kind> { w.look(r.system(), r.now(), kind_of) }
+fn line(r: Report<Kind>, k: Kind) -> Line<Kind> { for l in r.lines { if l.kind == .Some(k) { return l } }; Line<Kind> { kind: .Some(k) } }
+/// What is wrong now, as pairs of an actor and the sort.
+fn wrong(r: Report<Kind>) -> Vec<(str, str)> { let out: Vec<(str, str)> = []; for f in r.open { out.push(("${f.id}", f.trouble.name())) }; out }
+
+test "report: actors, messages and events by kind" {
+    let r = works(8, 10)
+    let w: Watch<Kind> = Watch.new()
+    let a: kvasir.actor.Ref<Job> = r.start(Worker { kind: .Order })
+    let b: kvasir.actor.Ref<Job> = r.start(Worker { kind: .Order })
+    let m: kvasir.actor.Ref<Job> = r.start(Worker { kind: .Mailer })
+    for i in 0..3u64 { let _ = r.me().tell(a, Job.Note(i)) }
+    let _ = r.me().tell(b, Job.Note(1))
+    let one = look(mut w, r)
+    assert one.span.ns == 0 && one.actors() == 4
+    assert line(one, .Order) == Line<Kind> { kind: .Some(.Order), actors: 2, mail: 4, longest: 3 }
+    assert line(one, .Mailer) == Line<Kind> { kind: .Some(.Mailer), actors: 1 }
+    assert one.longest.len() == 2 && one.longest[0].id == a.id() && one.longest[1].mail == 1
+    r.advance(std.time.seconds(2))
+    let two = look(mut w, r)
+    // `Started` is one of the events.
+    assert two.span == std.time.seconds(2)
+    assert line(two, .Order) == Line<Kind> { kind: .Some(.Order), actors: 2, done: 6 }
+    assert line(two, .Mailer).done == 1 && two.longest.len() == 0
+    // The numbers are those since the last report, and a kind stays when its actors have ended.
+    let _ = r.me().tell(m, Job.Halt)
+    r.settle()
+    let three = look(mut w, r)
+    assert line(three, .Order).done == 0 && line(three, .Mailer) == Line<Kind> { kind: .Some(.Mailer) }
+    r.close()
+}
+
+test "report: an actor that has taken the place of another one between two looks" {
+    let r = works(2, 10)
+    let w: Watch<Kind> = Watch.new(.{ failing: 1 })
+    let a: kvasir.actor.Ref<Job> = r.start(Worker { kind: .Order })
+    let _ = r.me().tell(a, Job.Fail(0))
+    for i in 0..5u64 { let _ = r.me().tell(a, Job.Note(i)) }
+    r.settle()
+    let one = look(mut w, r)
+    assert line(one, .Order) == Line<Kind> { kind: .Some(.Order), actors: 1, done: 8, restarts: 1 } && one.open.len() == 1
+    let _ = r.me().tell(a, Job.Halt)
+    r.settle()
+    let b: kvasir.actor.Ref<Job> = r.start(Worker { kind: .Mailer })
+    for i in 0..3u64 { let _ = r.me().tell(b, Job.Note(i)) }
+    r.settle()
+    // The end of the old one is told, and nothing of it is counted for the new one.
+    let two = look(mut w, r)
+    assert line(two, .Mailer) == Line<Kind> { kind: .Some(.Mailer), actors: 1, done: 4 } && line(two, .Order).actors == 0
+    assert two.open.len() == 0 && two.news.len() == 1
+    r.close()
+}
+
+test "full: at the share, and after a refusal that nobody has seen" {
+    let r = works(3, 10)
+    let w: Watch<Kind> = Watch.new()
+    let a: kvasir.actor.Ref<Job> = r.start(Worker { kind: .Order })
+    for i in 0..7u64 { let _ = r.me().tell(a, Job.Note(i)) }
+    assert look(mut w, r).open.len() == 0
+    let _ = r.me().tell(a, Job.Note(7))
+    let x = look(mut w, r)
+    assert x.open.len() == 1 && x.open[0].trouble == Trouble.Full { mail: 8, limit: 10, refused: 0 } && x.open[0].kind == .Some(.Order)
+    assert x.news.len() == 1 && x.news[0] is .Begins(_)
+    r.settle()
+    let y = look(mut w, r)
+    assert y.open.len() == 0 && y.news.len() == 1 && y.news[0] is .Ends { .. }
+    // Full for a moment, and empty again before anybody looks.
+    for i in 0..13u64 { let _ = r.me().tell(a, Job.Note(i)) }
+    r.settle()
+    let z = look(mut w, r)
+    assert z.open.len() == 1 && z.open[0].trouble == Trouble.Full { mail: 0, limit: 10, refused: 3 }
+    assert line(z, .Order).refused == 3
+    r.close()
+}
+
+test "behind: by the pace, not by the number of messages" {
+    let r = works(3, 1000)
+    let w: Watch<Kind> = Watch.new()
+    let a: kvasir.actor.Ref<Job> = r.start(Worker { kind: .Order })
+    let fast: kvasir.actor.Ref<Job> = r.start(Worker { kind: .Mailer })
+    r.settle()
+    for i in 0..200u64 { let _ = r.me().tell(a, Job.Note(i)) }
+    for i in 0..700u64 { let _ = r.me().tell(fast, Job.Note(i)) }
+    assert look(mut w, r).open.len() == 0
+    // In ten seconds one of them does 100, and the other 600.
+    for _ in 0..100 { let _ = r.turn(a.id()) }
+    for _ in 0..600 { let _ = r.turn(fast.id()) }
+    let x = later(mut w, r, 10)
+    assert wrong(x) == [("${a.id()}", "behind")]
+    assert x.open[0].trouble == Trouble.Behind { mail: 100, wait: .Some(std.time.seconds(10)) }
+    r.settle()
+    assert later(mut w, r, 20).open.len() == 0
+    r.close()
+}
+/// The actors of a rehearsal rest while its time passes. For the observer it can pass anyway.
+fn later(mut w: Watch<Kind>, r: kvasir.actor.Rehearsal<Works, Worker, Job, u64>, seconds: u64) -> Report<Kind> { w.look(r.system(), r.now() + seconds * 1_000_000_000, kind_of) }
+
+test "behind: nothing happens for too long" {
+    let r = works(3, 1000)
+    let w: Watch<Kind> = Watch.new()
+    let a: kvasir.actor.Ref<Job> = r.start(Worker { kind: .Order })
+    let _ = later(mut w, r, 0)
+    let _ = r.me().tell(a, Job.Note(1))
+    // The message is new, then it has waited for four seconds, then for five.
+    assert later(mut w, r, 10).open.len() == 0
+    assert later(mut w, r, 14).open.len() == 0
+    let x = later(mut w, r, 15)
+    assert x.open.len() == 1 && x.open[0].trouble == Trouble.Behind { mail: 1, wait: .None }
+    r.close()
+}
+
+test "behind: stays so if nothing happens any more" {
+    let r = works(3, 1000)
+    let w: Watch<Kind> = Watch.new()
+    let a: kvasir.actor.Ref<Job> = r.start(Worker { kind: .Order })
+    for i in 0..100u64 { let _ = r.me().tell(a, Job.Note(i)) }
+    let _ = later(mut w, r, 0)
+    for _ in 0..10 { let _ = r.turn(a.id()) }
+    assert later(mut w, r, 2).news.len() == 1
+    let x = later(mut w, r, 4)
+    assert x.news.len() == 0 && x.open.len() == 1 && x.open[0].trouble == Trouble.Behind { mail: 91, wait: .None }
+    r.close()
+}
+
+test "failing: also while it waits for its next start, until it has been calm" {
+    let r = works(3, 100)
+    let w: Watch<Kind> = Watch.new(.{ failing: 3 })
+    let a: kvasir.actor.Ref<Job> = r.start(Worker { kind: .Mailer })
+    for _ in 0..2 { let _ = r.me().tell(a, Job.Fail(0)); r.settle() }
+    assert look(mut w, r).open.len() == 0
+    let _ = r.me().tell(a, Job.Fail(8000))
+    r.settle()
+    let x = look(mut w, r)
+    assert x.open[0].trouble == Trouble.Failing { failures: 3, again: .Some(std.time.seconds(8)) }
+    assert line(x, .Mailer).restarts == 0 && x.restarts == 2
+    r.advance(std.time.seconds(8))
+    let y = look(mut w, r)
+    assert y.news.len() == 0 && y.open[0].trouble == Trouble.Failing { failures: 3, again: .None } && line(y, .Mailer).restarts == 1
+    r.advance(std.time.seconds(10))
+    let z = look(mut w, r)
+    assert z.open.len() == 0 && z.news[0] is .Ends { .. }
+    if z.news[0] is .Ends { lasted, .. } { assert lasted == std.time.seconds(18) }
+    r.close()
+}
+
+test "findings: rules for one kind, a limit, and actors that have ended" {
+    let r = works(12, 10)
+    let w: Watch<Kind> = Watch.new(.{}, .{ findings: 3 })
+    w.rules_for(.Mailer, .{ full: 100 })
+    let all: Vec<kvasir.actor.Ref<Job>> = []
+    for i in 0..10u64 { all.push(r.start(Worker { kind: if i < 5 { .Order } else { .Mailer } })) }
+    for x in all { for i in 0..9u64 { let _ = r.me().tell(x, Job.Note(i)) } }
+    let one = look(mut w, r)
+    // Nine of ten messages are too many for an order and not for a mailer.
+    assert one.open.len() == 3 && one.news.len() == 3 && one.more == [2, 0, 0, 0]
+    let two = look(mut w, r)
+    assert two.open.len() == 3 && two.news.len() == 0 && two.more == [2, 0, 0, 0]
+    let _ = r.me().stop(all[0].id())
+    r.settle()
+    let three = look(mut w, r)
+    assert three.open.len() == 0 && three.news.len() == 3
+    r.close()
+}
+
+test "text: a table and lines for a log" {
+    let r = works(6, 4)
+    let w: Watch<Kind> = Watch.new(.{ failing: 1 })
+    let a: kvasir.actor.Ref<Job> = r.start(Worker { kind: .Order })
+    let b: kvasir.actor.Ref<Job> = r.start(Worker { kind: .Mailer })
+    let _ = look(mut w, r)
+    let _ = r.me().tell(b, Job.Fail(2500))
+    r.settle()
+    for i in 0..6u64 { let _ = r.me().tell(a, Job.Note(i)) }
+    let x = later(mut w, r, 1)
+    assert x.text() ==
+"""
+kind    actors  waiting  longest  events/s  refused  restarts   time
+?            1        0        0         0        0         0  0.0 %
+Order        1        4        4         1        2         0  0.0 %
+Mailer       1        0        0         2        0         0  0.0 %
+full: actor 1 (Order), 4 of 4 messages wait, 2 refused
+failing: actor 2 (Mailer), 1 failures in a row, starts again in 1.5 s
+
+"""
+    r.settle()
+    let y = later(mut w, r, 3)
+    let said: Vec<str> = []
+    for n in y.news { said.push(n.text()) }
+    assert said == ["over: actor 1 (Order) was full for 2.0 s"]
+    r.close()
+}
+
+test "text: no kind, several digits" {
+    let r = works(3, 4)
+    let a: kvasir.actor.Ref<Job> = r.start(Worker { kind: .Order })
+    let f = Finding<Kind> { id: a.id(), kind: .None, parent: .Some(.Shop), trouble: .Slow { lasts: std.time.millis(1234) }, since: 0 }
+    assert f.text() == "slow: actor 1 (?, a child of Shop), for 1.2 s without a break"
+    assert Finding<Kind> { trouble: .Behind { mail: 940, wait: .Some(std.time.seconds(78)) }, kind: .Some(.Order), ..f }.text() == "behind: actor 1 (Order), 940 messages wait, about 78 s"
+    assert spell(std.time.Duration { ns: 999 }) == "999 ns" && spell(std.time.Duration { ns: 1_500 }) == "1.5 µs" && spell(std.time.Duration { ns: 42_000_000 }) == "42 ms" && spell(std.time.Duration { ns: 0 - 5 }) == "0 ns"
+    r.close()
+}
+
+/// The same report made in the plainest way: it keeps every look and compares them all.
+struct Plain { looks: Vec<(u64, Vec<kvasir.actor.Look<Kind>>)> }
+fn plain_find(all: Vec<kvasir.actor.Look<Kind>>, id: kvasir.actor.Id) -> Option<kvasir.actor.Look<Kind>> { for l in all { if l.id == id { return .Some(l) } }; .None }
+/// The findings after the last look, as pairs like those of `wrong`.
+fn plain_wrong(p: Plain, rules: Rules, limit: u64, before: Vec<(str, str)>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let n = p.looks.len() - 1
+    let now = p.looks[n].0
+    let full: u64 = rules.full
+    let failing: u64 = rules.failing
+    for l in p.looks[n].1 {
+        let old: Option<kvasir.actor.Look<Kind>> = if n == 0 { .None } else { plain_find(p.looks[n - 1].1, l.id) }
+        let refused = if old is .Some(o) { l.refused - o.refused } else { l.refused }
+        if refused > 0 || l.mail * 100 >= limit * full { out.push(("${l.id}", "full")) }
+        if old is .Some(o) { if o.mail > 0 && l.mail > 0 {
+            let done = (l.done - o.done).to_u64()
+            if done > 0 {
+                if l.mail.to_f64() * (now - p.looks[n - 1].0).to_f64() / done.to_f64() >= rules.behind.ns.to_f64() { out.push(("${l.id}", "behind")) }
+            } else {
+                // Back to the first look since which it has had messages and done nothing.
+                let from = now
+                for i in 0..n {
+                    let k = n - 1 - i
+                    if plain_find(p.looks[k].1, l.id) is .Some(e) { if e.mail > 0 && e.done == l.done { from = p.looks[k].0; continue } }
+                    break
+                }
+                if now - from >= rules.behind.ns.to_u64() || before.contains(("${l.id}", "behind")) { out.push(("${l.id}", "behind")) }
+            }
+        } }
+        if l.failures >= failing { out.push(("${l.id}", "failing")) }
+    }
+    out
+}
+fn sorted(v: Vec<(str, str)>) -> Vec<str> { let out: Vec<str> = []; for x in v { out.push("${x.0} ${x.1}") }; out.sort(); out }
+
+test "findings: the same as in the plainest way, each begins and ends once, and nothing is lost in the sums" {
+    verify.property(.{ name: "plain", trials: 300 }) { mut t =>
+        let r = works(6, 4)
+        let rules = Rules { failing: 2, behind: std.time.seconds(3) }
+        let w: Watch<Kind> = Watch.new(rules)
+        let p = Plain { looks: [] }
+        let all: Vec<kvasir.actor.Ref<Job>> = []
+        let open: Vec<(str, str)> = []
+        let ok = true
+        let now: u64 = 0
+        let done: u64 = 0
+        let refused: u64 = 0
+        let turns: u64 = 0
+        let sent_back: u64 = 0
+        for _ in 0..t.pick(40) {
+            match t.pick(8) {
+                0 => { let k = [Kind.Order, Kind.Mailer][t.pick(2)]; let got: Result<kvasir.actor.Ref<Job>, kvasir.actor.SpawnRefused<Worker>> = r.me().spawn(Worker { kind: k }); if got is .Ok(x) { all.push(x) } }
+                1 | 2 | 3 => if all.len() > 0 { let x = all[t.pick(all.len())]; if r.me().tell(x, Job.Note(1)) is .Err(.Full { .. }) { sent_back += 1 } }
+                4 => if all.len() > 0 { let x = all[t.pick(all.len())]; if r.me().tell(x, if t.pick(3) == 0 { Job.Halt } else { Job.Fail(t.pick(3) * 4000) }) is .Err(.Full { .. }) { sent_back += 1 } }
+                5 => { let ready = r.ready(); if ready.len() > 0 { let _ = r.turn(ready[t.pick(ready.len())]); turns += 1 } }
+                _ => {
+                    // The clock of the observer is never behind the one of the actors.
+                    if t.pick(4) == 0 { let _ = r.tick() }
+                    now = std.num.max(now, r.now()) + t.pick(4) * 1_000_000_000
+                    let sys = r.system()
+                    let seen: Vec<kvasir.actor.Look<Kind>> = []
+                    for i in 0..sys.places() { if sys.look(i, now, kind_of) is .Some(l) { seen.push(l) } }
+                    p.looks.push((now, seen))
+                    let before = open.clone()
+                    let got = w.look(sys, now, kind_of)
+                    for l in got.lines { done += l.done; refused += l.refused }
+                    for n in got.news { match n {
+                        .Begins(f) => { let x = ("${f.id}", f.trouble.name()); if open.contains(x) { ok = false }; open.push(x) }
+                        .Ends { finding, .. } => { let x = ("${finding.id}", finding.trouble.name()); if !open.contains(x) { ok = false }; open.retain { y => y != x } }
+                    } }
+                    if sorted(open) != sorted(wrong(got)) || sorted(wrong(got)) != sorted(plain_wrong(p, rules, 4, before)) { ok = false }
+                    if refused > sent_back || done > turns { ok = false }
+                }
+            }
+        }
+        r.close()
+        ok
+    }
+}
+
+@budget(max_heap_allocs: 24)
+fn quiet_look(mut w: Watch<Kind>, r: kvasir.actor.Rehearsal<Works, Worker, Job, u64>) -> u64 { let x = look(mut w, r); x.actors() }
+
+test "report: needs no memory for each actor" {
+    let r = works(3000, 10)
+    let w: Watch<Kind> = Watch.new()
+    for i in 0..2500u64 { let a: kvasir.actor.Ref<Job> = r.start(Worker { kind: if i % 2 == 0 { .Order } else { .Mailer } }); let _ = r.me().tell(a, Job.Note(i)) }
+    let _ = look(mut w, r)
+    for _ in 0..3 { r.advance(std.time.seconds(1)); assert quiet_look(mut w, r) == 2501 }
+    r.close()
+}

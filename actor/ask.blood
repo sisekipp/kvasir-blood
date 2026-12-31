@@ -266,8 +266,8 @@ priv fn open_question<A: ?Discard + std.Portable + std.Storable, M: ?Discard + s
     let due = std.sys.Clock.now().saturating_add(ns_of(within))
     let most: u64 = sys.config.mailbox
     let v = sys.slots.view_linear()
-    patient(v[c.me.slot.to_u64()])
-    match v[c.me.slot.to_u64()].with({ mut s => slot_enter(mut s, due, most) }) {
+    patient(v[c.me.slot.to_u64()].slot)
+    match v[c.me.slot.to_u64()].slot.with({ mut s => slot_enter(mut s, due, most) }) {
         .Busy => .None
         .Stops => .Some(Opened { number: 0, place: 0 })
         .At { number, place, arm } => {
@@ -278,7 +278,7 @@ priv fn open_question<A: ?Discard + std.Portable + std.Storable, M: ?Discard + s
 }
 priv fn withdraw<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(c: Context<A, M, F>, q: Opened) {
     let v = c.sys.slots.view_linear()
-    v[c.me.slot.to_u64()].with { mut s => slot_withdraw(mut s, q.number, q.place) }
+    v[c.me.slot.to_u64()].slot.with { mut s => slot_withdraw(mut s, q.number, q.place) }
 }
 @inline
 priv fn send_question<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable, P: ?Discard + std.Portable + std.Storable + Protocol<M>>(
@@ -313,8 +313,8 @@ priv fn answer_to<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.P
         sys.callers.with { mut c => callers_tell(mut c, number, mut held) }
     } else if to.slot.to_u64() < sys.config.max_actors {
         let v = sys.slots.view_linear()
-        patient(v[to.slot.to_u64()])
-        if v[to.slot.to_u64()].with({ mut s => slot_answered(mut s, to.gen, number, place, mut held) }) { push_actor(sys.ready, at, to.slot) }
+        patient(v[to.slot.to_u64()].slot)
+        if v[to.slot.to_u64()].slot.with({ mut s => slot_answered(mut s, to.gen, number, place, mut held) }) { push_actor(sys.ready, at, to.slot) }
     }
     match move held { .None => .Ok(()), .Some(m) => .Err(Late { answer: move m }) }
 }
