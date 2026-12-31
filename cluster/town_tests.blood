@@ -135,6 +135,18 @@ test "town: an actor that nobody needs is put to rest" {
     r.close()
 }
 
+test "town: an actor of the same node is not put to rest while it is needed" {
+    let r = lab(256)
+    let _ = add_alone(r, 8)
+    r.advance(secs(5))
+    let .Some(t) = town_of(r, "n1") else { assert false; return }
+    for n in 0..8 { assert pay(r, t, "anna", n); r.advance(secs(60)) }
+    assert till(r, "anna") is .Some(x) && x.got.len() == 8
+    r.advance(secs(110))
+    assert tills(r).len() == 0
+    r.close()
+}
+
 test "town: an actor that does not end when it is asked to" {
     let r = lab(256)
     let .Some(t) = trio(r) else { assert false; return }

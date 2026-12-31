@@ -22,6 +22,8 @@ struct Land {
     /// The newest page so far, and everybody who has been on one and is not any more.
     page: Page = Page {}, gone: Vec<u64> = [],
     count: Sum = Sum {},
+    /// Every page and every answer that a node got, with the time from the question to the answer.
+    pages: u64 = 0, calls: Vec<verify.Call<Leaf>> = [],
 }
 @derive(Copy, Show) struct Sum { opened: u64 = 0, lost: u64 = 0, killed: u64 = 0, disks: u64 = 0, frozen: u64 = 0, left: u64 = 0, cut: u64 = 0, seats: u64 = 0 }
 
@@ -106,7 +108,7 @@ fn Land.pass(mut l: Land, time: u64) {
         for f in sky {
             if f.at > l.now || l.dens[f.to].frozen { l.sky.push(f.clone()); continue }
             if l.dens[f.from].side != l.dens[f.to].side { continue }
-            if l.dens[f.to].council is .Some(c) { let d = c.clone(); d.hear(l.dens[f.from].name, f.body.view_of(), l.clock(f.to)); l.dens[f.to].council = .Some(move d); l.settle(f.to) }
+            if l.dens[f.to].council is .Some(c) { let d = c.clone(); let before = d.until(); d.hear(l.dens[f.from].name, f.body.view_of(), l.clock(f.to)); l.note_read(f.to, d, before); l.dens[f.to].council = .Some(move d); l.settle(f.to) }
         }
         for i in 0..l.dens.len() {
             if l.dens[i].frozen || l.dens[i].council is .None { continue }
@@ -127,15 +129,30 @@ fn Land.pass(mut l: Land, time: u64) {
         l.look()
     }
 }
+/// Whether this node runs with the start that is on the page, or with a later one.
+fn Land.is_alive(l: Land, m: Member) -> bool { if l.place(m.name) is .Some(i) { if l.dens[i].council is .Some(c) { return !l.dens[i].left && c.disk == m.disk && c.start >= m.start } }; false }
+/// A lease that got longer was the answer to a question. Its end says when that was asked.
+fn Land.note_read(mut l: Land, i: u64, c: Council, before: u64) {
+    if c.until() <= before { return }
+    l.note_pages(c)
+    let asked = c.until() - c.length() / 3 * 2 - l.dens[i].ahead - SEC
+    l.calls.push(verify.Call.completed<Leaf>(l.calls.len().to_u16(), asked * 2, l.now * 2 + 1, 0, Leaf.Read(c.page().number)))
+}
+/// Pages hold before anybody sees them, so only the end of a change is known.
+fn Land.note_pages(mut l: Land, c: Council) { while l.pages < c.page().number { l.pages += 1; l.calls.push(verify.Call.completed<Leaf>(l.calls.len().to_u16(), 1, l.now * 2 + 1, 0, Leaf.Make(l.pages))) } }
 /// What has to hold at any moment.
 fn Land.look(mut l: Land) {
+    for i in 0..l.dens.len() { if l.dens[i].council is .Some(c) { let d = c.clone(); l.note_pages(d) } }
     let cluster: u64 = 0
     for i in 0..l.dens.len() { if l.dens[i].holds && !l.dens[i].frozen { if l.dens[i].council is .Some(c) {
         if cluster != 0 && c.page().cluster != cluster && l.wrong is .None { l.wrong = .Some("two clusters") }
         cluster = c.page().cluster
         let p = c.page()
         if p.cluster != l.page.cluster || p.number > l.page.number {
-            for m in p.members { if l.gone.contains(m.run) && l.wrong is .None { l.wrong = .Some("${m.name} is back, but had gone") } }
+            // Only a leader that has just started may take in a start again that was on a page, because of a late
+            // question. Then its node has to be there, so that its next question puts that right at once.
+            for m in p.members { if l.gone.contains(m.run) && l.wrong is .None && !l.is_alive(m) { l.wrong = .Some("${m.name} is back, but had gone") } }
+            l.gone.retain { r => p.member(r) is .None }
             for m in l.page.members { if p.member(m.run) is .None { l.gone.push(m.run) } }
             l.page = move p
         }
@@ -439,3 +456,52 @@ fn many(from: u64, to: u64) needs { std.test.Asserts } {
 @timeout(ms: 110000) test "council: random courses 2" { many(300, 600) }
 @timeout(ms: 110000) test "council: random courses 3" { many(600, 900) }
 @timeout(ms: 110000) test "council: random courses 4" { many(900, 1200) }
+
+/// The page as if there were only one: its number grows by one each time, and whoever asks gets the latest.
+@derive(Copy, Eq, Hash, Show) enum Leaf { Make(u64), Read(u64) }
+@derive(Copy) struct Leaves {}
+impl verify.Named<Leaf> for Leaves { fn action_name(_m: Self, a: Leaf) -> str { "$a" } }
+impl verify.Model<u64, Leaf> for Leaves {
+    fn init(_m: Self, mut out: Vec<u64>) { out.push(0) }
+    fn actions(_m: Self, n: u64, mut out: Vec<Leaf>) { out.push(.Read(n)); if n < 100 { out.push(.Make(n + 1)) } }
+    fn step(_m: Self, n: u64, a: Leaf) -> Option<u64> { match a { .Make(k) => if k == n + 1 { .Some(k) } else { .None }, .Read(k) => if k == n { .Some(n) } else { .None } } }
+}
+/// Voters are killed, frozen and cut off all the time, and others come and go, so that the page changes.
+fn reading(seed: u64) -> (Land, u64) {
+    let t = std.tape.fresh(seed)
+    let l = land(["a", "b", "c", "d", "e"], 3, 8, seed)
+    l.slow = 300_000_000
+    l.start_all()
+    let leaders: Vec<str> = []
+    for _ in 0..25 {
+        l.pass((1 + t.pick(5)) * SEC)
+        let i = t.pick(5)
+        match t.pick(6) {
+            0 => l.kill(i)
+            1 => if l.dens[i].council is .Some(_) { l.dens[i].frozen = true }
+            2 => l.dens[i].side = 1
+            _ => for k in 0..5u64 { l.dens[k].side = 0; if l.dens[k].frozen { l.dens[k].frozen = false; l.dens[k].open = [] }; if l.dens[k].council is .None { l.start(k) } }
+        }
+        if l.dens[0].council is .Some(c) { let x = c.leader(); if leaders.len() == 0 || leaders[leaders.len() - 1] != x { leaders.push(x) } }
+    }
+    (l, leaders.len())
+}
+@timeout(ms: 90000) test "council: whoever asks gets the latest page, while leaders come and go" {
+    let (reads, changes, leaders) = (0u64, 0u64, 0u64)
+    for seed in 0..60 {
+        let (l, n) = reading(seed)
+        if l.wrong is .Some(x) { std.test.fail_msg("seed $seed: $x") }
+        leaders += n
+        changes += l.pages
+        reads += l.calls.len() - l.pages
+        verify.spec<Leaves, u64, Leaf>(Leaves {}).linearizable(l.calls, .{ name: "pages $seed" })
+    }
+    assert reads > 60 * 50 && changes > 60 * 5 && leaders > 60 * 2
+}
+test "council: an old page would be noticed" {
+    let (l, _) = reading(1)
+    let all = l.calls.clone()
+    // Somebody asks after everything, and gets the page before the last one.
+    all.push(verify.Call.completed<Leaf>(all.len().to_u16(), l.now * 2 + 2, l.now * 2 + 3, 0, Leaf.Read(l.pages - 1)))
+    verify.assert_all_break([verify.breaks("old page", verify.spec<Leaves, u64, Leaf>(Leaves {}).try_linearizable(all, .{ name: "wrong" }), .{})])
+}

@@ -1,0 +1,84 @@
+namespace kvasir.examples.market
+
+/// The database of all nodes, for one test.
+layer Common(at: u64): kvasir.persist.Store {
+    fn append(changes: [kvasir.persist.Change]) fails { kvasir.persist.StoreError } { if (std.hot.with_box_mut<kvasir.persist.Shelf, Option<kvasir.persist.StoreError>>(at) { mut s => s.append(changes) }) is .Some(e) { fail e } }
+    fn read(name: str, from: u64, most: u64) -> Vec<kvasir.persist.Record> fails { kvasir.persist.StoreError } { std.hot.with_box_mut<kvasir.persist.Shelf, Vec<kvasir.persist.Record>>(at) { mut s => s.read(name, from, most) } }
+    fn reopen() fails { kvasir.persist.StoreError } {}
+    fn shares() -> bool { true }
+}
+/// All nodes in one test, connected by a hub instead of a network.
+@derive(Copy) struct Square { at: u64 }
+impl kvasir.actor.App<Actor, Msg, Wrong> for Square {
+    fn handle(q: Self, now: u64, mut a: Actor, move e: kvasir.actor.Event<Msg, Wrong>, c: kvasir.actor.Context<Actor, Msg, Wrong>) -> Result<kvasir.actor.Next, Wrong> {
+        provide { kvasir.actor.RehearsalClock(now), kvasir.remote.NoCable, kvasir.cluster.NoNotebook, Common(q.at), std.sys.Stdio.Null } { step(mut a, move e, c) }
+    }
+    fn decide(_q: Self, a: Actor, f: Wrong, past: kvasir.actor.Past) -> kvasir.actor.Directive { decide(a, f, past) }
+    fn renew(_q: Self, move a: Actor) -> Actor { renew(move a) }
+    fn finish(_q: Self, move _a: Actor, _x: kvasir.actor.Exit<Wrong>) -> Result<(), Wrong> { .Ok(()) }
+    fn discard(_q: Self, move _m: Msg) {}
+}
+const PLAN: Plan = Plan { shops: 4, payments: 60, pause: 250 }
+struct Fair { r: kvasir.actor.Rehearsal<Square, Actor, Msg, Wrong>, at: u64, hub: kvasir.actor.Ref<kvasir.remote.Word<Msg>>, nodes: Vec<Option<kvasir.actor.Ref<Msg>>> }
+fn fair() -> Fair {
+    let at = std.hot.box_new<kvasir.persist.Shelf>(kvasir.persist.Shelf.new())
+    let r = kvasir.actor.Rehearsal.open<Square, Actor, Msg, Wrong>(Square { at }, .{ max_actors: 400 })
+    let hub: kvasir.actor.Ref<kvasir.remote.Word<Msg>> = r.start(Actor.Hub(kvasir.remote.Hub.new()))
+    let f = Fair { r: move r, at, hub, nodes: [.None, .None, .None] }
+    for i in 0..3u64 { f.start(i) }
+    f
+}
+fn Fair.start(mut f: Fair, i: u64) {
+    let always: Vec<(str, str)> = []
+    for k in 0..PLAN.shops { always.push(("shop", "$k")) }
+    let settings = kvasir.cluster.Settings { node: "n${i + 1}", key: kvasir.remote.Key.new("only for this test"), founders: [("n1", ""), ("n2", ""), ("n3", "")], slots: 8, always, note: .Some([]) }
+    f.nodes[i] = .Some(f.r.start(Actor.Node(Node { settings: move settings, way: .Hub { hub: f.hub }, plan: PLAN })))
+}
+/// The whole program is gone, with everything in it.
+fn Fair.kill(mut f: Fair, i: u64) { if f.nodes[i] is .Some(n) { let _ = f.r.me().stop(n.id()); f.nodes[i] = .None; f.r.settle() } }
+fn Fair.close(move f: Fair) { let Fair { r, at, .. } = move f; r.close(); std.hot.box_drop<kvasir.persist.Shelf>(at) }
+/// What each account has, by what is stored.
+fn Fair.cents(f: Fair) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for k in 0..PLAN.shops {
+        let b = Book { seen: kvasir.delivery.Inbox.new() }
+        for r in (std.hot.with_box_mut<kvasir.persist.Shelf, Vec<kvasir.persist.Record>>(f.at) { mut s => s.read("account/$k", 0, 99_999) }) {
+            if r.whole { if (try std.json.decode<Book>(r.body)) is .Ok(x) { b = x.clone() } }
+            else if (try std.json.decode<PaidIn>(r.body)) is .Ok(x) { kvasir.persist.Remembers.apply(mut b, x.clone()) }
+        }
+        out.push(b.cents)
+    }
+    out
+}
+/// How many shops and accounts are alive.
+fn Fair.alive(f: Fair) -> u64 { let n: u64 = 0; for a in f.r.picture().states() { if a is .Shop(_) | .Account(_) { n += 1 } }; n }
+
+test "market: every payment arrives once, whichever program is killed" {
+    let f = fair()
+    f.r.advance(std.time.seconds(12))
+    assert f.alive() > 0
+    for i in 0..3u64 {
+        f.kill(i)
+        f.r.advance(std.time.seconds(25))
+        f.start(i)
+        f.r.advance(std.time.seconds(8))
+    }
+    f.r.advance(std.time.seconds(60))
+    // The shops are always there. The accounts may be resting by now.
+    assert f.cents() == [60, 60, 60, 60] && f.alive() >= PLAN.shops
+    f.close()
+}
+
+test "market: nobody waits when a program ends in an orderly way" {
+    let f = fair()
+    f.r.advance(std.time.seconds(8))
+    let before = f.cents()
+    let .Some(n) = f.nodes[1] else { assert false; return }
+    let _ = f.r.me().tell(n, Msg.Leave)
+    // Much less than a lease.
+    f.r.advance(std.time.seconds(4))
+    let after = f.cents()
+    for k in 0..PLAN.shops { assert after[k] > before[k] + 4 }
+    assert f.alive() == 8
+    f.close()
+}
