@@ -36,11 +36,11 @@ A link connects two programs. Each one offers some of its actors under a name, a
 Package {
     name: "my.app"
     deps: [
-        Dep { name: "kvasir.actor", source: .Path { path: "../kvasir-blood/actor" }, caps: [] },
-        Dep { name: "kvasir.remote", source: .Path { path: "../kvasir-blood/remote" }, caps: [.Clock, .Net, .Random] },
+        Dep { name: "kvasir.actor", source: .Git { url: "https://github.com/sisekipp/kvasir-blood.git", tag: "v0.1.0", path: "actor" }, caps: [.Clock, .Scheduler] },
+        Dep { name: "kvasir.remote", source: .Git { url: "https://github.com/sisekipp/kvasir-blood.git", tag: "v0.1.0", path: "remote" }, caps: [.Clock, .Net, .Random, .Scheduler] },
         Dep { name: "proto", source: .Blood },
     ]
-    caps: [.Scheduler, .Clock, .Net, .Random]
+    caps: [.Scheduler, .Clock, .Net, .Random, .Stdio]
 }
 ```
 

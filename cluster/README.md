@@ -66,14 +66,14 @@ blood run kvasir.examples.market.main -- alone
 Package {
     name: "my.app"
     deps: [
-        Dep { name: "kvasir.actor", source: .Path { path: "../kvasir-blood/actor" }, caps: [] },
-        Dep { name: "kvasir.remote", source: .Path { path: "../kvasir-blood/remote" }, caps: [.Clock, .Net, .Random] },
-        Dep { name: "kvasir.persist", source: .Path { path: "../kvasir-blood/persist" }, caps: [] },
-        Dep { name: "kvasir.cluster", source: .Path { path: "../kvasir-blood/cluster" }, caps: [.Clock, .Net, .Random] },
-        Dep { name: "kvasir.cluster.files", source: .Path { path: "../kvasir-blood/cluster_files" }, caps: [.Clock, .Fs, .Net, .Random] },
+        Dep { name: "kvasir.actor", source: .Git { url: "https://github.com/sisekipp/kvasir-blood.git", tag: "v0.1.0", path: "actor" }, caps: [.Clock, .Scheduler] },
+        Dep { name: "kvasir.remote", source: .Git { url: "https://github.com/sisekipp/kvasir-blood.git", tag: "v0.1.0", path: "remote" }, caps: [.Clock, .Net, .Random, .Scheduler] },
+        Dep { name: "kvasir.persist", source: .Git { url: "https://github.com/sisekipp/kvasir-blood.git", tag: "v0.1.0", path: "persist" }, caps: [.Clock, .Scheduler] },
+        Dep { name: "kvasir.cluster", source: .Git { url: "https://github.com/sisekipp/kvasir-blood.git", tag: "v0.1.0", path: "cluster" }, caps: [.Clock, .Net, .Random, .Scheduler] },
+        Dep { name: "kvasir.cluster.files", source: .Git { url: "https://github.com/sisekipp/kvasir-blood.git", tag: "v0.1.0", path: "cluster_files" }, caps: [.Clock, .Fs, .Net, .Random, .Scheduler] },
         Dep { name: "proto", source: .Blood },
     ]
-    caps: [.Scheduler, .Clock, .Fs, .Net, .Random]
+    caps: [.Scheduler, .Clock, .Fs, .Net, .Random, .Stdio]
 }
 ```
 
@@ -360,7 +360,7 @@ On one machine with 4 virtual Xeon cores at 2.1 GHz, with programs that share th
 
 [`cluster_bench`](../cluster_bench/main.blood) is the program, and `checks/pace.py` runs it. If two actors in one program exchange very many messages, let one send the other its `Ref`. That is faster, but holds only until
 the actor ends. Why messages to other programs
-travel together is in the [design](../openspec/changes/cluster-parcels/design.md).
+travel together is in the [design](../openspec/changes/archive/2026-12-31-cluster-parcels/design.md).
 
 ## Settings
 
