@@ -33,4 +33,4 @@
 - [x] 5.1 An example with a full mailbox, an actor that keeps failing and a stuck one, which offers its numbers over HTTP. Verify it with a test in simulated time
 - [x] 5.2 Add workloads with an observer to `bench`, and compare with the targets
 - [x] 5.3 Write the guide, the row in the README and the entry in the changelog. Verify with `checks/use.py`
-- [ ] 5.4 Run `blood check`, `blood lint`, all tests and all checks
+- [x] 5.4 Run `blood check`, `blood lint`, all tests and all checks
