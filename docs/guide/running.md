@@ -18,7 +18,7 @@ blood build --release -o app-server
 The program needs a processor with AVX2, or an Apple M1 or newer. On an older one it does not start, unless you set
 [`BLOOD_CPU=generic`](https://github.com/anomalyco/blood/blob/v0.0.28/docs/blood-defaults.md#cpu) when you build it.
 
-Take the exact version of Kvasir and Blood that you have tested. `package.lock` belongs into your repository, and `toolchain: "0.0.28"` into your `package.blood`.
+Take the exact version of Kvasir and Blood that you have tested. `package.lock` belongs into your repository, and `blood toolchain use 0.0.28` notes the version of Blood in your `package.blood`.
 
 ## When it crashes
 

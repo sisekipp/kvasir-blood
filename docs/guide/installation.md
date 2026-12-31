@@ -16,7 +16,7 @@ export PATH="$HOME/.blood/bin:$PATH"
 blood toolchain install 0.0.28
 ```
 
-The installer brings the latest version. Kvasir names the one it needs, and Blood then takes that one.
+The installer brings the latest version, and the last line the one that Kvasir needs.
 
 ## Look around first
 
@@ -40,10 +40,11 @@ Each part of Kvasir is a package of its own. For your first program you need the
 
 ```sh
 blood new office && cd office
+blood toolchain use 0.0.28
 blood pkg add github:sisekipp/kvasir-blood@v0.1.0 --path actor --name kvasir.actor --caps .Clock,.Scheduler
 ```
 
-`--caps` is what the package may use at most. Actors need the time (`.Clock`) and threads (`.Scheduler`). They cannot open a file or a connection, and the
+The second line makes sure that this project keeps its version of Blood. `--caps` is what the package may use at most. Actors need the time (`.Clock`) and threads (`.Scheduler`). They cannot open a file or a connection, and the
 compiler checks that.
 
 For your tests, add the part that [plays them in every order](testing-actors.md#every-order):
