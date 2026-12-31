@@ -88,12 +88,17 @@ fn searchable(g: Guide, p: Page) -> Vec<str> {
 
 /// The part of the example that the start page shows, with its notes.
 fn actor_code(example: str) -> str {
-    let from = find(example, "struct Account", 0) ?? 0
-    let mid = find(example, "\n/// The application's", from) ?? example.len()
-    let run = find(example, "fn receive", from) ?? 0
-    let end = find(example, "\n}\n", run) ?? example.len() - 2
-    let code = escape("${example[from..mid].trim()}\n\n${example[run..end + 2]}")
-    for (what, note) in [("struct Account { balance: u64 }", 1u64), ("enum Msg { Deposit(u64), Withdraw(u64), Close }", 2), ("fn receive", 3), ("fail Overdrawn { missing: n - a.balance }", 4)] {
+    let out: Vec<str> = []
+    for head in ["struct Office", "enum Msg", "fn handle"] {
+        let from = find(example, head, 0) ?? example.len()
+        let line = find(example, "\n", from) ?? example.len()
+        // A block ends at the first line that begins with a brace, if it is longer than one line.
+        let end = if example[from..line].ends_with("}") { line } else { (find(example, "\n}\n", from) ?? line - 2) + 2 }
+        out.push(example[from..end].clone())
+    }
+    let code = std.text.join(out, "\n\n").replace("handle(mut o", "handle(\n    mut o").replace(", move e:", ",\n    move e:").replace(", c: kvasir", ",\n    c: kvasir").replace(") -> kvasir", ",\n) -> kvasir")
+    code = escape(code)
+    for (what, note) in [("struct Office { free: u64 }", 1u64), ("enum Msg", 2), ("fn handle", 3), ("c.answer(move reply, Msg.Bought { left: o.free })", 4)] {
         code = code.replace(what, "<b class=\"n\">${what}</b><sup>${note}</sup>")
     }
     code
@@ -112,7 +117,7 @@ fn build(repo: str, out: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.I
         for f in std.sys.Fs.list(from)? { if !f.name.ends_with(".html") && f.name != "logo.svg" && f.name != "fonts" { std.sys.Fs.write("${to}/${f.name}", std.sys.Fs.read("${from}/${f.name}")?)? } }
     }
     for (from, to) in [("kvasir-mark.svg", "mark.svg"), ("kvasir.mp4", "kvasir.mp4")] { std.sys.Fs.write("${out}/${to}", std.sys.Fs.read("${repo}/docs/assets/${from}")?)? }
-    std.sys.write_text("${out}/index.html", fill(std.sys.Fs.read_text("${web}/index.html")?, [("logo", std.sys.Fs.read_text("${web}/logo.svg")?), ("actor", actor_code(std.sys.Fs.read_text("${repo}/examples/account.blood")?))]))?
+    std.sys.write_text("${out}/index.html", fill(std.sys.Fs.read_text("${web}/index.html")?, [("logo", std.sys.Fs.read_text("${web}/logo.svg")?), ("actor", actor_code(std.sys.Fs.read_text("${repo}/examples/seats.blood")?))]))?
 
     let all = guides(repo)?
     if !all.any({ g => g.at.is_empty() }) { let first = welcome(all); all.insert(0, first) catch { _ => () } }

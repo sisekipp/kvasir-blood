@@ -11,7 +11,7 @@ export function live() {
   })());
 }
 
-/** Plays the tellers in every order. */
+/** Plays the buyers in every order. */
 export function orders(k, many, careful) {
   const h = k.live_orders_open(many, careful ? 1 : 0);
   const size = k.live_orders_tell(h, 0, 0) >>> 0;

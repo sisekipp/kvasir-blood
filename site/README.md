@@ -16,11 +16,11 @@ the page presses its buttons and draws what it says.
 
 | Scene | What runs |
 | --- | --- |
-| Two pay in 100 | An actor from [`live/bank.blood`](live/bank.blood). The number that both change is only drawn, because Kvasir does not let you write that. |
-| It fails, full, questions, a timer | A bank desk with supervision, a mailbox for four, an ask with a time limit and a timer |
+| One seat is left | A box office from [`live/office.blood`](live/office.blood). The number that both change is only drawn, because Kvasir does not let you write that. |
+| It fails, full, questions, a timer | The box office with supervision and a mailbox for three, questions with a time limit, and a seat with a timer |
 | Streams | A source, a stage and a sink that pull |
-| In every order | `every_order` of the testkit, with two or three tellers |
-| Pull the plug | A stored actor. Its journal is in the memory of the page. |
+| In every order | `every_order` of the testkit, with two or three buyers |
+| Pull the plug | A box office that stores what it sells. Its journal is in the memory of the page. |
 | Several programs | A drawing. A page cannot start a second program. |
 
 If a browser has no WebAssembly, the texts and the code are still there. Whoever asks their system for less motion gets still pictures.

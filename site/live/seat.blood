@@ -1,0 +1,44 @@
+/// One seat, as in `examples/tickets.blood`: who holds it has five seconds to pay. Then its timer
+/// rings, and it is free for others.
+namespace kvasir.site.live
+
+@derive(Copy, Eq, Hash, Show) enum Seat { Free, Held, Sold }
+@derive(Copy, Eq, Hash, Show) enum Want { Hold, Pay }
+impl kvasir.actor.Protocol<Want> for Want { fn wrap(move m: Self) -> Want { m } }
+
+const THINKS: u64 = 1
+const PATIENCE: i64 = 5000
+
+struct Seats {}
+impl kvasir.actor.App<Seat, Want, u64> for Seats {
+    fn handle(_app: Self, now: u64, mut s: Seat, move e: kvasir.actor.Event<Want, u64>, c: kvasir.actor.Context<Seat, Want, u64>) -> Result<kvasir.actor.Next, u64> {
+        match (s, move e) {
+            (.Free, .Message(.Hold)) => {
+                s = .Held
+                provide { kvasir.actor.RehearsalClock(now) } { let _ = c.set_timer(THINKS, std.time.millis(PATIENCE)) }
+            }
+            (.Held, .Message(.Pay)) => { s = .Sold; let _ = c.cancel_timer(THINKS) }
+            (.Held, .Timer { .. }) => s = .Free
+            _ => {}
+        }
+        .Ok(.Continue)
+    }
+    fn renew(_app: Self, move s: Seat) -> Seat { s }
+    fn finish(_app: Self, move _s: Seat, _x: kvasir.actor.Exit<u64>) -> Result<(), u64> { .Ok(()) }
+    fn discard(_app: Self, move _m: Want) {}
+}
+
+linear struct SeatStage { r: kvasir.actor.Rehearsal<Seats, Seat, Want, u64>, at: kvasir.actor.Ref<Want> }
+fn SeatStage.new() -> SeatStage {
+    let r = kvasir.actor.Rehearsal.open<Seats, Seat, Want, u64>(Seats {}, .{ max_actors: 2, mailbox: 8 })
+    let at: kvasir.actor.Ref<Want> = r.start(Seat.Free)
+    r.settle()
+    SeatStage { r, at }
+}
+fn SeatStage.close(move s: SeatStage) { let SeatStage { r, .. } = move s; r.close() }
+fn SeatStage.tell(s: SeatStage, m: Want) {
+    let _ = s.r.me().tell(s.at, m)
+    s.r.settle()
+}
+fn SeatStage.pass(s: SeatStage, ms: u32) { s.r.advance(std.time.millis(ms.to_i64())) }
+fn SeatStage.is(s: SeatStage) -> Seat { if s.r.picture().of(s.at.id()) is .Some(x) { x.state ?? Seat.Free } else { Seat.Free } }

@@ -134,6 +134,12 @@ export class Stage {
     }
   }
   square(x, y, r, fill) { this.shape([[x - r, y - r * 0.97], [x + r * 0.98, y - r], [x + r, y + r * 0.98], [x - r * 0.97, y + r]], fill); }
+  /** A ticket with a notch on both sides. */
+  ticket(x, y, size, says) {
+    const w = 46 * size, h = 21 * size, n = 7 * size;
+    this.shape([[x - w, y - h], [x + w * 0.98, y - h * 1.05], [x + w, y - n], [x + w - n, y], [x + w, y + n], [x + w * 0.99, y + h], [x - w * 0.98, y + h * 1.05], [x - w, y + n], [x - w + n, y], [x - w, y - n]], ink.red);
+    this.mono(says, x, y, 15 * size, ink.white);
+  }
   /** A drop `h` high whose tip points away from where it goes. `turn` 0 falls. */
   drop(x, y, h, turn, fill, alpha) {
     const c = Math.cos(turn), s = Math.sin(turn);

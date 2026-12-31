@@ -6,67 +6,77 @@ import { live, orders } from './live.js';
 const $ = (root, name) => root.querySelector(`[data-${name}]`);
 /** Text that only changes when it is different, so that a screen reader says it once. */
 const say = (el, html) => { if (el && el.dataset.now !== html) { el.dataset.now = html; el.innerHTML = html; } };
-const gone = (n) => `<strong>${n} is gone.</strong>`;
 
 // ── Two at the same time, without and with an actor ──────────────────────────
 
 const SIZE = { wide: [560, 340] };
 const WHO = [{ name: 'Anna', x: 64 }, { name: 'Ben', x: 496 }];
 
-/** Two people and something in the middle that both want to change. */
-function people(s, busy) {
+/** Two people who want a seat, and under them what they have got. */
+function people(s, got, busy) {
   WHO.forEach((p, i) => {
     s.disc(p.x, 150, 52, 2 + i, busy(i) ? ink.white : ink.paper);
     s.mono(p.name, p.x, 150, 19, ink.ground);
+    if (got[i] === 'ticket') s.ticket(p.x, 246, 1 + 0.25 * s.thump(`got${i}`), 'SEAT 1');
+    else if (got[i]) s.mono(got[i], p.x, 246, 18, ink.grey);
   });
 }
+const sold = (got) => got.filter((x) => x === 'ticket').length;
+const told = (got, start) => {
+  const n = sold(got), no = WHO.filter((_, i) => got[i] === 'sold out').map((p) => p.name).join(' and ');
+  if (n === 2) return '<strong>2 tickets for 1 seat.</strong>';
+  if (n === 1) return `1 ticket for 1 seat.${no ? ` ${no} knows that it is sold out.` : ''}`;
+  return start;
+};
 
-/** An ordinary number in memory. Both read it, add 100 and write it back. */
+/** An ordinary number in memory. Both read it, and write back one less. */
 function memory(root) {
-  let value = 0, paid = 0;
-  const does = [null, null], waits = [0, 0];
-  const tell = () => say($(root, 'says'), paid === 0 ? 'Both read, add 100, and write back.' : `${paid} paid in, ${value} in the account. ${paid > value ? gone(paid - value) : 'So far so good.'}`);
-  const scene = {
+  let free = 1;
+  const does = [null, null], got = [null, null];
+  const tell = () => say($(root, 'says'), told(got, 'Both look, take a ticket, and write down what is left.'));
+  const s = new Stage($(root, 'stage'), {
     draw(s) {
-      people(s, (i) => does[i]);
+      people(s, got, (i) => does[i]);
       s.square(280, 150, 78 * (1 + 0.05 * s.thump('write')), ink.faint);
-      s.number(value, 280, 150, 74, ink.white);
+      s.number(free, 280, 140, 74, ink.white);
+      s.mono('free', 280, 200, 17, ink.grey);
       does.forEach((d, i) => { if (d) s.mono(d, i ? 418 : 142, 84, 18, ink.paper); });
     },
-  };
-  const s = new Stage($(root, 'stage'), scene, SIZE);
+  }, SIZE);
   function go(i) {
     const out = i ? [444, 150] : [116, 150], by = i ? [372, 150] : [188, 150];
-    const read = value;
+    const read = free;
     does[i] = `reads ${read}`;
     s.fly(by, out, 480, { ink: ink.grey, ease: ease.out });
     s.after(900, () => {
-      does[i] = `writes ${read + 100}`;
+      if (read === 0) { does[i] = null; got[i] = 'sold out'; tell(); return; }
+      does[i] = `writes ${read - 1}`;
       s.fly(out, by, 420, { ease: ease.in, done() {
-        value = read + 100; paid += 100;
-        s.hit('write'); tell();
-        s.after(350, () => { does[i] = null; if (waits[i] > 0) { waits[i]--; go(i); } });
+        free = read - 1; got[i] = 'ticket';
+        s.hit('write'); s.hit(`got${i}`); tell();
+        s.after(350, () => { does[i] = null; });
       } });
     });
   }
   tell();
   return {
-    pay(i) { if (!does[i]) go(i); else if (waits[i] < 3) waits[i]++; },
-    reset() { s.clear(); value = paid = 0; does.fill(null); waits.fill(0); tell(); s.paint(); },
+    buy(i) { if (!does[i] && !got[i]) go(i); },
+    reset() { s.clear(); free = 1; does.fill(null); got.fill(null); tell(); s.paint(); },
   };
 }
 
-/** The same with an actor that adds up what it gets. */
-function account(root, k) {
-  let bank = k.live_bank_open(0), paid = 0, busy = false;
-  let line = [];
-  const tell = () => { const has = k.live_bank_balance(bank); say($(root, 'says'), paid === 0 ? 'Both send a message. The account adds up.' : `${paid} paid in, ${has} in the account. ${paid > has ? `${paid - has} still in the mailbox.` : 'Nothing is lost.'}`); };
+/** The same with an actor that decides who gets the seat. */
+function office(root, k) {
+  let h = k.live_office_open(1, 100), busy = false, line = [];
+  const got = [null, null], asked = [false, false];
+  const tell = () => say($(root, 'says'), told(got, 'Both send a message. The office answers.'));
   const s = new Stage($(root, 'stage'), {
     draw(s) {
-      people(s, () => false);
+      people(s, got, () => false);
       s.disc(280, 150, 86 * (1 + 0.07 * s.thump('turn')), 1, ink.red);
-      s.number(k.live_bank_balance(bank), 280, 150, 78, ink.white);
-      // What waits stands in one line under the account, the oldest first.
+      s.number(k.live_office_look(h, 0), 280, 140, 78, ink.white);
+      s.mono('free', 280, 200, 17, ink.white);
+      // What waits stands in one line under the office, the oldest first.
       line.forEach((who, n) => s.drop(280 + 44 * (n - (line.length - 1) / 2), 284, 38, Math.PI, ink.paper));
       if (line.length) s.mono(line.length === 1 ? 'waits' : 'wait, one after the other', 280, 324, 17, ink.grey);
     },
@@ -75,33 +85,37 @@ function account(root, k) {
     if (busy || line.length === 0) return;
     busy = true;
     s.after(420, () => {
-      line.shift();
+      const who = line.shift();
       s.fly([280, 272], [280, 212], 160, { ease: ease.in, size: 38, done() {
-        k.live_bank_turn(bank);
-        s.hit('turn'); tell();
+        const answer = k.live_office_turn(h);
+        s.hit('turn');
+        s.fly(who ? [372, 150] : [188, 150], who ? [444, 150] : [116, 150], 380, { ink: answer === 1 ? ink.red : ink.grey, done() { got[who] = answer === 1 ? 'ticket' : 'sold out'; s.hit(`got${who}`); tell(); } });
         busy = false; work();
       } });
     });
   }
   tell();
   return {
-    pay(i) {
-      s.fly(i ? [444, 150] : [116, 150], i ? [322, 256] : [238, 256], 520, { says: 'Deposit(100)', done() {
-        if (k.live_bank_tell(bank, 0, 100)) { paid += 100; line.push(i); tell(); work(); }
-        else s.fly(i ? [322, 256] : [238, 256], i ? [444, 150] : [116, 150], 420, { says: '.Err(.Full)' });
-      } });
+    buy(i) {
+      if (asked[i]) return;
+      asked[i] = true;
+      s.fly(i ? [444, 150] : [116, 150], i ? [322, 256] : [238, 256], 520, { says: 'Buy(1)', done() { if (k.live_office_buy(h, 1)) { line.push(i); s.paint(); work(); } } });
     },
-    reset() { s.clear(); k.live_bank_close(bank); bank = k.live_bank_open(0); paid = 0; line = []; busy = false; tell(); s.paint(); },
+    reset() { s.clear(); k.live_office_close(h); h = k.live_office_open(1, 100); line = []; busy = false; got.fill(null); asked.fill(false); tell(); s.paint(); },
   };
 }
 
 function race(root, k) {
-  const both = [memory($(root, 'without')), account($(root, 'with'), k)];
-  const pay = (i) => both.forEach((x) => x.pay(i));
-  root.querySelectorAll('[data-pay]').forEach((b) => b.addEventListener('click', () => pay(Number(b.dataset.pay))));
-  $(root, 'both').addEventListener('click', () => { pay(0); pay(1); });
-  $(root, 'reset').addEventListener('click', () => both.forEach((x) => x.reset()));
-  once(root, () => { pay(0); setTimeout(() => pay(1), 160); });
+  const both = [memory($(root, 'without')), office($(root, 'with'), k)];
+  const wants = [false, false];
+  const buy = (i) => { wants[i] = true; both.forEach((x) => x.buy(i)); };
+  const reset = () => { wants.fill(false); both.forEach((x) => x.reset()); };
+  // Who has a ticket or a no wants the last seat of the next concert.
+  const again = (i) => { if (wants[i]) reset(); buy(i); };
+  root.querySelectorAll('[data-buy]').forEach((b) => b.addEventListener('click', () => again(Number(b.dataset.buy))));
+  $(root, 'both').addEventListener('click', () => { if (wants[0] || wants[1]) reset(); buy(0); buy(1); });
+  $(root, 'reset').addEventListener('click', reset);
+  once(root, () => { if (wants[0] || wants[1]) return; buy(0); buy(1); });
 }
 
 /** Plays something the first time it is in view, unless the visitor wants less motion. */
@@ -115,11 +129,11 @@ function once(el, play) {
 
 function fails(root, k) {
   const X = 280, Y = 288, R = 92;
-  const bank = k.live_bank_open(70);
+  const h = k.live_office_open(70, 3), look = (n) => k.live_office_look(h, n);
   let mail = [], busy = false, broke = 0, missing = 0;
-  const idle = 'Take out more than there is, and look at what waits.';
+  const idle = 'There is paper for 3 tickets. Ask for 4, and look at what waits.';
   const s = new Stage($(root, 'stage'), {
-    begin(play) { say($(root, 'says'), idle); if (play) { tell(1, 90); s.after(250, () => tell(0, 50)); s.after(500, () => tell(0, 10)); } },
+    begin(play) { say($(root, 'says'), idle); if (play) { buy(4); s.after(250, () => buy(1)); s.after(500, () => buy(1)); } },
     draw(s) {
       mail.forEach((m, i) => {
         const y = Y - R - 34 - 50 * i;
@@ -129,16 +143,18 @@ function fails(root, k) {
       if (missing) {
         const gone = s.t - broke, out = ease.out(Math.min(1, gone / 420)) * (1 - ease.both(Math.max(0, Math.min(1, (gone - 1160) / 340))));
         s.shards(X, Y, R, out, out > 0.5 ? ink.wine : ink.red);
-        s.mono(`Overdrawn { missing: ${missing} }`, X, Y, 19, ink.white, 'center', gone < 1160 ? gone / 200 : 0);
+        s.mono(`NoPaper { missing: ${missing} }`, X, Y, 19, ink.white, 'center', gone < 1160 ? gone / 200 : 0);
         return;
       }
       s.disc(X, Y, R * (1 + 0.07 * s.thump('turn')), 1, ink.red);
-      s.number(k.live_bank_balance(bank), X, Y, 80, ink.white);
+      s.number(look(0), X, Y - 8, 80, ink.white);
+      s.mono('seats free', X, Y + 54, 16, ink.white);
+      s.mono(`paper for ${look(1)}`, X + R + 22, Y, 18, ink.grey, 'left');
     },
   }, { wide: [560, 420] });
-  function tell(out, n) {
-    if (!k.live_bank_tell(bank, out, n)) { say($(root, 'says'), 'The mailbox is full, so the message came back.'); return; }
-    mail.push(`${out ? 'Withdraw' : 'Deposit'}(${n})`);
+  function buy(n) {
+    if (!k.live_office_buy(h, n)) { say($(root, 'says'), 'The mailbox is full, so the message came back.'); return; }
+    mail.push(`Buy(${n})`);
     s.paint();
     work();
   }
@@ -147,40 +163,39 @@ function fails(root, k) {
     busy = true;
     s.after(850, () => {
       mail.shift();
-      k.live_bank_turn(bank);
-      missing = k.live_bank_missing(bank);
+      k.live_office_turn(h);
+      missing = look(3);
       if (!missing) {
         s.hit('turn'); busy = false;
-        if (!mail.length) say($(root, 'says'), `All messages are handled. The balance is ${k.live_bank_balance(bank)}.`);
+        if (!mail.length) say($(root, 'says'), `All messages are handled. ${look(0)} seats are free, and there is paper for ${look(1)}.`);
         work();
         return;
       }
       broke = s.t;
-      say($(root, 'says'), `Not enough money, so it fails. ${mail.length ? `${mail.length} ${mail.length === 1 ? 'message waits' : 'messages wait'}.` : ''}`);
+      say($(root, 'says'), `Not enough paper, so it fails. ${mail.length ? `${mail.length} ${mail.length === 1 ? 'message waits' : 'messages wait'}.` : ''}`);
       s.after(1500, () => {
-        k.live_bank_wake(bank);
+        k.live_office_wake(h);
         missing = 0; busy = false;
         s.hit('turn');
-        say($(root, 'says'), `It has started again and still has its ${k.live_bank_balance(bank)}.`);
+        say($(root, 'says'), `It has started again with a new roll of paper, and still knows its ${look(0)} free seats.`);
         work();
       });
     });
   }
-  $(root, 'withdraw').addEventListener('click', () => tell(1, 90));
-  $(root, 'deposit').addEventListener('click', () => tell(0, 50));
+  root.querySelectorAll('[data-buy]').forEach((b) => b.addEventListener('click', () => buy(Number(b.dataset.buy))));
 }
 
 // ── A full mailbox ───────────────────────────────────────────────────────────
 
 function full(root, k) {
-  const Y = 200, bank = k.live_bank_open(0);
+  const Y = 200, h = k.live_office_open(100_000, 100_000);
   let coming = 0, back = false, working = false;
   const s = new Stage($(root, 'stage'), {
     begin(play) { say($(root, 'says'), 'Three messages fit into this mailbox.'); if (play) for (let i = 0; i < 4; i++) s.after(700 * i, send); },
     draw(s) {
-      const has = k.live_bank_waiting(bank);
+      const has = k.live_office_look(h, 2);
       s.disc(70, Y, 56 * (1 + 0.08 * s.thump('home')), 2, ink.paper);
-      s.mono('sender', 70, Y, 19, ink.ground);
+      s.mono('fan', 70, Y, 19, ink.ground);
       s.disc(472, Y, 80 * (1 + 0.05 * s.thump('turn')), 1, working ? ink.red : ink.wine);
       s.number(working ? 'WORKS' : 'BUSY', 472, Y, working ? 74 : 52, ink.white);
       for (let i = 0; i < 3; i++) {
@@ -197,16 +212,16 @@ function full(root, k) {
     coming++; back = false;
     s.fly([132, Y], [236, Y], 460, { ease: ease.in, done() {
       coming--;
-      if (k.live_bank_tell(bank, 0, 100)) { say($(root, 'says'), `Accepted. ${k.live_bank_waiting(bank)} of 3 wait.`); return; }
+      if (k.live_office_buy(h, 1)) { say($(root, 'says'), `Accepted. ${k.live_office_look(h, 2)} of 3 wait.`); return; }
       s.hit('bounce');
-      s.fly([236, Y], [132, Y], 460, { ease: ease.out, done() { back = true; s.hit('home'); say($(root, 'says'), 'No room. The sender has its message back and can decide what to do.'); } });
+      s.fly([236, Y], [132, Y], 460, { ease: ease.out, done() { back = true; s.hit('home'); say($(root, 'says'), 'No room. The fan has the message back and can decide what to do.'); } });
     } });
   }
   function work() {
     if (working) return;
     working = true;
     const next = () => {
-      if (!k.live_bank_turn(bank)) { working = false; s.paint(); say($(root, 'says'), 'The mailbox is empty, and there is room again.'); return; }
+      if (!k.live_office_turn(h)) { working = false; s.paint(); say($(root, 'says'), 'The mailbox is empty, and there is room again.'); return; }
       s.hit('turn');
       s.after(500, next);
     };
@@ -226,7 +241,7 @@ function asks(root, k) {
   const told = (i) => (h ? k.live_desk_told(h, i) : 0);
   const toward = (a, b, u) => [mix(a[0], b[0], u), mix(a[1], b[1], u)];
   const s = new Stage($(root, 'stage'), {
-    begin(play) { if (play) ask(); else say($(root, 'says'), 'Three suppliers. Decide who stays silent, then ask.'); },
+    begin(play) { if (play) ask(); else say($(root, 'says'), 'Three ticket shops. Decide who stays silent, then ask.'); },
     pass: () => h && s.t - begun < LIMIT,
     draw(s) {
       at.forEach((p, i) => {
@@ -264,7 +279,7 @@ function asks(root, k) {
       k.live_desk_late(h);
       const all = [0, 1, 2].map(told), good = all.filter((t) => t > 1);
       if (good.length < 3) s.hit('desk');
-      say($(root, 'says'), `${good.length} answered, ${3 - good.length} did not. ${good.length ? `The best price is ${Math.min(...good)}.` : 'And the desk knows that, too.'}`);
+      say($(root, 'says'), `${good.length} answered, ${3 - good.length} did not. ${good.length ? `The best price is ${Math.min(...good)}.` : 'And the fan knows that, too.'}`);
     });
   }
   mute.forEach((b) => b.addEventListener('click', () => { b.setAttribute('aria-pressed', b.getAttribute('aria-pressed') !== 'true'); ask(); }));
@@ -274,42 +289,45 @@ function asks(root, k) {
 // ── Timers ───────────────────────────────────────────────────────────────────
 
 function timer(root, k) {
-  let h = 0, left = 0, lines = 0, rest = 0;
-  const X = 330, Y = 190, button = $(root, 'say');
+  let h = k.live_seat_open(), left = 0, rest = 0, fresh = false;
+  const X = 330, Y = 190, hold = $(root, 'hold'), pay = $(root, 'pay');
+  const is = () => k.live_seat_is(h);
+  const buttons = () => { hold.disabled = is() === 1; pay.disabled = is() !== 1; hold.textContent = is() === 2 ? 'Hold another seat' : 'Hold the seat'; };
   const s = new Stage($(root, 'stage'), {
-    begin(play) { if (play) open(); else say($(root, 'says'), 'It closes when nobody has said anything for five seconds.'); },
+    begin(play) { if (play) take(); else if (!fresh) say($(root, 'says'), 'Hold it, and then pay in time, or do not.'); },
     pass(dt) {
-      if (left <= 0) return false;
+      if (is() !== 1) return false;
       const ms = Math.floor(dt + rest);
       rest += dt - ms;
       left = Math.max(1, left - ms);
-      if (!k.live_session_pass(h, ms)) {
-        left = 0; s.hit('ring');
-        say($(root, 'says'), `Silent for too long. The session has closed after ${lines} ${lines === 1 ? 'message' : 'messages'}.`);
-        button.textContent = 'Open a new session';
-      }
+      k.live_seat_pass(h, ms);
+      if (is() === 0) { s.hit('ring'); buttons(); say($(root, 'says'), 'Nobody has paid in time. The seat is free again.'); }
       return true;
     },
     draw(s) {
-      s.arc(X, Y, 128, 8, ink.paper, left / 5000);
-      s.disc(X, Y, 96 * (1 + 0.07 * s.thump('said') + 0.12 * s.thump('ring')), 1, left > 0 ? ink.red : ink.wine);
-      s.number(left > 0 ? Math.ceil(left / 1000) : 'TIME!', X, Y, left > 0 ? 88 : 96, ink.white);
+      const now = is();
+      if (now === 1) s.arc(X, Y, 128, 8, ink.paper, left / 5000);
+      s.disc(X, Y, 96 * (1 + 0.07 * s.thump('said') + 0.12 * s.thump('ring')), 1, now === 0 ? ink.wine : ink.red);
+      s.number(now === 1 ? Math.ceil(left / 1000) : now === 2 ? 'SOLD' : 'FREE', X, Y, now === 1 ? 88 : 80, ink.white);
     },
   }, { wide: [560, 380] });
-  function open() {
-    if (h) k.live_session_close(h);
-    h = k.live_session_open(); left = 5000; lines = 0;
-    button.textContent = 'Say something';
-    say($(root, 'says'), 'Every message sets the timer again. Keep it alive.');
-    s.wake();
-  }
-  button.addEventListener('click', () => {
-    if (left <= 0) { open(); return; }
-    s.fly([40, Y], [200, Y], 260, { ease: ease.in, says: 'Say', done() {
-      if (!k.live_session_say(h)) return;
-      left = 5000; lines++; s.hit('said');
+  function take() {
+    if (is() === 1) return;
+    fresh = true;
+    if (is() === 2) { k.live_seat_close(h); h = k.live_seat_open(); s.paint(); }
+    s.fly([40, Y], [200, Y], 260, { ease: ease.in, says: 'Hold', done() {
+      if (is() !== 0) return;
+      k.live_seat_hold(h); left = 5000; rest = 0; s.hit('said'); buttons(); s.wake();
+      say($(root, 'says'), 'It is held for you. Pay before its timer rings.');
     } });
-  });
+  }
+  hold.addEventListener('click', take);
+  pay.addEventListener('click', () => s.fly([40, Y], [200, Y], 260, { ease: ease.in, says: 'Pay', done() {
+    if (is() !== 1) return;
+    k.live_seat_pay(h); s.hit('said'); buttons();
+    say($(root, 'says'), 'Paid in time. The timer is cancelled, and the seat is yours.');
+  } }));
+  buttons();
 }
 
 // ── Streams ──────────────────────────────────────────────────────────────────
@@ -321,7 +339,7 @@ function stream(root, k) {
   /** Where each element is drawn, which follows where it is. */
   const spot = new Map();
   let run = false, rest = 0;
-  const names = ['reads', 'counts', 'adds up'];
+  const names = ['scans', 'counts', 'lets in'];
   const s = new Stage($(root, 'stage'), {
     begin(play) { set(play); },
     pass(dt) {
@@ -360,7 +378,7 @@ function stream(root, k) {
     },
   }, { wide: [960, 260], narrow: [440, 640] });
   function set(on) { run = on; pause.textContent = on ? 'Pause' : 'Let it flow'; s.wake(); }
-  const words = () => { const n = Number(pace.value); $(root, 'much').textContent = `${n} per second`; say($(root, 'says'), n < 8 ? `The last one manages ${n} per second, so the first one reads ${n} per second. Nobody told it to; the stream did.` : 'All three keep up. Now slow down the last one.'); };
+  const words = () => { const n = Number(pace.value); $(root, 'much').textContent = `${n} per second`; say($(root, 'says'), n < 8 ? `The door lets in ${n} per second, so the first one scans ${n} per second. Nobody told it to; the stream did.` : 'All three keep up. Now slow down the door.'); };
   pace.addEventListener('input', () => { k.live_flow_pace(h, every()); words(); });
   pause.addEventListener('click', () => set(!run));
   words();
@@ -390,19 +408,19 @@ function lay(a) {
   const last = cols[deep];
   last.forEach((i, n) => { at[i] = 0.3 * (n - (last.length - 1) / 2); });
   const most = Math.max(...cols.map((c) => c.length));
-  return { deep, at: a.spots.map(([d], i) => [d / deep, d === deep ? at[i] : at[i] * Math.min(1, (cols[d].length + 0.6) / most)]) };
+  return { deep, at: a.spots.map(([d, , end], i) => [d / deep, d === deep ? at[i] : end >= 0 ? 0.24 : at[i] * Math.min(1, (cols[d].length + 0.6) / most)]) };
 }
 
-/** `actor 1, Clerk.Account { balance: 0 }, handles Pay.Read { 0: actor 2 }` in fewer words. */
+/** `actor 1, Person.Hall { free: 1, sold: 0 }, handles Ask.Look { 0: actor 2 }` in fewer words. */
 function plain(line) {
-  const name = { 1: 'The account', 2: 'Anna', 3: 'Ben', 4: 'Cleo' };
+  const name = { 1: 'The hall', 2: 'Anna', 3: 'Ben', 4: 'Cleo' };
   const [, who, what] = line.match(/^actor (\d), .*, handles (.*)$/) ?? [];
   if (!who) return line;
-  const n = what.match(/0: (?:actor )?(\d+)/)?.[1], has = line.match(/balance: (\d+)/)?.[1];
-  if (what === 'Started') return who === '1' ? 'The account starts' : `${name[who]} starts and asks for the balance`;
-  if (what.startsWith('Pay.Read')) return `The account tells ${name[n]} that it has ${has}`;
-  if (what.startsWith('Pay.Balance')) return `${name[who]} reads ${n} and writes ${Number(n) + 100}`;
-  if (what.startsWith('Pay.Write')) return `The account now has ${n}`;
+  const n = what.match(/0: (?:actor )?(\d+)/)?.[1], free = line.match(/free: (\d+)/)?.[1];
+  if (what === 'Started') return who === '1' ? 'The hall opens with one seat' : `${name[who]} comes and asks what is free`;
+  if (what.startsWith('Ask.Look')) return `The hall tells ${name[n]}: ${free} free`;
+  if (what.startsWith('Ask.Free')) return n === '0' ? `${name[who]} goes home` : `${name[who]} reads ${n} and takes the seat`;
+  if (what.startsWith('Ask.Take')) return `The hall hands out ticket number ${Number(line.match(/sold: (\d+)/)?.[1]) + 1}`;
   return line;
 }
 
@@ -443,11 +461,11 @@ function every(root, k) {
     a = orders(k, n, careful);
     const took = Math.max(1, Math.round(performance.now() - began));
     map = lay(a); from = s.t; lit = -1;
-    const ends = a.spots.filter((x) => x[2] >= 0), all = ends.reduce((sum, x) => sum + x[1], 0), lost = ends.filter((x) => x[2] !== 100 * n).reduce((sum, x) => sum + x[1], 0);
+    const ends = a.spots.filter((x) => x[2] >= 0), all = ends.reduce((sum, x) => sum + x[1], 0), lost = ends.filter((x) => x[2] !== 1).reduce((sum, x) => sum + x[1], 0);
     const num = (x) => x.toLocaleString('en-US');
     say($(root, 'says'), a.proved
-      ? `<strong>Proved.</strong> All ${num(all)} orders end at ${100 * n}. Your browser has just played ${a.situations} situations in ${took} ms.`
-      : `<strong>${num(lost)} of ${num(all)} orders lose a payment.</strong> Your browser has just played ${a.situations} situations in ${took} ms.`);
+      ? `<strong>Proved.</strong> All ${num(all)} orders sell the seat once. Your browser has just played ${a.situations} situations in ${took} ms.`
+      : `<strong>${num(lost)} of ${num(all)} orders sell the seat twice${n > 2 ? ' or more' : ''}.</strong> Your browser has just played ${a.situations} situations in ${took} ms.`);
     course.hidden = a.proved;
     course.replaceChildren(...a.course.map((line, i) => {
       const li = document.createElement('li');
@@ -464,41 +482,41 @@ function every(root, k) {
 
 // ── State that survives ──────────────────────────────────────────────────────
 
-function piggy(root, k) {
-  let h = k.live_piggy_open(), dark = false, busy = false, sent = 0;
-  const X = 280, me = [70, 110], pig = [X, 110], disk = [X, 330], plug = $(root, 'kill');
-  const look = (n) => k.live_piggy_look(h, n);
+function booked(root, k) {
+  let h = k.live_booked_open(), dark = false, busy = false, sent = 0;
+  const X = 280, me = [70, 110], till = [X, 110], disk = [X, 330], plug = $(root, 'kill');
+  const look = (n) => k.live_booked_look(h, n);
   const s = new Stage($(root, 'stage'), {
-    begin(play) { say($(root, 'says'), 'Pay in, and pull the plug whenever you like.'); if (play) { pay(); s.after(2600, pay); s.after(3700, kill); } },
+    begin(play) { say($(root, 'says'), 'Buy a ticket, and pull the plug whenever you like.'); if (play) { buy(); s.after(2600, buy); s.after(3700, kill); } },
     draw(s) {
       s.disc(...me, 52 * (1 + 0.08 * s.thump('me')), 3, ink.paper);
       s.mono('Ben', ...me, 19, ink.ground);
-      s.mono(`knows of ${look(2)}`, me[0] - 52, me[1] + 82, 18, ink.grey, 'left');
-      if (dark) { s.disc(...pig, 78, 1, ink.faint, 0.45); s.number('OFF', ...pig, 48, ink.grey); }
-      else { s.disc(...pig, 78 * (1 + 0.07 * s.thump('pig')), 1, ink.red); s.number(look(0), ...pig, 72, ink.white); }
+      s.mono(look(2) === 1 ? '1 ticket' : `${look(2)} tickets`, me[0] - 52, me[1] + 82, 18, ink.grey, 'left');
+      if (dark) { s.disc(...till, 78, 1, ink.faint, 0.45); s.number('OFF', ...till, 48, ink.grey); }
+      else { s.disc(...till, 78 * (1 + 0.07 * s.thump('till')), 1, ink.red); s.number(look(0), ...till, 72, ink.white); }
       s.square(...disk, 52 * (1 + 0.06 * s.thump('disk')), ink.faint);
       s.number(look(1), ...disk, 50, ink.white);
-      s.mono('the program', X + 96, pig[1], 18, ink.grey, 'left');
+      s.mono('the program', X + 96, till[1], 18, ink.grey, 'left');
       s.mono('the disk', X + 96, disk[1], 18, ink.grey, 'left');
     },
   }, { wide: [560, 410] });
-  function pay() {
+  function buy() {
     if (dark || sent >= 4) return;
     sent++;
-    s.fly([132, 110], [194, 110], 320, { ease: ease.in, size: 36, says: 'PayIn(5)', done() { sent--; if (!dark && k.live_piggy_pay(h)) work(); } });
+    s.fly([132, 110], [194, 110], 320, { ease: ease.in, size: 36, says: 'Buy', done() { sent--; if (!dark && k.live_booked_sell(h)) work(); } });
   }
   /** One turn after the other, with a drop between the actor and the disk. */
   function work() {
     if (busy || dark) return;
-    const before = look(2), who = k.live_piggy_step(h);
+    const before = look(2), who = k.live_booked_step(h);
     if (who === 0) return;
     busy = true;
     const go = () => { busy = false; work(); };
     if (who === 1) { s.hit('disk'); s.fly([X + 22, 268], [X + 22, 196], 420, { size: 32, ink: ink.grey, done: go }); return; }
-    s.hit('pig');
+    s.hit('till');
     if (look(2) > before) {
       s.fly([194, 110], [132, 110], 380, { size: 36, ink: ink.red, done() { s.hit('me'); } });
-      say($(root, 'says'), `It is on the disk, so Ben is told: ${look(2)}.`);
+      say($(root, 'says'), `It is on the disk, so Ben gets ticket number ${look(2)}.`);
     }
     s.fly([X - 22, 196], [X - 22, 268], 520, { size: 32, ink: look(0) > look(1) ? ink.red : '#0000', done: go });
   }
@@ -506,15 +524,15 @@ function piggy(root, k) {
     if (dark) return;
     const had = look(0), safe = look(1);
     s.clear(); dark = true; busy = false; sent = 0;
-    h = k.live_piggy_kill(h);
-    say($(root, 'says'), had > safe ? 'Off, in the middle of a payment that was not on the disk yet.' : 'Off.');
+    h = k.live_booked_kill(h);
+    say($(root, 'says'), had > safe ? 'Off, in the middle of a sale that was not on the disk yet.' : 'Off.');
     plug.disabled = true; s.paint();
     s.after(1500, () => {
-      dark = false; plug.disabled = false; s.hit('pig');
-      say($(root, 'says'), `Started again, with ${look(0)}. ${had > safe ? `The last payment is not there, but Ben was never told that it was.` : 'Everything that was confirmed is there.'}`);
+      dark = false; plug.disabled = false; s.hit('till');
+      say($(root, 'says'), `Started again, with ${look(0)} sold. ${had > safe ? `The last sale is not there, but Ben never got a ticket for it.` : 'Everything that was confirmed is there.'}`);
     });
   }
-  $(root, 'pay').addEventListener('click', pay);
+  $(root, 'sell').addEventListener('click', buy);
   plug.addEventListener('click', kill);
 }
 
@@ -534,7 +552,7 @@ function cluster(root) {
     return [x + gap * ((k % across) - (across - 1) / 2), y + gap * (Math.floor(k / across) - (rows - 1) / 2)];
   };
   const s = new Stage($(root, 'stage'), {
-    begin(play) { say($(root, 'says'), 'Twelve accounts in three programs. Kill one of them.'); if (play) s.after(1400, () => flip(2)); },
+    begin(play) { say($(root, 'says'), 'Twelve concerts in three programs. Kill one of them.'); if (play) s.after(1400, () => flip(2)); },
     pass(dt) {
       let moves = false;
       for (const n of names) {
@@ -574,14 +592,14 @@ function cluster(root) {
     if (node.up) { share(); say($(root, 'says'), 'It has joined and takes its share. In the measurement no question waited longer than 37 ms.'); s.wake(); return; }
     say($(root, 'says'), 'Killed. The others wait until they are sure that it is gone.');
     away = s.t + 1700;
-    s.after(1700, () => { if (node.up) return; share(); nodes.forEach((x) => x.up && s.hit(x.i)); say($(root, 'says'), 'The others have taken over its accounts. In reality that takes about 17 seconds, and you can choose that.'); });
+    s.after(1700, () => { if (node.up) return; share(); nodes.forEach((x) => x.up && s.hit(x.i)); say($(root, 'says'), 'The others have taken over its concerts. In reality that takes about 17 seconds, and you can choose that.'); });
   }
   buttons.forEach((b, i) => b.addEventListener('click', () => flip(i)));
 }
 
 // ── Start ────────────────────────────────────────────────────────────────────
 
-const real = { race, fails, full, asks, timer, stream, every, piggy };
+const real = { race, fails, full, asks, timer, stream, every, booked };
 const root = (name) => document.querySelector(`[data-scene="${name}"]`);
 
 /** Everything that needs the fonts to draw. */

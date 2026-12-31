@@ -58,7 +58,7 @@ input[type="range"]::-moz-range-thumb { width: 28px; height: 28px; border: 0; bo
 @keyframes land { from { transform: translateY(-26px); opacity: 0; } }
 @keyframes hang { from { transform: translateY(-26px); opacity: 0; } }
 
-/* Two accounts */
+/* Two box offices */
 .two { display: grid; grid-template-columns: 1fr 1fr; gap: clamp(1rem, 3vw, 3rem); }
 figure { margin: 0; }
 figcaption h3 { margin: 0; font: 400 1.5rem/1.3 var(--loud); text-transform: uppercase; }

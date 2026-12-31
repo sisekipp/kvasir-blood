@@ -1,0 +1,79 @@
+/// The box office of `examples/seats.blood`, with a printer that can run out of paper. For the scenes
+/// about one message at a time, a failure and a full mailbox. Three wishes can wait for it.
+namespace kvasir.site.live
+
+@derive(Copy, Eq, Hash, Show) struct Office { free: u64, paper: u64 }
+@derive(Eq, Hash, Show) enum Wish { Buy { seats: u64, reply: kvasir.actor.Reply<Wish> }, Bought { left: u64 }, SoldOut { left: u64 } }
+@derive(Copy, Eq, Hash, Show) struct NoPaper { missing: u64 }
+impl kvasir.actor.Protocol<Wish> for Wish { fn wrap(move m: Self) -> Wish { move m } }
+
+/// The office, and why it is broken at the moment.
+@derive(Copy, Eq, Hash, Show) struct Desk { office: Office, broken: Option<NoPaper> }
+
+/// Takes the seats and the paper for them. `None` if there are not enough seats.
+fn sell(mut o: Office, seats: u64) -> Option<u64> fails { NoPaper } {
+    if seats > o.free { return .None }
+    if seats > o.paper { fail NoPaper { missing: seats - o.paper } }
+    o.free -= seats
+    o.paper -= seats
+    .Some(o.free)
+}
+
+@derive(Copy) struct Offices { roll: u64 }
+impl kvasir.actor.App<Desk, Wish, NoPaper> for Offices {
+    fn handle(_app: Self, _now: u64, mut d: Desk, move e: kvasir.actor.Event<Wish, NoPaper>, c: kvasir.actor.Context<Desk, Wish, NoPaper>) -> Result<kvasir.actor.Next, NoPaper> {
+        let .Message(.Buy { seats, reply }) = move e else { return .Ok(.Continue) }
+        match try sell(mut d.office, seats) {
+            .Ok(.Some(left)) => { let _ = c.answer(move reply, Wish.Bought { left }) }
+            .Ok(.None) => { let _ = c.answer(move reply, Wish.SoldOut { left: d.office.free }) }
+            .Err(why) => { d.broken = .Some(why); return .Err(why) }
+        }
+        .Ok(.Continue)
+    }
+    fn decide(_app: Self, _d: Desk, _f: NoPaper, _past: kvasir.actor.Past) -> kvasir.actor.Directive { .Restart { after: std.time.millis(1500) } }
+    /// It knows which seats are free, and gets a new roll of paper.
+    fn renew(app: Self, move d: Desk) -> Desk { Desk { office: Office { free: d.office.free, paper: app.roll }, broken: .None } }
+    fn finish(_app: Self, move _d: Desk, _x: kvasir.actor.Exit<NoPaper>) -> Result<(), NoPaper> { .Ok(()) }
+    fn discard(_app: Self, move _m: Wish) {}
+}
+
+linear struct OfficeStage { r: kvasir.actor.Rehearsal<Offices, Desk, Wish, NoPaper>, at: kvasir.actor.Ref<Wish> }
+
+fn OfficeStage.new(free: u64, roll: u64) -> OfficeStage {
+    let r = kvasir.actor.Rehearsal.open<Offices, Desk, Wish, NoPaper>(Offices { roll }, .{ max_actors: 2, mailbox: 3 })
+    let at: kvasir.actor.Ref<Wish> = r.start(Desk { office: Office { free, paper: roll }, broken: .None })
+    r.settle()
+    OfficeStage { r, at }
+}
+fn OfficeStage.close(move s: OfficeStage) { let OfficeStage { r, .. } = move s; r.close() }
+
+/// False if the mailbox is full. Then the wish is back.
+fn OfficeStage.buy(s: OfficeStage, seats: u64) -> bool { s.r.ask(s.at, std.time.seconds(3600), { move reply: kvasir.actor.Reply<Wish> => Wish.Buy { seats, reply: move reply } }).is_ok() }
+
+fn OfficeStage.desk(s: OfficeStage) -> Desk {
+    if s.r.picture().of(s.at.id()) is .Some(seat) { if seat.state is .Some(d) { return d } }
+    Desk { office: Office { free: 0, paper: 0 }, broken: .None }
+}
+fn OfficeStage.waiting(s: OfficeStage) -> u64 { if s.r.picture().of(s.at.id()) is .Some(seat) { seat.mail.len() } else { 0 } }
+
+/// Handles one wish: 1 if it was bought, 2 if there are not enough seats, 3 if the office has failed,
+/// and 0 if nothing has happened. After a failure it stays broken until `wake`.
+fn OfficeStage.turn(s: OfficeStage) -> u32 {
+    if s.desk().broken is .Some(_) || !s.r.turn(s.at.id()) { return 0 }
+    if s.desk().broken is .Some(_) { return 3 }
+    let told: u32 = 0
+    while move s.r.next() is .Some(e) {
+        match move e {
+            .Answered { msg: .Bought { .. }, .. } => told = 1
+            .Answered { msg: .SoldOut { .. }, .. } => told = 2
+            _ => {}
+        }
+    }
+    told
+}
+/// Lets the pause after a failure pass.
+fn OfficeStage.wake(s: OfficeStage) {
+    // First the step towards the restart, then the time, then `Started`.
+    let _ = s.r.turn(s.at.id())
+    if s.r.tick() { let _ = s.r.turn(s.at.id()) }
+}

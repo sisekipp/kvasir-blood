@@ -37,31 +37,31 @@
     {{logo}}
     <h1><mark>Actors</mark> for the Blood language. One blood, <mark>many vessels.</mark></h1>
     <p>Small programs that own their state and send each other messages. Kvasir runs millions of them, starts them again when they fail, and spreads them over several machines.</p>
-    <p class="go"><a class="button" href="docs/">Read the docs</a> <a class="quiet" href="#race">Or lose some money first</a></p>
+    <p class="go"><a class="button" href="docs/">Read the docs</a> <a class="quiet" href="#race">Or sell a seat twice first</a></p>
   </div>
 </section>
 
 <section class="scene" id="race" data-scene="race">
   <div class="wrap">
-    <h2>Two pay in 100 each. <mark>100 is gone.</mark></h2>
-    <p class="lead">Press the buttons quickly. Both accounts get exactly the same payments, at the same moment.</p>
+    <h2>One seat is left. <mark>Two have bought it.</mark></h2>
+    <p class="lead">Anna and Ben want the last seat of a concert. Both box offices get exactly the same clicks, at the same moment.</p>
     <div class="two">
       <figure data-without>
-        <figcaption><h3>A number that both change</h3><p data-says aria-live="polite">Both read, add 100, and write back.</p></figcaption>
-        <canvas data-stage role="img" aria-label="Anna and Ben both read a number, add 100 and write it back"></canvas>
+        <figcaption><h3>A number that both change</h3><p data-says aria-live="polite">Both look, take a ticket, and write down what is left.</p></figcaption>
+        <canvas data-stage role="img" aria-label="Anna and Ben both read how many seats are free, and both get a ticket for the same one"></canvas>
       </figure>
       <figure data-with>
-        <figcaption><h3>An actor</h3><p data-says aria-live="polite">Both send a message. The account adds up.</p></figcaption>
-        <canvas data-stage role="img" aria-label="Anna and Ben send messages to an actor, which handles one after the other"></canvas>
+        <figcaption><h3>An actor</h3><p data-says aria-live="polite">Both send a message. The office answers.</p></figcaption>
+        <canvas data-stage role="img" aria-label="Anna and Ben send messages to an actor, which sells the seat to one and tells the other that it is sold out"></canvas>
       </figure>
     </div>
     <div class="play">
-      <button data-pay="0">Anna pays 100</button>
-      <button data-pay="1">Ben pays 100</button>
+      <button data-buy="0">Anna buys</button>
+      <button data-buy="1">Ben buys</button>
       <button data-both>Both at once</button>
-      <button class="quiet" data-reset>Start over</button>
+      <button class="quiet" data-reset>Next concert</button>
     </div>
-    <p class="note live">The account on the right is an actor in the real Kvasir, compiled from Blood to WebAssembly. It runs in this page, and so do the scenes below.</p>
+    <p class="note live">The box office on the right is an actor in the real Kvasir, compiled from Blood to WebAssembly. It runs in this page, and so do the scenes below.</p>
   </div>
 </section>
 
@@ -69,15 +69,15 @@
   <div class="wrap">
     <h2>This is <mark>an actor in Blood.</mark></h2>
     <div class="listing">
-<pre tabindex="0" aria-label="The account as an actor"><code>{{actor}}</code></pre>
+<pre tabindex="0" aria-label="The box office as an actor"><code>{{actor}}</code></pre>
     <ol>
       <li><b>Its state.</b> Nobody else can touch it.</li>
       <li><b>Its messages.</b> The compiler refuses all others.</li>
       <li><b>What it does with one.</b> Never two at the same time.</li>
-      <li><b>How it can fail.</b> With a type, so that somebody can decide what follows.</li>
+      <li><b>Its answer.</b> It goes to the one who asked, and never twice.</li>
     </ol>
     </div>
-    <p class="more"><a href="docs/actor/">How to start one, and what else it can do</a></p>
+    <p class="more"><a href="docs/first-actor/">Write it yourself, step by step</a></p>
   </div>
 </section>
 
@@ -85,12 +85,12 @@
   <div class="wrap">
     <div class="words">
       <h2>Something fails? <mark>It starts again.</mark></h2>
-      <p class="lead">It keeps its state, and its messages have waited. You decide whether it goes on, starts again after a pause, or stops.</p>
+      <p class="lead">The printer runs out of paper in the middle of a sale. The office knows which seats are free, and its messages have waited. You decide whether it goes on, starts again after a pause, or stops.</p>
       <p class="says" data-says aria-live="polite"></p>
-      <div class="play"><button data-withdraw>Withdraw 90</button><button data-deposit>Deposit 50</button></div>
+      <div class="play"><button data-buy="4">Buy 4 seats</button><button data-buy="1">Buy 1 seat</button></div>
       <p class="more"><a href="docs/actor/#supervision">Supervision</a></p>
     </div>
-    <canvas data-stage role="img" aria-label="An account breaks into pieces, starts again and goes on with the messages that have waited"></canvas>
+    <canvas data-stage role="img" aria-label="A box office breaks into pieces, starts again and goes on with the messages that have waited"></canvas>
   </div>
 </section>
 
@@ -98,12 +98,12 @@
   <div class="wrap">
     <div class="words">
       <h2>Too much at once? The sender gets it <mark>back.</mark></h2>
-      <p class="lead">Every mailbox has a limit. A message that does not fit is never lost in silence.</p>
+      <p class="lead">The sale opens and everybody clicks. Every mailbox has a limit, and a message that does not fit is never lost in silence.</p>
       <p class="says" data-says aria-live="polite"></p>
-      <div class="play"><button data-send>Send a message</button><button data-work>Let it work</button></div>
+      <div class="play"><button data-send>Buy a seat</button><button data-work>Let it work</button></div>
       <p class="more"><a href="docs/actor/#sending">Sending</a></p>
     </div>
-    <canvas data-stage role="img" aria-label="A sender fills a mailbox with three places. The fourth message comes back"></canvas>
+    <canvas data-stage role="img" aria-label="A fan fills a mailbox with three places. The fourth message comes back"></canvas>
   </div>
 </section>
 
@@ -111,15 +111,15 @@
   <div class="wrap">
     <div class="words">
       <h2>Every question has <mark>an outcome.</mark></h2>
-      <p class="lead">The answer, or that there was none in time. Exactly one of the two, and exactly once.</p>
+      <p class="lead">What does a seat cost? You get the answer, or that there was none in time. Exactly one of the two, and exactly once.</p>
       <p class="says" data-says aria-live="polite"></p>
       <div class="play">
-        <button data-ask>Ask all three</button>
+        <button data-ask>Ask all three shops</button>
         <span class="group" role="group" aria-label="Who stays silent"><button data-mute aria-pressed="false">Silence 1</button><button data-mute aria-pressed="false">Silence 2</button><button data-mute aria-pressed="true">Silence 3</button></span>
       </div>
       <p class="more"><a href="docs/actor/#asking">Asking</a></p>
     </div>
-    <canvas data-stage role="img" aria-label="A desk asks three suppliers. Each question ends with an answer or with none in time"></canvas>
+    <canvas data-stage role="img" aria-label="A fan asks three ticket shops. Each question ends with an answer or with none in time"></canvas>
   </div>
 </section>
 
@@ -127,12 +127,12 @@
   <div class="wrap">
     <div class="words">
       <h2>An actor can <mark>wake itself up.</mark></h2>
-      <p class="lead">Once or regularly. A session that hears nothing for a while closes by itself.</p>
+      <p class="lead">Once or regularly. Whoever holds a seat has five seconds to pay, and then it is free for others.</p>
       <p class="says" data-says aria-live="polite"></p>
-      <div class="play"><button data-say>Say something</button></div>
+      <div class="play"><button data-hold>Hold the seat</button><button data-pay>Pay</button></div>
       <p class="more"><a href="docs/actor/#timers">Timers</a></p>
     </div>
-    <canvas data-stage role="img" aria-label="A clock runs down around an actor and starts again with every message"></canvas>
+    <canvas data-stage role="img" aria-label="A clock runs down around a held seat, and then the seat is free again"></canvas>
   </div>
 </section>
 
@@ -140,9 +140,9 @@
   <div class="wrap">
     <h2>A stream takes the pace <mark>of the slower one.</mark></h2>
     <p class="says" data-says aria-live="polite"></p>
-    <canvas data-stage role="img" aria-label="Drops flow through three actors. If the last one is slow, all of them are"></canvas>
+    <canvas data-stage role="img" aria-label="Guests flow through three actors at the entrance. If the last one is slow, all of them are"></canvas>
     <div class="play">
-      <label>The last one manages <output data-much></output><input type="range" data-pace min="1" max="8" step="1" value="8"></label>
+      <label>The door lets in <output data-much></output><input type="range" data-pace min="1" max="8" step="1" value="8"></label>
       <button data-pause>Pause</button>
     </div>
     <p class="more"><a href="docs/stream/">Streams</a> At full speed, 130 million elements per second go through such a chain with one worker.</p>
@@ -152,37 +152,37 @@
 <section class="scene" id="every" data-scene="every">
   <div class="wrap">
     <h2>Test your own actors <mark>in every order.</mark></h2>
-    <p class="lead">Tellers pay 100 each into one account. Each dot is a situation, each line is something that can happen next. Kvasir plays all of it and shows a shortest way to the mistake.</p>
+    <p class="lead">Several people want the last seat. Each dot is a situation, each line is something that can happen next. Kvasir plays all of it and shows a shortest way to the mistake.</p>
     <div class="play">
-      <span class="group" role="group" aria-label="What the tellers do"><button data-careful="0" aria-pressed="true">They read, add and write back</button><button data-careful="1" aria-pressed="false">The account adds up</button></span>
-      <span class="group" role="group" aria-label="How many tellers"><button data-many="2" aria-pressed="true">2 tellers</button><button data-many="3" aria-pressed="false">3 tellers</button></span>
+      <span class="group" role="group" aria-label="Who decides"><button data-careful="0" aria-pressed="true">The buyers look and take</button><button data-careful="1" aria-pressed="false">The hall decides</button></span>
+      <span class="group" role="group" aria-label="How many buyers"><button data-many="2" aria-pressed="true">2 buyers</button><button data-many="3" aria-pressed="false">3 buyers</button></span>
     </div>
     <p class="says" data-says aria-live="polite"></p>
-    <canvas data-stage role="img" aria-label="A graph of all situations that are possible, with the way to a lost payment in red"></canvas>
+    <canvas data-stage role="img" aria-label="A graph of all situations that are possible, with the way to a seat that is sold twice in red"></canvas>
     <ol class="course" data-course aria-label="A shortest way to the mistake"></ol>
     <p class="more"><a href="docs/actor/#every-order">Your own scenes, in a test</a> Kvasir's protocols are explored in the same way, up to 819,592 states of a single model.</p>
   </div>
 </section>
 
-<section class="scene split" id="piggy" data-scene="piggy">
+<section class="scene split" id="booked" data-scene="booked">
   <div class="wrap">
     <div class="words">
       <h2>What was confirmed <mark>is there.</mark></h2>
       <p class="lead">An answer goes out when everything before it is safe on the disk. So pull the plug whenever you like.</p>
       <p class="says" data-says aria-live="polite"></p>
-      <div class="play"><button data-pay>Pay in 5</button><button data-kill>Pull the plug</button></div>
+      <div class="play"><button data-sell>Buy a ticket</button><button data-kill>Pull the plug</button></div>
       <p class="more"><a href="docs/persist/">Persistence</a> In files, SQLite, PostgreSQL or a store of your own. Here, the disk is in the memory of this page.</p>
     </div>
-    <canvas data-stage role="img" aria-label="A piggy bank stores a payment before it confirms it, and remembers it after the program was killed"></canvas>
+    <canvas data-stage role="img" aria-label="A box office stores a ticket before it confirms it, and remembers it after the program was killed"></canvas>
   </div>
 </section>
 
 <section class="scene" id="cluster" data-scene="cluster">
   <div class="wrap">
     <h2>Several programs <mark>work as one.</mark></h2>
-    <p class="lead">Send a message to account 4711, wherever it lives. If its program is killed, another one goes on with it. They agree among themselves, without a server beside them.</p>
+    <p class="lead">Send a message to concert 4711, wherever it lives. If its program is killed, another one goes on with it. They agree among themselves, without a server beside them.</p>
     <p class="says" data-says aria-live="polite"></p>
-    <canvas data-stage role="img" aria-label="Twelve accounts live in three programs and move to the others if one is killed"></canvas>
+    <canvas data-stage role="img" aria-label="Twelve concerts live in three programs and move to the others if one is killed"></canvas>
     <div class="play"><button data-node>Kill program 1</button><button data-node>Kill program 2</button><button data-node>Kill program 3</button></div>
     <p class="more"><a href="docs/cluster/">The cluster</a> This scene is a drawing, because a page cannot start three programs. The real ones are killed, stopped and cut off in the tests.</p>
   </div>
@@ -234,10 +234,10 @@
 <section class="scene start">
   <div class="wrap">
     <h2>Now you.</h2>
-    <p class="lead">You need <a href="https://github.com/anomalyco/blood">Blood 0.0.28</a>. This runs the account from above:</p>
+    <p class="lead">You need <a href="https://github.com/anomalyco/blood">Blood 0.0.28</a>. This runs the box office from above:</p>
 <pre tabindex="0"><code>git clone https://github.com/sisekipp/kvasir-blood
 cd kvasir-blood
-blood run kvasir.examples.account.main</code></pre>
+blood run kvasir.examples.seats.main</code></pre>
     <p class="go"><a class="button" href="docs/">Read the docs</a> <a class="quiet" href="https://github.com/sisekipp/kvasir-blood">Look at the code</a></p>
     <p class="note">This is a first version. The core works and is tested thoroughly, but its API may still change, and Blood itself is early pre-alpha.</p>
   </div>

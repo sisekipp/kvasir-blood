@@ -8,24 +8,27 @@ fn held<T: std.Storable + ?Discard>(move got: Result<u64, T>, close: (move T) ->
 @export("live_root")
 pub fn root() -> u32 { 28 }
 
-@export("live_bank_open")
-pub fn bank_open(balance: u32) -> u64 { held(std.hot.try_box_new(BankStage.new(balance.to_u64())), { move s => s.close() }) }
-@export("live_bank_close")
-pub fn bank_close(h: u64) { if move std.hot.try_box_into_inner<BankStage>(h) is .Some(s) { s.close() } }
-/// Deposits, or takes out if `out` is 1. 0 if the mailbox was full.
-@export("live_bank_tell")
-pub fn bank_tell(h: u64, out: u32, n: u32) -> u32 { std.hot.with_box<BankStage, u32>(h, { s => if s.tell(if out == 1 { Order.Withdraw(n.to_u64()) } else { Order.Deposit(n.to_u64()) }) { 1 } else { 0 } }) }
-@export("live_bank_turn")
-pub fn bank_turn(h: u64) -> u32 { std.hot.with_box<BankStage, u32>(h, { s => if s.turn() { 1 } else { 0 } }) }
-@export("live_bank_wake")
-pub fn bank_wake(h: u64) { std.hot.with_box<BankStage, ()>(h, { s => s.wake() }) }
-@export("live_bank_balance")
-pub fn bank_balance(h: u64) -> u32 { std.hot.with_box<BankStage, u32>(h, { s => s.till().account.balance.to_u32() }) }
-/// How much was missing, if it is broken, otherwise 0.
-@export("live_bank_missing")
-pub fn bank_missing(h: u64) -> u32 { std.hot.with_box<BankStage, u32>(h, { s => if s.till().broken is .Some(why) { why.missing.to_u32() } else { 0 } }) }
-@export("live_bank_waiting")
-pub fn bank_waiting(h: u64) -> u32 { std.hot.with_box<BankStage, u32>(h, { s => s.waiting().to_u32() }) }
+@export("live_office_open")
+pub fn office_open(free: u32, paper: u32) -> u64 { held(std.hot.try_box_new(OfficeStage.new(free.to_u64(), paper.to_u64())), { move s => s.close() }) }
+@export("live_office_close")
+pub fn office_close(h: u64) { if move std.hot.try_box_into_inner<OfficeStage>(h) is .Some(s) { s.close() } }
+/// 0 if the mailbox was full.
+@export("live_office_buy")
+pub fn office_buy(h: u64, seats: u32) -> u32 { std.hot.with_box<OfficeStage, u32>(h, { s => if s.buy(seats.to_u64()) { 1 } else { 0 } }) }
+/// 0: nothing to do, 1: bought, 2: not enough seats, 3: it has failed.
+@export("live_office_turn")
+pub fn office_turn(h: u64) -> u32 { std.hot.with_box<OfficeStage, u32>(h, { s => s.turn() }) }
+@export("live_office_wake")
+pub fn office_wake(h: u64) { std.hot.with_box<OfficeStage, ()>(h, { s => s.wake() }) }
+/// 0: how many seats are free, 1: for how many there is paper, 2: how many wishes wait, 3: how much
+/// paper was missing if it is broken.
+@export("live_office_look")
+pub fn office_look(h: u64, what: u32) -> u32 {
+    std.hot.with_box<OfficeStage, u32>(h, { s =>
+        let d = s.desk()
+        (match what { 0 => d.office.free, 1 => d.office.paper, 2 => s.waiting(), _ => if d.broken is .Some(why) { why.missing } else { 0 } }).to_u32()
+    })
+}
 
 @export("live_desk_open")
 pub fn desk_open(mute: u32) -> u64 { held(std.hot.try_box_new(DeskStage.new(mute)), { move s => s.close() }) }
@@ -38,14 +41,19 @@ pub fn desk_late(h: u64) { std.hot.with_box<DeskStage, ()>(h, { s => s.late() })
 @export("live_desk_told")
 pub fn desk_told(h: u64, i: u32) -> u32 { std.hot.with_box<DeskStage, u32>(h, { s => s.told(i.to_u64()).to_u32() }) }
 
-@export("live_session_open")
-pub fn session_open() -> u64 { held(std.hot.try_box_new(SessionStage.new()), { move s => s.close() }) }
-@export("live_session_close")
-pub fn session_close(h: u64) { if move std.hot.try_box_into_inner<SessionStage>(h) is .Some(s) { s.close() } }
-@export("live_session_say")
-pub fn session_say(h: u64) -> u32 { std.hot.with_box<SessionStage, u32>(h, { s => if s.say() { 1 } else { 0 } }) }
-@export("live_session_pass")
-pub fn session_pass(h: u64, ms: u32) -> u32 { std.hot.with_box<SessionStage, u32>(h, { s => if s.pass(ms) { 1 } else { 0 } }) }
+@export("live_seat_open")
+pub fn seat_open() -> u64 { held(std.hot.try_box_new(SeatStage.new()), { move s => s.close() }) }
+@export("live_seat_close")
+pub fn seat_close(h: u64) { if move std.hot.try_box_into_inner<SeatStage>(h) is .Some(s) { s.close() } }
+@export("live_seat_hold")
+pub fn seat_hold(h: u64) { std.hot.with_box<SeatStage, ()>(h, { s => s.tell(.Hold) }) }
+@export("live_seat_pay")
+pub fn seat_pay(h: u64) { std.hot.with_box<SeatStage, ()>(h, { s => s.tell(.Pay) }) }
+@export("live_seat_pass")
+pub fn seat_pass(h: u64, ms: u32) { std.hot.with_box<SeatStage, ()>(h, { s => s.pass(ms) }) }
+/// 0: free, 1: held, 2: sold.
+@export("live_seat_is")
+pub fn seat_is(h: u64) -> u32 { std.hot.with_box<SeatStage, u32>(h, { s => match s.is() { .Free => 0, .Held => 1, .Sold => 2 } }) }
 
 @export("live_flow_open")
 pub fn flow_open(every: u32) -> u64 { held(std.hot.try_box_new(FlowStage.new(every.to_u64())), { move s => s.close() }) }
@@ -58,29 +66,29 @@ pub fn flow_pass(h: u64, ms: u32) { std.hot.with_box<FlowStage, ()>(h, { s => s.
 @export("live_flow_count")
 pub fn flow_count(h: u64, who: u32) -> u32 { std.hot.with_box<FlowStage, u32>(h, { s => s.count(who.to_u64()).to_u32() }) }
 
-@export("live_piggy_open")
-pub fn piggy_open() -> u64 { held(std.hot.try_box_new(PiggyStage.start(kvasir.persist.Shelf.new(), 0)), { move s => s.close() }) }
-@export("live_piggy_close")
-pub fn piggy_close(h: u64) { if move std.hot.try_box_into_inner<PiggyStage>(h) is .Some(s) { s.close() } }
-@export("live_piggy_pay")
-pub fn piggy_pay(h: u64) -> u32 { std.hot.with_box<PiggyStage, u32>(h, { s => if s.pay() { 1 } else { 0 } }) }
-@export("live_piggy_step")
-pub fn piggy_step(h: u64) -> u32 { std.hot.with_box_mut<PiggyStage, u32>(h, { mut s => s.step() }) }
+@export("live_booked_open")
+pub fn booked_open() -> u64 { held(std.hot.try_box_new(BookedStage.start(kvasir.persist.Shelf.new(), 0)), { move s => s.close() }) }
+@export("live_booked_close")
+pub fn booked_close(h: u64) { if move std.hot.try_box_into_inner<BookedStage>(h) is .Some(s) { s.close() } }
+@export("live_booked_sell")
+pub fn booked_sell(h: u64) -> u32 { std.hot.with_box<BookedStage, u32>(h, { s => if s.sell() { 1 } else { 0 } }) }
+@export("live_booked_step")
+pub fn booked_step(h: u64) -> u32 { std.hot.with_box_mut<BookedStage, u32>(h, { mut s => s.step() }) }
 /// The program is killed, and another one starts with what was stored. Returns the new handle.
-@export("live_piggy_kill")
-pub fn piggy_kill(h: u64) -> u64 {
-    let .Some(s) = move std.hot.try_box_into_inner<PiggyStage>(h) else { return 0 }
+@export("live_booked_kill")
+pub fn booked_kill(h: u64) -> u64 {
+    let .Some(s) = move std.hot.try_box_into_inner<BookedStage>(h) else { return 0 }
     let shelf = s.shelf()
     let confirmed = s.confirmed
     s.close()
-    held(std.hot.try_box_new(PiggyStage.start(shelf, confirmed)), { move s => s.close() })
+    held(std.hot.try_box_new(BookedStage.start(shelf, confirmed)), { move s => s.close() })
 }
-/// 0: what the piggy bank believes, 1: what is stored, 2: what was confirmed.
-@export("live_piggy_look")
-pub fn piggy_look(h: u64, what: u32) -> u32 { std.hot.with_box<PiggyStage, u32>(h, { s => (match what { 0 => s.cents(), 1 => s.stored(), _ => s.confirmed }).to_u32() }) }
+/// 0: what the office believes, 1: what is stored, 2: what was confirmed.
+@export("live_booked_look")
+pub fn booked_look(h: u64, what: u32) -> u32 { std.hot.with_box<BookedStage, u32>(h, { s => (match what { 0 => s.seats(), 1 => s.stored(), _ => s.confirmed }).to_u32() }) }
 
 @export("live_orders_open")
-pub fn orders_open(many: u32, careful: u32) -> u64 { std.hot.box_new<Atlas>(explore(Tellers { many: many.to_u64(), careful: careful == 1 })) }
+pub fn orders_open(many: u32, careful: u32) -> u64 { std.hot.box_new<Atlas>(explore(Buyers { many: many.to_u64(), careful: careful == 1 })) }
 @export("live_orders_close")
 pub fn orders_close(h: u64) { let _ = std.hot.try_box_drop<Atlas>(h) }
 /// Everything as JSON, as much as fits. Returns the whole length.

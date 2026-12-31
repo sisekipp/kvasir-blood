@@ -1,46 +1,46 @@
-/// Several tellers pay 100 each into one account, as in `examples/savings.blood`. `kvasir.testkit`
-/// plays that in every order, here in the browser, and this keeps the way through it for a picture.
+/// Several people want the last seat, in the way of `examples/savings.blood`. `kvasir.testkit` plays
+/// that in every order, here in the browser, and this keeps the way through it for a picture.
 namespace kvasir.site.live
 
-@derive(Copy, Eq, Hash, Show) enum Pay { Read(kvasir.actor.Ref<Pay>), Balance(u64), Write(u64), Add(u64) }
-impl kvasir.actor.Protocol<Pay> for Pay { fn wrap(move m: Self) -> Pay { m } }
-@derive(Copy, Eq, Hash, Show) enum Clerk { Account { balance: u64 }, Teller { account: kvasir.actor.Ref<Pay>, careful: bool } }
+@derive(Copy, Eq, Hash, Show) enum Ask { Look(kvasir.actor.Ref<Ask>), Free(u64), Take { left: u64 }, Buy }
+impl kvasir.actor.Protocol<Ask> for Ask { fn wrap(move m: Self) -> Ask { m } }
+@derive(Copy, Eq, Hash, Show) enum Person { Hall { free: u64, sold: u64 }, Buyer { hall: kvasir.actor.Ref<Ask>, careful: bool } }
 
-@derive(Copy) struct Tellers { many: u64, careful: bool }
-impl kvasir.actor.App<Clerk, Pay, u64> for Tellers {
-    fn handle(_app: Self, _now: u64, mut a: Clerk, move e: kvasir.actor.Event<Pay, u64>, c: kvasir.actor.Context<Clerk, Pay, u64>) -> Result<kvasir.actor.Next, u64> {
+@derive(Copy) struct Buyers { many: u64, careful: bool }
+impl kvasir.actor.App<Person, Ask, u64> for Buyers {
+    fn handle(_app: Self, _now: u64, mut a: Person, move e: kvasir.actor.Event<Ask, u64>, c: kvasir.actor.Context<Person, Ask, u64>) -> Result<kvasir.actor.Next, u64> {
         match a {
-            .Account { balance } => match e {
-                .Message(.Read(teller)) => { let _ = c.tell(teller, Pay.Balance(balance)) }
-                .Message(.Write(n)) => a = .Account { balance: n }
-                .Message(.Add(n)) => a = .Account { balance: balance + n }
+            .Hall { free, sold } => match e {
+                .Message(.Look(buyer)) => { let _ = c.tell(buyer, Ask.Free(free)) }
+                .Message(.Take { left }) => a = .Hall { free: left, sold: sold + 1 }
+                .Message(.Buy) => if free > 0 { a = .Hall { free: free - 1, sold: sold + 1 } }
                 _ => {}
             }
-            .Teller { account, careful } => match e {
-                .Started => { let _ = c.tell(account, if careful { Pay.Add(100) } else { Pay.Read(c.self_ref()) }) }
-                .Message(.Balance(n)) => { let _ = c.tell(account, Pay.Write(n + 100)) }
+            .Buyer { hall, careful } => match e {
+                .Started => { let _ = c.tell(hall, if careful { Ask.Buy } else { Ask.Look(c.self_ref()) }) }
+                .Message(.Free(n)) => if n > 0 { let _ = c.tell(hall, Ask.Take { left: n - 1 }) }
                 _ => {}
             }
         }
         .Ok(.Continue)
     }
-    fn renew(_app: Self, move a: Clerk) -> Clerk { a }
-    fn finish(_app: Self, move _a: Clerk, _x: kvasir.actor.Exit<u64>) -> Result<(), u64> { .Ok(()) }
-    fn discard(_app: Self, move _m: Pay) {}
+    fn renew(_app: Self, move a: Person) -> Person { a }
+    fn finish(_app: Self, move _a: Person, _x: kvasir.actor.Exit<u64>) -> Result<(), u64> { .Ok(()) }
+    fn discard(_app: Self, move _m: Ask) {}
 }
-impl kvasir.testkit.Scene<Tellers, Clerk, Pay, u64> for Tellers {
-    fn app(s: Self) -> Tellers { s }
+impl kvasir.testkit.Scene<Buyers, Person, Ask, u64> for Buyers {
+    fn app(s: Self) -> Buyers { s }
     fn config(_s: Self) -> kvasir.actor.Config { .{ max_actors: 5, mailbox: 8 } }
-    fn begin(s: Self, r: kvasir.actor.Rehearsal<Tellers, Clerk, Pay, u64>) {
-        let account: kvasir.actor.Ref<Pay> = r.start(Clerk.Account { balance: 0 })
-        for _ in 0..s.many { let _teller: kvasir.actor.Ref<Pay> = r.start(Clerk.Teller { account, careful: s.careful }) }
+    fn begin(s: Self, r: kvasir.actor.Rehearsal<Buyers, Person, Ask, u64>) {
+        let hall: kvasir.actor.Ref<Ask> = r.start(Person.Hall { free: 1, sold: 0 })
+        for _ in 0..s.many { let _buyer: kvasir.actor.Ref<Ask> = r.start(Person.Buyer { hall, careful: s.careful }) }
     }
-    fn check(s: Self, now: kvasir.actor.Picture<Clerk, Pay, u64>, mut broken: Vec<str>) {
-        if now.settled() && now.states()[0] != (Clerk.Account { balance: 100 * s.many }) { broken.push("a payment is lost") }
+    fn check(_s: Self, now: kvasir.actor.Picture<Person, Ask, u64>, mut broken: Vec<str>) {
+        if now.states().len() > 0 { if now.states()[0] is .Hall { sold, .. } { if sold > 1 { broken.push("a seat is sold twice") } } }
     }
 }
 
-/// One situation: how many steps to it, how many orders lead there, and the balance if it is an end.
+/// One situation: how many steps to it, how many orders lead there, and how many tickets were sold if it is an end.
 @derive(Copy, Eq, Show) struct Spot { deep: u32, orders: u32, end: i32 }
 struct Atlas {
     spots: Vec<Spot>, steps: Vec<(u32, u32)>,
@@ -48,26 +48,26 @@ struct Atlas {
     proved: bool, situations: u64, way: Vec<u32>, course: Vec<str>,
 }
 
-fn look(s: Tellers, steps: Vec<kvasir.testkit.Step>) -> kvasir.actor.Picture<Clerk, Pay, u64> {
-    let r = kvasir.testkit.replay<Tellers, Tellers, Clerk, Pay, u64>(s, steps)
+fn look(s: Buyers, steps: Vec<kvasir.testkit.Step>) -> kvasir.actor.Picture<Person, Ask, u64> {
+    let r = kvasir.testkit.replay<Buyers, Buyers, Person, Ask, u64>(s, steps)
     let now = r.picture()
     r.close()
     now
 }
 
-fn explore(s: Tellers) -> Atlas {
-    let found = kvasir.testkit.every_order<Tellers, Tellers, Clerk, Pay, u64>(s, .{ name: "tellers" })
+fn explore(s: Buyers) -> Atlas {
+    let found = kvasir.testkit.every_order<Buyers, Buyers, Person, Ask, u64>(s, .{ name: "buyers" })
     let first = look(s, [])
-    let place: Map<kvasir.actor.Picture<Clerk, Pay, u64>, u64> = Map.new()
+    let place: Map<kvasir.actor.Picture<Person, Ask, u64>, u64> = Map.new()
     let ways: Vec<Vec<kvasir.testkit.Step>> = [[]]
     let out = Atlas { spots: [Spot { deep: 0, orders: 1, end: -1 }], steps: [], proved: found.proof is .Proved { .. }, situations: found.situations(), way: [0], course: found.course.clone() }
     place.insert(first.clone(), 0)
-    let seen: Vec<kvasir.actor.Picture<Clerk, Pay, u64>> = [first]
+    let seen: Vec<kvasir.actor.Picture<Person, Ask, u64>> = [first]
     let at = 0u64
     // The first in are the first out, so nobody is reached before all the ways to it are counted.
     while at < seen.len() {
         let busy = seen[at].busy_ids()
-        if busy.len() == 0 { if seen[at].states()[0] is .Account { balance } { out.spots[at].end = balance.to_i32() } }
+        if busy.len() == 0 { if seen[at].states()[0] is .Hall { sold, .. } { out.spots[at].end = sold.to_i32() } }
         for id in busy {
             let way = ways[at].clone()
             way.push(.Turn(id))
