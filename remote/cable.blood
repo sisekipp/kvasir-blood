@@ -12,6 +12,9 @@ pub shareable service Cable {
     fn wait(at: std.sys.SocketAddr, label: str, bell: kvasir.actor.Bell) -> Option<u64>
     /// The newest connection that has come in for `wait`.
     fn arrived(door: u64) -> Option<u64>
+    /// The labels of connections that nobody waits for. They come in for a `wait` with an empty label, and
+    /// each one is told once.
+    fn strangers(door: u64) -> Vec<str>
     /// Writes what there is room for, from the byte `from` on. `None` if the connection is broken.
     fn send(line: u64, bytes: std.bytes.Bytes, from: u64) -> Option<u64>
     /// Reads up to `most` bytes, and 0 if there are none now. `None` if the connection is broken.
@@ -26,6 +29,7 @@ pub layer NoCable: Cable {
     fn call(_to: std.sys.SocketAddr, _label: str, _bell: kvasir.actor.Bell) -> u64 { 0 }
     fn wait(_at: std.sys.SocketAddr, _label: str, _bell: kvasir.actor.Bell) -> Option<u64> { .None }
     fn arrived(_door: u64) -> Option<u64> { .None }
+    fn strangers(_door: u64) -> Vec<str> { [] }
     fn send(_line: u64, _bytes: std.bytes.Bytes, _from: u64) -> Option<u64> { .None }
     fn receive(_line: u64, mut _into: std.bytes.Bytes, _most: u64) -> Option<u64> { .None }
     fn hang_up(_line: u64) {}

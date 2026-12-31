@@ -8,6 +8,7 @@ layer Numbers(first: u64): Cable {
     fn call(_to: std.sys.SocketAddr, _label: str, _bell: kvasir.actor.Bell) -> u64 { 0 }
     fn wait(_at: std.sys.SocketAddr, _label: str, _bell: kvasir.actor.Bell) -> Option<u64> { .None }
     fn arrived(_door: u64) -> Option<u64> { .None }
+    fn strangers(_door: u64) -> Vec<str> { [] }
     fn send(_line: u64, _bytes: std.bytes.Bytes, _from: u64) -> Option<u64> { .None }
     fn receive(_line: u64, mut _into: std.bytes.Bytes, _most: u64) -> Option<u64> { .None }
     fn hang_up(_line: u64) {}

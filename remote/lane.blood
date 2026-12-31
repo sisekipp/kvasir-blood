@@ -20,7 +20,7 @@ struct Lane<M> {
     numbers: Table<str, u32>,
     heard: Vec<Known<M>> = [],
     /// Questions of actors of this program, by their number.
-    asks: Table<u64, kvasir.actor.Reply<Word<M>>>,
+    asks: Table<u64, kvasir.actor.Reply<Raw>>,
     next: u64 = 0,
     /// Questions of the other program that actors of this one have to answer.
     theirs: Table<kvasir.actor.AskId, u64>,
@@ -100,7 +100,7 @@ fn Lane.side<M>(l: Lane<M>) -> Side {
 }
 
 /// A message or a question for the other program.
-fn Lane.post<M: std.Portable + std.Storable + Carries>(mut l: Lane<M>, name: str, body: Vec<u8>, asks: Option<Asks<M>>) {
+fn Lane.post<M: std.Portable + std.Storable + Carries>(mut l: Lane<M>, name: str, body: Vec<u8>, asks: Option<Asks>) {
     if l.phase() is .Over | .Closed {
         // Nobody can hear it. Whoever asks is told by its own time limit.
         if asks is .None { l.news.push(.Back(Back { name: name.clone(), why: .NotSent, body: body.clone() })) }
@@ -158,10 +158,10 @@ fn Lane.unwatch<M>(mut l: Lane<M>, who: kvasir.actor.Id, name: str) {
 
 /// The answer of an actor of this program to a question of the other one. False if it is not one.
 fn Lane.reply<M>(mut l: Lane<M>, ask: kvasir.actor.AskId, w: Word<M>) -> bool {
-    if w.what is .Raw(r) { l.settle(ask, .Some(r.bytes.view_of())); return true }
+    if w.what is .Raw(r) { if r.why is .Some(y) { l.settle(ask, .None, code_of(y)) } else { l.settle(ask, .Some(r.bytes.view_of())) }; return true }
     false
 }
-fn Lane.settle<M>(mut l: Lane<M>, ask: kvasir.actor.AskId, body: Option<view [u8]>) {
+fn Lane.settle<M>(mut l: Lane<M>, ask: kvasir.actor.AskId, body: Option<view [u8]>, why: u8 = 0) {
     let .Some(n) = l.theirs.all.remove(ask) else { return }
     if body is .Some(b) {
         if b.len <= l.longest {
@@ -172,7 +172,7 @@ fn Lane.settle<M>(mut l: Lane<M>, ask: kvasir.actor.AskId, body: Option<view [u8
             return
         }
     }
-    l.track.note(NONE, n, 0)
+    l.track.note(NONE, n, why)
 }
 
 /// The control says that something has changed.
@@ -341,11 +341,12 @@ fn Lane.take<A: ?Discard + std.Portable + std.Storable, M: std.Portable + std.St
     match kind {
         ACK => { return if l.track.open { l.track.confirmed(n) } else { l.track.resumed(n) } }
         ANSWER | NONE => {
-            if l.asks.all.remove(n) is .Some(reply) && kind == ANSWER {
+            let to = l.asks.all.remove(n)
+            if to is .Some(reply) && kind == ANSWER {
                 let bytes: Vec<u8> = []
                 bytes.push_bytes(b[8..])
-                let _ = c.answer(reply, Word<M> { what: .Raw(Raw { bytes }) })
-            }
+                let _ = c.answer(reply, Raw { bytes })
+            } else if to is .Some(reply) && b.len > 8 && b[8] != 0 { if why_of(b[8]) is .Some(w) { let _ = c.answer(reply, Raw.returned(w)) } }
         }
         BACK => {
             let .Some(w) = why_of(if b.len > 8 { b[8] } else { 255 }) else { return false }
@@ -403,5 +404,5 @@ fn Lane.inquire<A: ?Discard + std.Portable + std.Storable, M: std.Portable + std
     }
     l.track.note(NONE, number, 0)
 }
-fn code_of(w: Why) -> u8 { match w { .Full => 1, .Stopped => 2, .NoSuchName => 3, .NotUnderstood => 4, .NotSent | .Unknown => 255 } }
-fn why_of(c: u8) -> Option<Why> { match c { 1 => .Some(.Full), 2 => .Some(.Stopped), 3 => .Some(.NoSuchName), 4 => .Some(.NotUnderstood), _ => .None } }
+fn code_of(w: Why) -> u8 { match w { .Full => 1, .Stopped => 2, .NoSuchName => 3, .NotUnderstood => 4, .Moved => 5, .NotSent | .Unknown => 255 } }
+fn why_of(c: u8) -> Option<Why> { match c { 1 => .Some(.Full), 2 => .Some(.Stopped), 3 => .Some(.NoSuchName), 4 => .Some(.NotUnderstood), 5 => .Some(.Moved), _ => .None } }
