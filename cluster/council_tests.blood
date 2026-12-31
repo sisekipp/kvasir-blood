@@ -1,0 +1,511 @@
+/// Whole clusters without actors: several nodes with clocks of their own, that are killed, frozen, cut off,
+/// and lose their disks. Slots are only opened and closed here.
+namespace kvasir.cluster
+
+const SEC: u64 = 1_000_000_000
+const STEP: u64 = 50_000_000
+
+struct Den {
+    name: str, council: Option<Council> = .None, note: Option<Vec<u8>> = .None,
+    /// Its clock shows this much more than the real time.
+    ahead: u64, frozen: bool = false, side: u64 = 0, last: u64 = 0, rules: Rules,
+    /// The slots that are open: slot, term, and when they will have ended, or 0.
+    open: Vec<(u64, u64, u64)> = [], news: Vec<News> = [], writes: u64 = 0, holds: bool = false, left: bool = false, until: u64 = 0,
+}
+struct Flying { from: u64, to: u64, at: u64, body: Vec<u8> }
+struct Land {
+    dens: Vec<Den>, sky: Vec<Flying> = [], now: u64 = 0, tape: std.Tape, wrong: Option<str> = .None, born: u64 = 1,
+    /// Letters need so long at most, and one of so many gets lost.
+    slow: u64 = 20_000_000, loses: u64 = 0,
+    /// Every owner of a slot has a greater term than the one before.
+    owners: Vec<(u64, u64)> = [],
+    /// The newest page so far, and everybody who has been on one and is not any more.
+    page: Page = Page {}, gone: Vec<u64> = [],
+    count: Sum = Sum {},
+    /// Every page and every answer that a node got, with the time from the question to the answer.
+    pages: u64 = 0, calls: Vec<verify.Call<Leaf>> = [],
+}
+@derive(Copy, Show) struct Sum { opened: u64 = 0, lost: u64 = 0, killed: u64 = 0, disks: u64 = 0, frozen: u64 = 0, left: u64 = 0, cut: u64 = 0, seats: u64 = 0 }
+
+fn rules(me: str, founders: Vec<str>, slots: u64) -> Rules { Rules { me: me.clone(), at: "10.0.0.1:$me", founders: founders.clone(), slots } }
+fn land(names: Vec<str>, founders: u64, slots: u64, seed: u64) -> Land {
+    let l = Land { dens: [], tape: std.tape.fresh(seed) }
+    let first: Vec<str> = []
+    for i in 0..founders { first.push(names[i].clone()) }
+    for i in 0..names.len() { l.dens.push(Den { name: names[i].clone(), ahead: (i * 7919 + 3) % 5 * 3600 * SEC, rules: rules(names[i], first.clone(), slots) }) }
+    for _ in 0..slots { l.owners.push((0, 0)) }
+    l
+}
+fn Land.clock(l: Land, i: u64) -> u64 { l.now + l.dens[i].ahead + SEC }
+fn Land.start(mut l: Land, i: u64) {
+    l.born += 1
+    let c = Council.new(l.dens[i].rules, l.dens[i].note, 1000 + l.born * 7, l.clock(i))
+    l.dens[i].frozen = false; l.dens[i].left = false; l.dens[i].open = []; l.dens[i].holds = false
+    l.dens[i].council = .Some(move c)
+    l.settle(i)
+}
+fn Land.start_all(mut l: Land) { for i in 0..l.dens.len() { l.start(i) } }
+fn Land.kill(mut l: Land, i: u64) {
+    l.dens[i].council = .None; l.dens[i].open = []; l.dens[i].holds = false
+    let sky: Vec<Flying> = []
+    for f in l.sky { if f.from != i && f.to != i { sky.push(f.clone()) } }
+    l.sky = move sky
+}
+fn Land.place(l: Land, name: str) -> Option<u64> { for i in 0..l.dens.len() { if l.dens[i].name == name { return .Some(i) } }; .None }
+
+/// What the actor around a council does.
+fn Land.settle(mut l: Land, i: u64) {
+    let .Some(x) = l.dens[i].council else { return }
+    let c = x.clone()
+    let t = l.clock(i)
+    let w = c.work(t)
+    l.note_read(i, c)
+    if w.note is .Some(n) { l.dens[i].note = .Some(n.clone()); l.dens[i].writes += 1 }
+    for (to, body) in w.letters {
+        if l.place(to) is .Some(k) {
+            if l.loses > 0 && l.tape.pick(l.loses) == 0 { continue }
+            // Links keep the order between two.
+            let at = l.now + l.tape.pick(l.slow + 1)
+            for f in l.sky { if f.from == i && f.to == k { at = std.num.max(at, f.at) } }
+            l.sky.push(Flying { from: i, to: k, at, body: body.clone() })
+        }
+    }
+    let was = l.dens[i].holds
+    for n in w.news {
+        l.dens[i].news.push(n.clone())
+        if n is .Lost || n is .Left { l.shut(i); if n is .Left { l.dens[i].left = true; l.count.left += 1 } else { l.count.lost += 1 } }
+    }
+    let holds = c.holds(t)
+    if was && !holds { l.shut(i) }
+    l.dens[i].holds = holds
+    if holds {
+        for s in 0..l.owners.len() {
+            let here = l.where_open(i, s)
+            match c.duty(s) {
+                .Open(term) => if here is .None { l.open(i, s, term) },
+                .Close(term) => if here is .Some(k) { if l.dens[i].open[k].2 == 0 { l.dens[i].open[k] = (s, term, l.now + 1 + l.tape.pick(SEC)) } } else { c.give(s, term, t) },
+                .Nothing => {}
+            }
+        }
+    }
+    l.dens[i].council = .Some(move c)
+}
+fn Land.where_open(l: Land, i: u64, slot: u64) -> Option<u64> { for k in 0..l.dens[i].open.len() { if l.dens[i].open[k].0 == slot { return .Some(k) } }; .None }
+fn Land.shut(mut l: Land, i: u64) { for k in 0..l.dens[i].open.len() { let (s, t, e) = l.dens[i].open[k]; if e == 0 { l.dens[i].open[k] = (s, t, l.now + 1 + l.tape.pick(2 * SEC)) } } }
+fn Land.open(mut l: Land, i: u64, slot: u64, term: u64) {
+    l.count.opened += 1
+    for k in 0..l.dens.len() { if k != i && !l.dens[k].frozen && l.where_open(k, slot) is .Some(_) && l.wrong is .None { l.wrong = .Some("slot $slot is open at ${l.dens[k].name} and ${l.dens[i].name} at ${l.now / 1000000} ms") } }
+    if term <= l.owners[slot].0 && l.owners[slot].1 != i + 1 && l.wrong is .None { l.wrong = .Some("slot $slot has the term $term again") }
+    l.owners[slot] = (std.num.max(term, l.owners[slot].0), i + 1)
+    l.dens[i].open.push((slot, term, 0))
+}
+
+/// Lets some time pass.
+fn Land.pass(mut l: Land, time: u64) {
+    let end = l.now + time
+    while l.now < end && l.wrong is .None {
+        l.now += STEP
+        let sky = std.mem.take(mut l.sky)
+        for f in sky {
+            if f.at > l.now || l.dens[f.to].frozen { l.sky.push(f.clone()); continue }
+            if l.dens[f.from].side != l.dens[f.to].side { continue }
+            if l.dens[f.to].council is .Some(c) { let d = c.clone(); d.hear(l.dens[f.from].name, f.body.view_of(), l.clock(f.to)); l.dens[f.to].council = .Some(move d); l.settle(f.to) }
+        }
+        for i in 0..l.dens.len() {
+            if l.dens[i].frozen || l.dens[i].council is .None { continue }
+            // What was closing has ended.
+            let rest: Vec<(u64, u64, u64)> = []
+            let gone: Vec<(u64, u64)> = []
+            for (s, t, e) in l.dens[i].open { if e != 0 && e <= l.now { gone.push((s, t)) } else { rest.push((s, t, e)) } }
+            l.dens[i].open = rest.clone()
+            if l.dens[i].council is .Some(c) {
+                let d = c.clone()
+                let t = l.clock(i)
+                if d.holds(t) { for (s, term) in gone { d.give(s, term, t) } } else if rest.len() == 0 && !l.dens[i].left { d.stopped(t) }
+                if l.now >= l.dens[i].last + 250_000_000 { l.dens[i].last = l.now; d.tick(t) }
+                l.dens[i].council = .Some(move d)
+                l.settle(i)
+            }
+        }
+        l.look()
+    }
+}
+/// Whether this node runs with the start that is on the page, or with a later one.
+fn Land.is_alive(l: Land, m: Member) -> bool { if l.place(m.name) is .Some(i) { if l.dens[i].council is .Some(c) { return !l.dens[i].left && c.disk == m.disk && c.start >= m.start } }; false }
+/// A lease that got longer was the answer to a question. Its end says when that was asked.
+fn Land.note_read(mut l: Land, i: u64, c: Council) {
+    if c.until() <= l.dens[i].until { l.dens[i].until = c.until(); return }
+    l.dens[i].until = c.until()
+    l.note_pages(c)
+    let asked = c.until() - c.length() / 3 * 2 - l.dens[i].ahead - SEC
+    l.calls.push(verify.Call.completed<Leaf>(l.calls.len().to_u16(), asked * 2, l.now * 2 + 1, 0, Leaf.Read(c.page().number)))
+}
+/// Pages hold before anybody sees them, so only the end of a change is known.
+fn Land.note_pages(mut l: Land, c: Council) { while l.pages < c.page().number { l.pages += 1; l.calls.push(verify.Call.completed<Leaf>(l.calls.len().to_u16(), 1, l.now * 2 + 1, 0, Leaf.Make(l.pages))) } }
+/// What has to hold at any moment.
+fn Land.look(mut l: Land) {
+    for i in 0..l.dens.len() { if l.dens[i].council is .Some(c) { let d = c.clone(); l.note_pages(d) } }
+    let cluster: u64 = 0
+    for i in 0..l.dens.len() { if l.dens[i].holds && !l.dens[i].frozen { if l.dens[i].council is .Some(c) {
+        if cluster != 0 && c.page().cluster != cluster && l.wrong is .None { l.wrong = .Some("two clusters") }
+        cluster = c.page().cluster
+        let p = c.page()
+        if p.cluster != l.page.cluster || p.number > l.page.number {
+            // Only a leader that has just started may take in a start again that was on a page, because of a late
+            // question. Then its node has to be there, so that its next question puts that right at once.
+            for m in p.members { if l.gone.contains(m.run) && l.wrong is .None && !l.is_alive(m) { l.wrong = .Some("${m.name} is back, but had gone") } }
+            l.gone.retain { r => p.member(r) is .None }
+            for m in l.page.members { if p.member(m.run) is .None { l.gone.push(m.run) } }
+            l.page = move p
+        }
+    } } }
+}
+/// Whether everything is in order: everybody who runs belongs to it, and the slots are spread evenly.
+fn Land.is_calm(l: Land) -> bool {
+    let owned: Vec<u64> = []
+    let page: Option<Page> = .None
+    for i in 0..l.dens.len() {
+        if l.dens[i].council is .None || l.dens[i].left { continue }
+        if !l.dens[i].holds || l.dens[i].frozen { return false }
+        if l.dens[i].council is .Some(c) {
+            if page is .Some(p) { if p != c.page() { return false } } else { page = .Some(c.page()) }
+            if l.dens[i].rules.owns { owned.push(l.dens[i].open.len()) }
+        }
+        for (_, _, e) in l.dens[i].open { if e != 0 { return false } }
+    }
+    let sum: u64 = 0
+    let least = std.u64.MAX
+    let most: u64 = 0
+    for n in owned { sum += n; least = std.num.min(least, n); most = std.num.max(most, n) }
+    sum == l.owners.len() && most - least <= 1
+}
+/// How long it takes until everything is in order, but no longer than `most`.
+fn Land.calms(mut l: Land, most: u64) -> Option<u64> {
+    let from = l.now
+    while l.now < from + most && l.wrong is .None { l.pass(STEP); if l.is_calm() { return .Some(l.now - from) } }
+    .None
+}
+fn Land.lead(l: Land) -> u64 { for i in 0..l.dens.len() { if l.dens[i].council is .Some(c) { if c.ballot is .Some(b) { if b.leads() && l.dens[i].holds { return i } } } }; 99 }
+fn Land.show(l: Land) -> str {
+    let s = "at ${l.now / 1000000} ms, ${l.sky.len()} on their way"
+    for d in l.dens {
+        s.push("\n${d.name} side ${d.side} frozen ${d.frozen} holds ${d.holds} left ${d.left} open ${d.open.len()}")
+        if d.council is .Some(c) { let p = c.page(); s.push(" run ${c.run() % 1000} leader ${c.leader()} page ${p.number} seat ${c.seat()} stopped ${c.stopped}"); for m in p.members { s.push(" ${m.name}/${m.run % 1000}:${p.owned(m.run)}") }; for x in p.seats { s.push(" [${x.number} ${x.name}]") }; if c.ballot is .Some(b) { s.push(" term ${b.term()} leads ${b.leads()} voters ${b.voters()}") } }
+        let n = d.news.len()
+        s.push(" news ${d.news.view_of()[if n > 6 { n - 6 } else { 0 }..].to_vec()}")
+    }
+    s
+}
+fn Land.assert_calm(mut l: Land, most: u64) -> u64 needs { std.test.Asserts } {
+    match l.calms(most) { .Some(t) => t, .None => { std.test.fail_msg("${l.wrong ?? "not calm"} ${l.show()}"); 0 } }
+}
+
+test "council: alone" {
+    let l = land(["a"], 1, 16, 1)
+    l.start_all()
+    let t = l.assert_calm(5 * SEC)
+    assert t <= 300_000_000 && l.dens[0].news.contains(News.Joined)
+    // Nothing happens, so nothing is written.
+    let n = l.dens[0].writes
+    l.pass(60 * SEC)
+    assert l.dens[0].writes == n && l.is_calm()
+    // A second one joins, and gets half of it.
+    let r = rules("b", ["a"], 16)
+    l.dens.push(Den { name: "b", ahead: 5, rules: r })
+    l.start(1)
+    let _ = l.assert_calm(5 * SEC)
+    assert l.dens[1].open.len() == 8 && l.dens[0].news.contains(News.In("b"))
+}
+test "council: three founders, and a fourth node" {
+    let l = land(["a", "b", "c", "d"], 3, 256, 2)
+    l.start(0)
+    l.start(1)
+    l.pass(20 * SEC)
+    // Without the third one nothing comes into being, and both know who is missing.
+    assert l.lead() == 99 && !l.dens[0].holds && l.dens[0].news.contains(News.WaitsFor(["c"])) && l.dens[1].news.contains(News.WaitsFor(["c"]))
+    l.start(2)
+    let t = l.assert_calm(10 * SEC)
+    assert t < 8 * SEC
+    let opened = l.count.opened
+    l.start(3)
+    let _ = l.assert_calm(5 * SEC)
+    assert l.count.opened == opened + 64
+    for d in l.dens { assert d.open.len() == 64 }
+    // An hour in which nothing happens.
+    let n = l.dens[0].writes + l.dens[1].writes + l.dens[2].writes
+    l.pass(300 * SEC)
+    assert l.dens[0].writes + l.dens[1].writes + l.dens[2].writes == n && l.is_calm()
+}
+test "council: other settings" {
+    let l = land(["a", "b", "c", "d"], 3, 16, 3)
+    l.dens[1].rules = Rules { lease: 9000, ..l.dens[1].rules.clone() }
+    l.dens[3].rules = Rules { slots: 17, ..l.dens[3].rules.clone() }
+    l.start(0); l.start(1); l.start(2)
+    l.pass(10 * SEC)
+    assert l.dens[0].news.contains(News.Differs("b")) && l.dens[1].news.contains(News.Differs("a")) && !l.dens[0].holds
+    l.dens[1].rules = Rules { lease: 15000, ..l.dens[1].rules.clone() }
+    l.kill(1)
+    l.start(1)
+    let _ = l.assert_calm(10 * SEC)
+    l.start(3)
+    l.pass(5 * SEC)
+    assert l.dens[3].news == [News.Refused(.OtherSlots)] || l.dens[3].news.contains(News.Refused(.OtherSlots))
+    assert !l.dens[3].holds
+}
+test "council: a node is killed, and then the leader" {
+    let l = land(["a", "b", "c"], 3, 64, 4)
+    l.start_all()
+    let _ = l.assert_calm(10 * SEC)
+    let lead = l.lead()
+    let other = (lead + 1) % 3
+    l.kill(other)
+    let t = l.assert_calm(20 * SEC)
+    assert t >= 10 * SEC && t <= 17 * SEC
+    let name = l.dens[other].name.clone()
+    assert l.dens[lead].news.contains(News.Out { node: name, failed: true })
+    l.start(other)
+    let _ = l.assert_calm(5 * SEC)
+    l.kill(lead)
+    let u = l.assert_calm(25 * SEC)
+    assert u <= 20 * SEC
+    // Nobody else had to stop because of that.
+    assert !l.dens[other].news.contains(News.Lost) && !l.dens[(lead + 2) % 3].news.contains(News.Lost)
+}
+test "council: started again at once" {
+    let l = land(["a", "b", "c"], 3, 64, 5)
+    l.start_all()
+    let _ = l.assert_calm(10 * SEC)
+    let other = (l.lead() + 1) % 3
+    l.kill(other)
+    l.start(other)
+    // With its own notebook nobody has to wait for the lease of the one before.
+    let t = l.assert_calm(10 * SEC)
+    assert t < 3 * SEC
+    // With a new disk they have to, and then it votes again under a new number.
+    l.kill(other)
+    l.dens[other].note = .None
+    l.start(other)
+    l.pass(5 * SEC)
+    assert l.dens[other].news.contains(News.Refused(.NameTaken))
+    let _ = l.assert_calm(25 * SEC)
+    let page = match l.dens[other].council { .Some(c) => c.page(), .None => Page {} }
+    assert page.seats.len() == 3 && page.seats[other].number == 4 && page.seats[other].name == l.dens[other].name
+    // So another one can fail now.
+    l.kill((other + 1) % 3)
+    let _ = l.assert_calm(25 * SEC)
+}
+test "council: a fourth node takes the place of a voter" {
+    let l = land(["a", "b", "c", "d"], 3, 64, 6)
+    l.start_all()
+    let _ = l.assert_calm(10 * SEC)
+    l.kill(0)
+    let _ = l.assert_calm(25 * SEC)
+    // The new one has to learn everything first.
+    l.pass(2 * SEC)
+    l.kill(1)
+    let _ = l.assert_calm(30 * SEC)
+    assert l.dens[2].open.len() == 32 && l.dens[3].open.len() == 32
+    // Without a majority everything stops, and it goes on by itself later.
+    l.kill(2)
+    l.pass(12 * SEC)
+    assert !l.dens[3].holds && l.dens[3].news.contains(News.Lost)
+    l.start(2)
+    let _ = l.assert_calm(30 * SEC)
+}
+test "council: leaving" {
+    let l = land(["a", "b", "c"], 3, 64, 7)
+    l.start_all()
+    let _ = l.assert_calm(10 * SEC)
+    for round in 0..3u64 {
+        let i = if round == 0 { l.lead() } else { round }
+        if l.dens[i].council is .Some(c) { let d = c.clone(); d.leave(l.clock(i)); l.dens[i].council = .Some(move d) }
+        let from = l.now
+        while !l.dens[i].left && l.now < from + 10 * SEC { l.pass(STEP) }
+        assert l.dens[i].left && l.now - from < 4 * SEC && l.dens[i].open.len() == 0
+        l.pass(SEC)
+        l.kill(i)
+        let _ = l.assert_calm(6 * SEC)
+        let name = l.dens[i].name.clone()
+        for k in 1..3u64 {
+            let last: Option<News> = .None
+            for x in l.dens[(i + k) % 3].news { if x is .In(who) { if who == name { last = .Some(x.clone()) } }; if x is .Out { node, .. } { if node == name { last = .Some(x.clone()) } } }
+            assert last == .Some(News.Out { node: name.clone(), failed: false })
+        }
+        l.start(i)
+        let _ = l.assert_calm(6 * SEC)
+    }
+    for d in l.dens { assert !d.news.contains(News.Lost) }
+}
+test "council: two that have forgotten everything found no second cluster" {
+    let l = land(["a", "b", "c"], 3, 16, 8)
+    l.start_all()
+    let _ = l.assert_calm(10 * SEC)
+    l.dens[2].side = 1
+    for i in 0..2u64 { l.kill(i); l.dens[i].note = .None; l.start(i) }
+    l.pass(60 * SEC)
+    assert !l.dens[0].holds && !l.dens[1].holds && !l.dens[2].holds && l.wrong is .None
+    l.dens[2].side = 0
+    l.pass(60 * SEC)
+    assert !l.dens[0].holds && !l.dens[1].holds && !l.dens[2].holds && l.wrong is .None
+}
+test "council: short outage, long outage" {
+    let l = land(["a", "b", "c", "d"], 3, 64, 9)
+    l.start_all()
+    let _ = l.assert_calm(10 * SEC)
+    for i in 0..4u64 { l.dens[i].side = i }
+    l.pass(4 * SEC)
+    for i in 0..4u64 { l.dens[i].side = 0 }
+    let _ = l.assert_calm(5 * SEC)
+    for d in l.dens { assert !d.news.contains(News.Lost) }
+    for i in 0..4u64 { l.dens[i].side = i }
+    l.pass(30 * SEC)
+    for d in l.dens { assert d.news.contains(News.Lost) && d.open.len() == 0 }
+    for i in 0..4u64 { l.dens[i].side = 0 }
+    let _ = l.assert_calm(10 * SEC)
+}
+test "council: only a sender" {
+    let l = land(["a", "b", "s"], 1, 16, 10)
+    l.dens[2].rules = Rules { owns: false, ..l.dens[2].rules.clone() }
+    l.start(0); l.start(1)
+    let _ = l.assert_calm(10 * SEC)
+    let n = l.count.opened
+    l.start(2)
+    let _ = l.assert_calm(5 * SEC)
+    assert l.count.opened == n && l.dens[2].open.len() == 0 && l.dens[2].holds
+    // It has nothing to give away, but the others know all the same that it has not failed.
+    if l.dens[2].council is .Some(c) { let d = c.clone(); d.leave(l.clock(2)); l.dens[2].council = .Some(move d) }
+    l.pass(3 * SEC)
+    assert l.dens[2].left
+    for i in 0..2u64 { assert l.dens[i].news.contains(News.Out { node: "s", failed: false }) && !l.dens[i].news.contains(News.Out { node: "s", failed: true }) }
+}
+
+/// Everything at once. Answers what is wrong, if anything.
+fn weather(seed: u64, mut sum: Sum) -> Option<str> {
+    let t = std.tape.fresh(seed)
+    let founders = [1u64, 3, 3, 5][t.pick(4)]
+    let nodes = founders + t.pick(4)
+    let names: Vec<str> = []
+    for i in 0..nodes { names.push("n$i") }
+    let l = land(names, founders, 1 + t.pick(24), seed)
+    l.slow = [10_000_000u64, 100_000_000, 600_000_000][t.pick(3)]
+    l.loses = [0u64, 50, 6][t.pick(3)]
+    for i in 0..nodes { if i < founders || t.pick(2) == 0 { l.start(i) } }
+    for _ in 0..t.pick(30) + 10 {
+        l.pass(t.pick(6) * SEC + 1)
+        let i = t.pick(nodes)
+        match t.pick(14) {
+            0 | 1 => { l.kill(i); l.count.killed += 1 }
+            2 | 3 | 4 => if l.dens[i].council is .None { l.start(i) }
+            5 => if l.dens[i].council is .Some(_) { l.dens[i].frozen = true; l.count.frozen += 1 }
+            6 | 7 => for k in 0..nodes { if l.dens[k].frozen { l.dens[k].frozen = false; l.dens[k].open = [] } }
+            8 => { l.dens[i].side = 1; l.count.cut += 1 }
+            9 => for k in 0..nodes { l.dens[k].side = 0 }
+            10 => { if l.dens[i].council is .Some(c) { let d = c.clone(); d.leave(l.clock(i)); l.dens[i].council = .Some(move d) } }
+            // A disk may only go while all the others are well and have everything.
+            11 | 12 => {
+                let from = l.now
+                if t.pick(3) == 0 { for k in 0..nodes { l.dens[k].side = 0; if l.dens[k].frozen { l.dens[k].frozen = false; l.dens[k].open = [] }; if l.dens[k].council is .None || l.dens[k].left { l.kill(k); l.start(k) } } }
+                if founders > 1 && l.calms(20 * SEC) is .Some(_) { l.pass(3 * SEC); if l.all_run() && l.is_calm() && l.is_whole() && l.knows(i, founders) { l.kill(i); l.dens[i].note = .None; l.count.disks += 1 } }
+                let _ = from
+            }
+            _ => {}
+        }
+        if l.wrong is .Some(x) { return .Some("$x ${l.show()}") }
+    }
+    for k in 0..nodes { l.dens[k].side = 0; if l.dens[k].frozen { l.dens[k].frozen = false; l.dens[k].open = [] }; if l.dens[k].council is .None || l.dens[k].left { l.kill(k); l.start(k) } }
+    l.loses = 0
+    l.slow = 20_000_000
+    // Somebody may just have been leaving.
+    l.pass(10 * SEC)
+    for k in 0..nodes { if l.dens[k].left { l.kill(k); l.start(k) } }
+    if l.calms(60 * SEC) is .None { return .Some("${l.wrong ?? "never calm"} ${l.show()}") }
+    sum.opened += l.count.opened; sum.lost += l.count.lost; sum.killed += l.count.killed; sum.disks += l.count.disks; sum.frozen += l.count.frozen; sum.left += l.count.left; sum.cut += l.count.cut
+    if l.dens[0].council is .Some(c) { sum.seats += c.page().seats_given - founders }
+    .None
+}
+/// Whether a founder is left that knows of the cluster if this one forgets it.
+fn Land.knows(l: Land, but: u64, founders: u64) -> bool { for i in 0..founders { if i != but && l.dens[i].note is .Some(_) && l.dens[i].council is .Some(_) { return true } }; false }
+fn Land.all_run(l: Land) -> bool { for d in l.dens { if d.council is .None || d.left || d.frozen { return false } }; true }
+/// Whether every voter votes, and knows everything.
+fn Land.is_whole(l: Land) -> bool {
+    let page = Page {}
+    for d in l.dens { if d.council is .Some(c) { if c.page().number > page.number { page = c.page() } } }
+    let place: u64 = 0
+    for s in page.seats {
+        let ok = false
+        for d in l.dens { if d.council is .Some(c) { if c.seat() == s.number && c.ballot is .Some(b) { ok = !b.is_between() && (place == 0 || place == b.applied()); place = b.applied() } } }
+        if !ok { return false }
+    }
+    page.seats.len() > 0
+}
+test "council: one course" (seed: u64) { let n = Sum {}; if weather(seed, mut n) is .Some(x) { std.test.fail_msg("seed $seed: $x") } }
+test "council: founders with new disks join the cluster that is there" {
+    let l = land(["a", "b", "c", "d", "e", "f"], 3, 16, 12)
+    l.start_all()
+    let _ = l.assert_calm(10 * SEC)
+    let number = if l.dens[5].council is .Some(c) { c.page().cluster } else { 0 }
+    for i in 0..3u64 { l.kill(i); l.dens[i].note = .None; let _ = l.assert_calm(30 * SEC); l.pass(3 * SEC) }
+    for i in 0..3u64 { l.start(i) }
+    let _ = l.assert_calm(10 * SEC)
+    for d in l.dens { assert d.council is .Some(c) && c.page().cluster == number }
+}
+fn many(from: u64, to: u64) needs { std.test.Asserts } {
+    let n = Sum {}
+    for seed in from..to { if weather(seed, mut n) is .Some(x) { std.test.fail_msg("seed $seed: $x") } }
+    if n.lost < to - from || n.disks < (to - from) / 10 || n.left < (to - from) / 2 || n.seats < (to - from) / 4 { std.test.fail_msg("$n") }
+}
+@timeout(ms: 110000) test "council: random courses 1" { many(0, 300) }
+@timeout(ms: 110000) test "council: random courses 2" { many(300, 600) }
+@timeout(ms: 110000) test "council: random courses 3" { many(600, 900) }
+@timeout(ms: 110000) test "council: random courses 4" { many(900, 1200) }
+
+/// The page as if there were only one: its number grows by one each time, and whoever asks gets the latest.
+@derive(Copy, Eq, Hash, Show) enum Leaf { Make(u64), Read(u64) }
+@derive(Copy) struct Leaves {}
+impl verify.Named<Leaf> for Leaves { fn action_name(_m: Self, a: Leaf) -> str { "$a" } }
+impl verify.Model<u64, Leaf> for Leaves {
+    fn init(_m: Self, mut out: Vec<u64>) { out.push(0) }
+    fn actions(_m: Self, n: u64, mut out: Vec<Leaf>) { out.push(.Read(n)); if n < 100 { out.push(.Make(n + 1)) } }
+    fn step(_m: Self, n: u64, a: Leaf) -> Option<u64> { match a { .Make(k) => if k == n + 1 { .Some(k) } else { .None }, .Read(k) => if k == n { .Some(n) } else { .None } } }
+}
+/// Voters are killed, frozen and cut off all the time, and others come and go, so that the page changes.
+fn reading(seed: u64) -> (Land, u64) {
+    let t = std.tape.fresh(seed)
+    let l = land(["a", "b", "c", "d", "e"], 3, 8, seed)
+    l.slow = 300_000_000
+    l.start_all()
+    let leaders: Vec<str> = []
+    for _ in 0..25 {
+        l.pass((1 + t.pick(5)) * SEC)
+        let i = t.pick(5)
+        match t.pick(7) {
+            // The leader sleeps for less than its lease, and meanwhile another one changes the page.
+            6 => { let k = l.lead(); if k < 5 { l.dens[k].frozen = true; if i != k { l.kill(i); l.pass(SEC); l.start(i) }; l.pass((4 + t.pick(5)) * SEC); l.dens[k].frozen = false; l.dens[k].open = [] } }
+            0 => l.kill(i)
+            1 => if l.dens[i].council is .Some(_) { l.dens[i].frozen = true }
+            2 | 3 => { l.dens[i].side = 1; if t.pick(2) == 0 { l.dens[l.lead() % 5].side = 1 } }
+            _ => for k in 0..5u64 { l.dens[k].side = 0; if l.dens[k].frozen { l.dens[k].frozen = false; l.dens[k].open = [] }; if l.dens[k].council is .None { l.start(k) } }
+        }
+        if l.dens[0].council is .Some(c) { let x = c.leader(); if leaders.len() == 0 || leaders[leaders.len() - 1] != x { leaders.push(x) } }
+    }
+    (l, leaders.len())
+}
+@timeout(ms: 90000) test "council: whoever asks gets the latest page, while leaders come and go" {
+    let (reads, changes, leaders) = (0u64, 0u64, 0u64)
+    for seed in 0..60 {
+        let (l, n) = reading(seed)
+        if l.wrong is .Some(x) { std.test.fail_msg("seed $seed: $x") }
+        leaders += n
+        changes += l.pages
+        reads += l.calls.len() - l.pages
+        verify.spec<Leaves, u64, Leaf>(Leaves {}).linearizable(l.calls, .{ name: "pages $seed" })
+    }
+    assert reads > 60 * 50 && changes > 60 * 5 && leaders > 60 * 2
+}
+test "council: an old page would be noticed" {
+    let (l, _) = reading(1)
+    let all = l.calls.clone()
+    // Somebody asks after everything, and gets the page before the last one.
+    all.push(verify.Call.completed<Leaf>(all.len().to_u16(), l.now * 2 + 2, l.now * 2 + 3, 0, Leaf.Read(l.pages - 1)))
+    verify.assert_all_break([verify.breaks("old page", verify.spec<Leaves, u64, Leaf>(Leaves {}).try_linearizable(all, .{ name: "wrong" }), .{})])
+}

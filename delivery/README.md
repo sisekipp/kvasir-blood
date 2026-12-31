@@ -256,7 +256,8 @@ impl kvasir.remote.Wire for Slip {
 ```
 
 If the other program is away, for a second or for a day, the shop keeps its payments up to the limit of its outbox, and you do not have to do anything. If
-the receiver has moved, ask at the new address from then on. It has to bring its stored state along.
+the receiver has moved, ask at the new address from then on. It has to bring its stored state along. In a [cluster](../cluster/README.md) all of
+that happens by itself: `bank` is a `Someone` there, and finds the bank wherever it lives.
 
 The bank does not have to know where the shop is. It answers a question.
 

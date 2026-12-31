@@ -17,7 +17,7 @@ pub struct Word<M> { priv what: What<M> }
 @derive(Eq, Hash, Show)
 enum What<M> {
     /// To a lane: a message or a question for an actor of the other program.
-    Post { name: str, body: Vec<u8>, asks: Option<Asks<M>> },
+    Post { name: str, body: Vec<u8>, asks: Option<Asks> },
     /// To a lane: who wants to know when this actor of the other program ends.
     Watch { who: kvasir.actor.Id, name: str, reply: kvasir.actor.Reply<Word<M>> },
     Unwatch { who: kvasir.actor.Id, name: str },
@@ -43,26 +43,46 @@ enum What<M> {
     Pulled { bytes: Vec<u8>, ends: bool },
     Push { line: u64, bytes: Vec<u8> },
     HangUp { line: u64 },
+    /// To a hub: who calls this one and is not waited for? The answer comes when it is not `seen` any more.
+    Mind { me: str, seen: Vec<str>, reply: kvasir.actor.Reply<Word<M>> },
+    Callers(Vec<str>),
     /// From a test to a hub.
     Cut { lane: Option<u64> },
     Down(bool),
+    Apart(Vec<str>), Blocked(Option<(str, str)>),
 }
 /// A question that is on its way to another program.
 @derive(Eq, Hash, Show)
-struct Asks<M> { reply: kvasir.actor.Reply<Word<M>>, within: u64 }
+struct Asks { reply: kvasir.actor.Reply<Raw>, within: u64 }
 
 /// An actor that can be reached under a name.
 @derive(Eq, Hash, Show)
 pub struct Offer<M> { priv name: str, priv to: kvasir.actor.Ref<M> }
 
-/// The answer of an actor, already written down.
+/// The answer of an actor, already written down, or why there is none.
 @derive(Eq, Hash, Show)
-pub struct Raw { priv bytes: Vec<u8> }
+pub struct Raw { priv bytes: Vec<u8>, priv why: Option<Why> = .None }
+/// For somebody who passes questions on: this one was certainly not processed. The asker learns it at
+/// once, see `Word.returned`.
+pub fn Raw.returned(why: Why) -> Raw { Raw { bytes: [], why: .Some(why) } }
 impl<M: Carries> kvasir.actor.Protocol<M> for Raw { fn wrap(move r: Self) -> M { Carries.carry(Word<M> { what: .Raw(move r) }) } }
 
 /// What arrives at an actor that is offered: the message, and the right to answer if somebody asks.
 @derive(Eq, Hash, Show)
-pub struct Mail<P, R> { pub msg: P, pub reply: Option<Answer<R>> }
+pub struct Mail<P, R> {
+    pub msg: P, pub reply: Option<Answer<R>>,
+    /// Only for `kvasir.cluster`: the name of the actor, and until when the asker waits.
+    pub to: str = "", pub due: u64 = 0,
+}
+/// What `kvasir.cluster` reads from a message without knowing its type. The body is only written if `writes`.
+pub struct Docket { pub to: str = "", pub due: u64 = 0, pub reply: Option<kvasir.actor.Reply<Raw>> = .None, pub writes: bool = false, pub body: std.bytes.Bytes = std.bytes.Bytes.new() }
+/// For `kvasir.cluster.Settles.mail`.
+pub fn Mail.fill<P: Wire, R>(m: Mail<P, R>, mut s: Docket) {
+    s.to = m.to.clone()
+    s.due = m.due
+    if m.reply is .Some(a) { if a.to is .There(r) { s.reply = .Some(r.clone()) } }
+    if s.writes { Wire.write(m.msg, mut s.body) }
+}
 
 /// For `Carries.read`: the message, if it is a `P`.
 pub fn mail<P: Wire + std.Storable, R: std.Storable>(body: [u8], reply: Option<kvasir.actor.Reply<Raw>>) -> Option<Mail<P, R>> from {} {
@@ -110,9 +130,14 @@ pub enum Ended {
 }
 /// What `Far.ask` was answered. `None` if it cannot be read.
 pub fn Word.answer<M, R: Wire + std.Storable>(w: Word<M>) -> Option<R> from {} {
-    let r: Option<R> = if w.what is .Raw(x) { Wire.read(x.bytes.view_of()) } else { .None }
+    let r: Option<R> = if w.what is .Raw(x) && x.why is .None { Wire.read(x.bytes.view_of()) } else { .None }
     move r
 }
+/// For tests with `Peer.beside`: the name and the body of a message that was sent.
+pub fn Word.posted<M>(w: Word<M>) -> Option<(str, Vec<u8>)> { if w.what is .Post { name, body, .. } { .Some((name.clone(), body.clone())) } else { .None } }
+/// For `Answered`, if `answer` has nothing: why the question was certainly not processed. It can be asked again
+/// without any risk.
+pub fn Word.returned<M>(w: Word<M>) -> Option<Why> { if w.what is .Raw(x) { x.why } else { .None } }
 /// What `Far.watch` was answered. `None` if this is something else.
 pub fn Word.ended<M>(w: Word<M>) -> Option<Ended> { if w.what is .Ended(e) { .Some(e) } else { .None } }
 
@@ -166,6 +191,8 @@ pub enum Why {
     NotUnderstood,
     /// It never went out, because the other program was gone.
     NotSent,
+    /// In a cluster: the receiver was on its way to another node, or nobody had it, for too long.
+    Moved,
     /// The other program is gone, and nobody knows whether it has got this. Think before you send it
     /// again.
     Unknown,

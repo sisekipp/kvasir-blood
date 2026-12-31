@@ -1,0 +1,221 @@
+/// Measures actors that are found by name. Each node is a program of its own:
+///
+///     program NODES n2 PORT WORKERS                          only takes part
+///     program NODES n1 PORT WORKERS JOB WHERE NAMES EACH     measures when all are there
+///
+/// NODES is 1, 2 or 3, and WHERE is `here` or `there`: on the first node or on others. JOB is `flood`, `ask`,
+/// `start`, `agree`, `watch` or `stay`. `checks/pace.py` runs them all.
+namespace kvasir.cluster.bench
+
+@derive(Copy, Eq, Show) enum Hit { Count, Say, Old }
+@derive(Copy) struct Sum { n: u64 }
+impl kvasir.remote.Wire for Hit {
+    fn write(h: Self, mut out: std.bytes.Bytes) { out.push_byte(match h { .Count => 1, .Say => 2, .Old => 3 }) }
+    fn read(b: [u8]) -> Option<Self> { if b.len != 1 { return .None }; match b[0] { 1 => .Some(.Count), 2 => .Some(.Say), 3 => .Some(.Old), _ => .None } }
+}
+impl kvasir.remote.Wire for Sum {
+    fn write(s: Self, mut out: std.bytes.Bytes) { out.push_u64_le(s.n) }
+    fn read(b: [u8]) -> Option<Self> { if b.len == 8 { .Some(Sum { n: std.bytes.load_u64_le(b, 0) }) } else { .None } }
+}
+enum Msg { Cell(kvasir.remote.Mail<Hit, Sum>), Rest, Said, News(kvasir.cluster.News), Town(kvasir.cluster.Say<Msg>), Link(kvasir.remote.Word<Msg>) }
+impl kvasir.actor.Protocol<Msg> for Msg { fn wrap(move m: Self) -> Msg { move m } }
+impl kvasir.actor.Protocol<Msg> for Sum { fn wrap(move _s: Self) -> Msg { .Said } }
+impl kvasir.remote.Carries for Msg {
+    fn carry(move w: kvasir.remote.Word<Self>) -> Self { .Link(move w) }
+    fn open(move m: Self) -> Option<kvasir.remote.Word<Self>> { match move m { .Link(w) => .Some(move w), _ => .None } }
+    fn read(name: str, body: [u8], reply: Option<kvasir.actor.Reply<kvasir.remote.Raw>>) -> Option<Self> {
+        let ours: Option<kvasir.cluster.Say<Msg>> = kvasir.cluster.mail(name, body, if reply is .Some(r) { .Some(r.clone()) } else { .None })
+        if move ours is .Some(s) { return .Some(.Town(move s)) }
+        let m: Option<kvasir.remote.Mail<Hit, Sum>> = kvasir.remote.mail(body, reply)
+        match move m { .Some(x) => .Some(.Cell(move x)), .None => .None }
+    }
+}
+impl kvasir.cluster.Settles for Msg {
+    fn settle(move s: kvasir.cluster.Say<Self>) -> Self { .Town(move s) }
+    fn unsettle(move m: Self) -> Option<kvasir.cluster.Say<Self>> { match move m { .Town(s) => .Some(move s), _ => .None } }
+    fn rest() -> Self { .Rest }
+    fn mail(m: Self, mut docket: kvasir.remote.Docket) { if m is .Cell(x) { x.fill(mut docket) } }
+}
+impl kvasir.cluster.Takes<Hit, Sum> for Msg { fn take(move m: kvasir.remote.Mail<Hit, Sum>) -> Self { .Cell(move m) } }
+
+struct Plan { nodes: u64, me: str, port: u64, workers: u64, job: str, there: bool, names: u64, each: u64 }
+struct Root { plan: Plan, town: Option<kvasir.cluster.Town<Msg>> = .None, others: u64 = 0, joined: bool = false, begun: bool = false, open: u64 = 0, from: u64 = 0 }
+/// The same without names, to compare.
+struct Straight { to: Vec<kvasir.actor.Ref<Msg>>, rounds: u64, waits: u64 = 0, tells: bool = true }
+/// Sends to its own names in rounds, and asks each of them at the end of a round. So not too much is on its way.
+struct Pump { to: Vec<kvasir.cluster.Someone<Hit, Sum, Msg>>, rounds: u64, waits: u64 = 0 }
+const ROUND: u64 = 32
+/// Asks one after the other, with so many questions open at a time.
+struct Player { to: Vec<kvasir.cluster.Someone<Hit, Sum, Msg>>, left: u64, next: u64 = 0, most: u64 = 1, hit: Hit = Hit.Say, open: Vec<(kvasir.actor.AskId, u64)> = [], sum: u64 = 0, n: u64 = 0, worst: u64 = 0, loud: bool = false, paced: bool = false }
+/// Large ones in a box, because the worker moves an actor for each message.
+enum Actor { Gone, Root(Box<Root>), Part { part: kvasir.cluster.Part<Msg>, root: kvasir.actor.Ref<Msg> }, Cell { n: u64, term: u64 }, Pump(Box<Pump>), Player(Box<Player>), Straight(Box<Straight>) }
+@derive(Copy, Show) enum Wrong { Town(kvasir.cluster.Trouble), Full, NoAnswer, Old(u64) }
+fn say(s: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(s) }
+
+fn Root.begin(mut p: Root, m: kvasir.cluster.Map, c: kvasir.actor.Context<Actor, Msg, Wrong>) needs { std.sys.Clock } {
+    let .Some(t) = p.town.clone() else { return }
+    let all: Vec<kvasir.cluster.Someone<Hit, Sum, Msg>> = []
+    let i: u64 = 0
+    while all.len() < p.plan.names { let name = "$i"; if (m.owners[t.slot_of("cell", name)] == .Some("n1")) != p.plan.there { all.push(t.find("cell", name)) }; i += 1 }
+    p.from = std.sys.Clock.now()
+    let n: u64 = if p.plan.job == "flood" || p.plan.job == "direct" || p.plan.job == "start" || p.plan.job == "bare" { 16 } else { 1 }
+    for k in 0..n {
+        let to: Vec<kvasir.cluster.Someone<Hit, Sum, Msg>> = []
+        for x in 0..all.len() { if x % n == k { to.push(all[x].clone()) } }
+        let mine = to.len()
+        let refs: Vec<kvasir.actor.Ref<Msg>> = []
+        if p.plan.job == "direct" || p.plan.job == "bare" { for _ in 0..mine { let r: Result<kvasir.actor.Ref<Msg>, kvasir.actor.SpawnRefused<Actor>> = c.spawn(Actor.Cell { n: 0, term: 0 }); if move r is .Ok(x) { refs.push(x) } } }
+        let one: Actor = match p.plan.job {
+            "direct" => .Straight(Box.new(Straight { to: move refs, rounds: p.plan.each }))
+            "bare" => .Straight(Box.new(Straight { to: move refs, rounds: 1, tells: false }))
+            "flood" => .Pump(Box.new(Pump { to: move to, rounds: p.plan.each }))
+            "start" => .Player(Box.new(Player { to: move to, left: mine, most: 64 }))
+            "roam" => .Player(Box.new(Player { to: move to, left: p.plan.each, most: 64, loud: true }))
+            "agree" => .Player(Box.new(Player { to: move to, left: p.plan.each, hit: Hit.Old, loud: true }))
+            "watch" => .Player(Box.new(Player { to: move to, left: p.plan.each, most: 1000, loud: true, paced: true }))
+            _ => .Player(Box.new(Player { to: move to, left: p.plan.each, loud: true }))
+        }
+        let _r: Result<kvasir.actor.Ref<Msg>, kvasir.actor.SpawnRefused<Actor>> = c.spawn(move one)
+        p.open += 1
+    }
+}
+fn root_step(mut p: Root, move e: kvasir.actor.Event<Msg, Wrong>, c: kvasir.actor.Context<Actor, Msg, Wrong>) -> Result<kvasir.actor.Next, Wrong> needs { std.sys.Clock, std.sys.Stdio } {
+    match move e {
+        .Started => {
+            let founders: Vec<(str, str)> = []
+            // Three can agree with each other. With two, the first one agrees with itself.
+            let end: u64 = if p.plan.nodes == 3 { 4 } else { 2 }
+            for i in 1..end { founders.push(("n$i", "127.0.0.1:${p.plan.port + i}")) }
+            let mine = p.plan.port + (p.plan.me.byte(1) - 48).to_u64()
+            let s = kvasir.cluster.Settings { node: p.plan.me.clone(), at: "127.0.0.1:$mine", key: kvasir.remote.Key.new("only for this machine"), founders, note: .Some([]), rest_after: std.time.seconds(if p.plan.job == "roam" { 1 } else { 120 }) }
+            let way: kvasir.cluster.Way<Msg> = if p.plan.nodes == 1 && p.plan.job != "watch" { .Alone } else { .Net { listen: std.sys.SocketAddr.localhost(mine.to_u16()) } }
+            let me: kvasir.actor.Ref<Msg> = c.self_ref()
+            match move kvasir.cluster.join(c, s, way, { move q: kvasir.cluster.Part<Msg> => Actor.Part { part: move q, root: me } }) { .Ok(t) => p.town = .Some(move t), .Err(_) => { return .Err(.Full) } }
+        }
+        .Message(.News(x)) => {
+            if x is .Joined { p.joined = true }
+            if x is .In(_) { p.others += 1 }
+            if x is .Back(b) { say("back ${b.why}") }
+            if x is .Out { .. } | .Lost && p.plan.me == "n1" { say("$x") }
+            if p.joined && p.others + 1 >= p.plan.nodes && !p.begun { p.begun = true; say("ready"); if p.plan.job.len() > 0 { let _ = c.set_timer(1, std.time.seconds(2)) } }
+        }
+        .Timer { .. } => if p.town is .Some(t) { let _ = t.look(c, std.time.seconds(5)) }
+        .Answered { msg, .. } => if kvasir.cluster.map_of(move msg) is .Some(m) {
+            if p.from == 0 { p.begin(m, c) } else { let n: u64 = 0; for o in m.owners { if o != .Some("n1") { n += 1 } }; say("$n of ${m.owners.len()} slots are on the other node now"); return .Ok(.Stop) }
+        }
+        .ChildEnded { exit, .. } => {
+            if exit is .Failed(w) { say("failed $w"); return .Ok(.Stop) }
+            if p.open == 0 { return .Ok(.Continue) }
+            p.open -= 1
+            if p.open == 0 {
+                let s = (std.sys.Clock.now() - p.from).to_f64() / 1e9
+                match p.plan.job {
+                    "flood" | "direct" => say("${p.plan.job} ${(p.plan.names * p.plan.each * ROUND).to_f64() / s / 1e6} million per second")
+                    "start" | "bare" => say("${p.plan.job} ${s * 1e6 / p.plan.names.to_f64()} us each")
+                    _ => {}
+                }
+                if p.plan.job == "watch" { if p.town is .Some(t) { let _ = t.look(c, std.time.seconds(5)) }; return .Ok(.Continue) }
+                if p.plan.job != "start" && p.plan.job != "bare" { return .Ok(.Stop) }
+            }
+        }
+        _ => {}
+    }
+    .Ok(.Continue)
+}
+fn straight_step(mut p: Straight, move e: kvasir.actor.Event<Msg, Wrong>, c: kvasir.actor.Context<Actor, Msg, Wrong>) -> Result<kvasir.actor.Next, Wrong> needs { std.sys.Clock } {
+    if e is .Answered { .. } { p.waits -= 1 }
+    if p.waits > 0 { return .Ok(.Continue) }
+    if p.rounds == 0 { return .Ok(.Stop) }
+    p.rounds -= 1
+    if p.tells { for _ in 1..ROUND { for t in p.to { let _ = c.tell(t, Msg.Cell(kvasir.remote.Mail<Hit, Sum> { msg: .Count, reply: .None })) } } }
+    for t in p.to { let _ = c.ask(t, std.time.seconds(30), { move r: kvasir.actor.Reply<Sum> => Msg.Cell(kvasir.remote.Mail<Hit, Sum> { msg: .Say, reply: .Some(kvasir.remote.Answer.here(r)) }) }); p.waits += 1 }
+    .Ok(.Continue)
+}
+fn pump_step(mut p: Pump, move e: kvasir.actor.Event<Msg, Wrong>, c: kvasir.actor.Context<Actor, Msg, Wrong>) -> Result<kvasir.actor.Next, Wrong> needs { std.sys.Clock } {
+    match move e { .Answered { msg: .Link(w), .. } => { let s: Option<Sum> = w.answer(); if s is .None { return .Err(.NoAnswer) }; p.waits -= 1 }, .Unanswered { .. } => { return .Err(.NoAnswer) }, _ => {} }
+    if p.waits > 0 { return .Ok(.Continue) }
+    if p.rounds == 0 { return .Ok(.Stop) }
+    p.rounds -= 1
+    for _ in 1..ROUND { for t in p.to { if t.tell(c, Hit.Count).is_err() { return .Err(.Full) } } }
+    for t in p.to { if t.ask(c, std.time.seconds(30), Hit.Say).is_err() { return .Err(.Full) }; p.waits += 1 }
+    .Ok(.Continue)
+}
+fn player_step(mut p: Player, move e: kvasir.actor.Event<Msg, Wrong>, c: kvasir.actor.Context<Actor, Msg, Wrong>) -> Result<kvasir.actor.Next, Wrong> needs { std.sys.Clock, std.sys.Stdio } {
+    let ticks = e is .Timer { .. }
+    match move e {
+        .Started => if p.paced { let _ = c.set_ticks(1, std.time.millis(1)) }
+        .Answered { ask, msg: .Link(w) } => {
+            let s: Option<Sum> = w.answer()
+            if s is .None && !p.paced { return .Err(.NoAnswer) }
+            if s is .None { say("returned ${w.returned()}") }
+            let now = std.sys.Clock.now()
+            for (id, at) in p.open { if id == ask { let took = now - at; if p.n > 0 && (p.hit != .Old || p.next % 2 == 0) { p.sum += took; p.worst = std.num.max(p.worst, took) } } }
+            p.open.retain { x => x.0 != ask }
+            p.n += 1
+        }
+        .Unanswered { .. } => return .Err(.NoAnswer)
+        _ => {}
+    }
+    if p.left == 0 && p.open.len() == 0 { if p.loud { say("question ${p.sum / (if p.hit == .Old { p.n / 2 } else { p.n - 1 }) / 1000} us, the slowest ${p.worst / 1000} us") }; return .Ok(.Stop) }
+    let room = if !p.paced { p.most } else if ticks { p.open.len() + 1 } else { 0 }
+    while p.left > 0 && p.open.len() < std.num.min(room, p.most) {
+        let to = p.to[p.next % p.to.len()].clone()
+        // The first question makes it fail, and the second one waits until the cluster has agreed on a new term.
+        if p.hit == .Old { to = p.to[p.next / 2 % p.to.len()].clone() }
+        let hit = if p.hit == .Old && p.next % 2 == 0 { Hit.Old } else { Hit.Say }
+        match to.ask(c, std.time.seconds(30), hit) { .Ok(id) => p.open.push((id, std.sys.Clock.now())), .Err(_) => { return .Err(.Full) } }
+        p.next += 1
+        p.left -= 1
+    }
+    .Ok(.Continue)
+}
+fn step(mut a: Actor, move e: kvasir.actor.Event<Msg, Wrong>, c: kvasir.actor.Context<Actor, Msg, Wrong>) -> Result<kvasir.actor.Next, Wrong> needs { kvasir.remote.Cable, kvasir.cluster.Notebook, std.sys.Clock, std.sys.Stdio } {
+    if a is .Cell { n, term } {
+        let count = n + 1
+        let known = term
+        match move e {
+            .Message(.Cell(m)) => {
+                if m.reply is .Some(r) { let _ = r.give(c, Sum { n: count }) }
+                if m.msg == .Old { return .Err(.Old(known + 1)) }
+                a = .Cell { n: count, term: known }
+            }
+            .Message(.Rest) => return .Ok(.Stop)
+            _ => {}
+        }
+        return .Ok(.Continue)
+    }
+    let me = Actor.Gone
+    std.mem.swap(mut a, mut me)
+    match move me {
+        .Part { part, root } => {
+            let p = move part
+            let next = p.handle(move e, c, { move q: kvasir.cluster.Part<Msg> => Actor.Part { part: move q, root } }, { who: kvasir.cluster.Called<Msg> => .Some(Actor.Cell { n: 0, term: who.title.term }) }, { w: Wrong => if w is .Old(t) { .Some(t) } else { .None } })
+            while p.next() is .Some(news) { let _ = c.tell(root, Msg.News(news)) }
+            a = .Part { part: move p, root }
+            match next { .Ok(n) => .Ok(n), .Err(t) => .Err(.Town(t)) }
+        }
+        .Root(x) => { let r = move x; let v = Box.view_of_mut(mut r); let next = root_step(mut v[0], move e, c); a = .Root(move r); next }
+        .Straight(x) => { let r = move x; let v = Box.view_of_mut(mut r); let next = straight_step(mut v[0], move e, c); a = .Straight(move r); next }
+        .Pump(x) => { let r = move x; let v = Box.view_of_mut(mut r); let next = pump_step(mut v[0], move e, c); a = .Pump(move r); next }
+        .Player(x) => { let r = move x; let v = Box.view_of_mut(mut r); let next = player_step(mut v[0], move e, c); a = .Player(move r); next }
+        _ => .Ok(.Continue)
+    }
+}
+fn play(p: Plan) needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, kvasir.remote.Cable, kvasir.remote.Exchange, kvasir.cluster.Notebook } {
+    let most = kvasir.cluster.actors_for(256, p.nodes) + 100 + (if p.job == "roam" { p.names / 2 } else { p.names * 2 })
+    let out = kvasir.actor.run_supervised<Actor, Msg, Wrong>(Actor.Root(Box.new(Root { plan: p.clone() })), .{ workers: kvasir.actor.Workers(p.workers), max_actors: kvasir.actor.MaxActors(std.num.max(4096, most)), mailbox: 16384 },
+        { (mut a: Actor, move e: kvasir.actor.Event<Msg, Wrong>, c: kvasir.actor.Context<Actor, Msg, Wrong>) -> Result<kvasir.actor.Next, Wrong> => step(mut a, move e, c) },
+        { (a: Actor, _f: Wrong, _p: kvasir.actor.Past) -> kvasir.actor.Directive => if a is .Part { .. } { .Restart { after: std.time.millis(100) } } else { .Stop } },
+        { (move a: Actor) -> Actor => match move a { .Part { part, root } => .Part { part: part.renewed(), root }, _ => .Gone } },
+        { (move a: Actor, _x: kvasir.actor.Exit<Wrong>) -> Result<(), Wrong> => { if a is .Part { part, .. } { part.finish() }; .Ok(()) } },
+        { move _m: Msg => () },
+        { sys: kvasir.actor.System<Actor, Msg, Wrong> => if (try kvasir.remote.serve(sys)).is_err() { say("no network") } })
+    if out.exit is .Failed(f) { say("ended with $f") }
+}
+fn number(args: Vec<str>, i: u64, other: u64) -> u64 { (try std.num.parse_u64(args.get(i) ?? "")).ok() ?? other }
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Env } {
+    let args = std.os.args()
+    let p = Plan { nodes: number(args, 0, 1), me: args.get(1) ?? "n1", port: number(args, 2, 7800), workers: number(args, 3, 4), job: args.get(4) ?? "", there: (args.get(5) ?? "") == "there", names: number(args, 6, 1000), each: number(args, 7, 100) }
+    provide { std.tasks.PoolTasks, kvasir.remote.Switch, kvasir.remote.Sockets, kvasir.cluster.NoNotebook } { play(p) }
+    0
+}

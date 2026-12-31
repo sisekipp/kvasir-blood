@@ -1,0 +1,97 @@
+/// The notebook on a simulated disk, which loses, keeps or tears whatever was not made durable.
+namespace kvasir.cluster.files
+
+fn note(n: u64) -> Vec<u8> { let v: Vec<u8> = []; for i in 0..n % 9 * 700 + 8 { v.push(((n * 31 + i) % 251).to_u8()) }; v[0] = n.to_u8(); v }
+
+struct Seen { old: u64 = 0, new: u64 = 0, refused: u64 = 0, sure: u64 = 0, tried: u64 = 0 }
+/// Reads, and writes two notes. `can_fail` says whether there is a power cut in this life.
+fn Seen.live(mut s: Seen, can_fail: bool) needs { kvasir.cluster.Notebook, std.test.Asserts } {
+    match move try kvasir.cluster.Notebook.read() {
+        .Ok(got) => {
+            let what = if got is .Some(b) { if b.len() > 0 { b[0].to_u64() } else { 99 } } else { 0 }
+            if what != s.sure && what != s.tried { std.test.fail_msg("found $what, but ${s.sure} is sure and ${s.tried} was tried") }
+            if got is .Some(b) { assert b == note(what) }
+            if what == s.sure { s.old += 1 } else { s.new += 1 }
+            s.sure = what
+            s.tried = what
+        }
+        .Err(e) => if e != kvasir.cluster.NotebookError.Failed || !can_fail { std.test.fail_msg("$e") }
+    }
+    for _ in 0..2u64 {
+        s.tried += 1
+        if (try kvasir.cluster.Notebook.write(note(s.tried).view_of())).is_ok() { s.sure = s.tried } else { s.refused += 1; break }
+    }
+}
+
+test "folder: a power cut at every step leaves the old note or the new one" {
+    let s = Seen {}
+    for before in [false, true] {
+        let at: u64 = 1
+        let hit = true
+        while hit {
+            hit = false
+            for seed in 0..12u64 {
+                s.sure = 0
+                s.tried = 0
+                provide { std.sim.SimDisk } {
+                    for life in 0..3u64 {
+                        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, drop_dirty_on_sync_eio: seed % 2 == 0 })
+                        let _ = try std.sim.Disk.run(.Cut { at: if life == 0 { 0 } else { at }, before })
+                        provide { std.sys.SimFs, Folder("a/b") } { s.live(life > 0) }
+                        if (try std.sim.Disk.run(.CutState)).ok() is .Some(.Cut { hit: true, .. }) { hit = true }
+                        let _ = try std.sim.Disk.run(.Cut { at: 0, before: false })
+                        std.sim.Disk.crash(seed * 7 + life)
+                    }
+                }
+            }
+            at += 1
+        }
+        // Everything that a life does was cut once.
+        if at < 10 { std.test.fail_msg("only $at") }
+    }
+    if s.old < 100 || s.new < 10 || s.refused < 100 { std.test.fail_msg("old ${s.old} new ${s.new} refused ${s.refused}") }
+}
+test "folder: a full disk, and one that fails" {
+    for n in 1..60u64 {
+        provide { std.sim.SimDisk } { provide { std.sys.SimFs } { provide { Folder("a") } {
+            assert kvasir.cluster.Notebook.read()? == .None
+            kvasir.cluster.Notebook.write(note(5).view_of())?
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: if n % 2 == 0 { n / 2 } else { 0 }, space: if n % 2 == 1 { 3_600 + n * 60 } else { 0 } })
+            let r = try kvasir.cluster.Notebook.write(note(8).view_of())
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            let got = kvasir.cluster.Notebook.read()?
+            assert if r.is_ok() { got == .Some(note(8)) } else { r == .Err(.Failed) && (got == .Some(note(5)) || got == .Some(note(8))) }
+            // It goes on when there is room again.
+            kvasir.cluster.Notebook.write(note(3).view_of())?
+            assert kvasir.cluster.Notebook.read()? == .Some(note(3))
+        } } }
+    }
+}
+test "folder: no wrong byte gets through" {
+    provide { std.sim.SimDisk } { provide { std.sys.SimFs } {
+        provide { Folder("a") } { let _ = kvasir.cluster.Notebook.read()?; kvasir.cluster.Notebook.write(note(1).view_of())? }
+        let good = std.sys.Fs.read("a/note")?
+        for i in 0..good.len() {
+            let bad = good.clone()
+            if i % 5 == 0 { bad.truncate(i) } else { bad[i] = bad[i] ^ 16 }
+            std.sys.Fs.write("a/note", bad)?
+            provide { Folder("a") } { assert (try kvasir.cluster.Notebook.read()) == .Err(.Damaged) }
+        }
+    } }
+}
+test "folder: a second program is refused" {
+    provide { std.sim.SimDisk } { provide { std.sys.SimFs } {
+        provide { Folder("a") } {
+            // Whoever has not read has no lock, and may not write.
+            assert (try kvasir.cluster.Notebook.write([1])) == .Err(.Failed)
+            assert kvasir.cluster.Notebook.read()? == .None
+            kvasir.cluster.Notebook.write([1])?
+            provide { Folder("a") } {
+                assert (try kvasir.cluster.Notebook.read()) == .Err(.InUse)
+                assert (try kvasir.cluster.Notebook.write([2])) == .Err(.Failed)
+            }
+            assert kvasir.cluster.Notebook.read()? == .Some([1])
+        }
+        provide { Folder("a") } { assert kvasir.cluster.Notebook.read()? == .Some([1]) }
+    } }
+}

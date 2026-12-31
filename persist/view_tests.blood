@@ -510,7 +510,7 @@ test "reader: a batch that needs several records is not all at once" {
     let t = log_town()
     let p = t.reads()
     t.r.settle()
-    t.request(.Read { name: "anna", term: 0, from: 0 })
+    t.request(.Read { name: "anna", term: 0, from: 0, title: .None })
     let term: u64 = 0
     while term == 0 {
         for id in t.r.ready() { let _ = t.r.turn(id) }

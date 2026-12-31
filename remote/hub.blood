@@ -8,11 +8,18 @@ pub struct Hub<M> {
     priv ports: Vec<Port<M>> = [],
     /// The two ends of a connection have the numbers 2n and 2n + 1.
     priv ends: Vec<End<M>> = [],
+    /// Who wants to know who calls without being waited for.
+    priv minds: Vec<Mind<M>> = [],
     priv next: u64 = 1,
     priv down: bool = false,
+    /// These can reach each other, but nobody else.
+    priv apart: Vec<str> = [],
+    /// These two cannot reach each other.
+    priv blocked: Option<(str, str)> = .None,
 }
+@derive(Eq, Hash, Show) struct Mind<M> { me: str, seen: Vec<str>, reply: kvasir.actor.Reply<Word<M>> }
 @derive(Eq, Hash, Show) struct Port<M> { label: str, calls: bool, reply: kvasir.actor.Reply<Word<M>> }
-@derive(Eq, Hash, Show) struct End<M> { line: u64, lane: u64, bytes: Vec<u8> = [], ends: bool = false, pull: Option<kvasir.actor.Reply<Word<M>>> = .None }
+@derive(Eq, Hash, Show) struct End<M> { line: u64, label: str, bytes: Vec<u8> = [], ends: bool = false, pull: Option<kvasir.actor.Reply<Word<M>>> = .None }
 
 pub fn Hub.new<M>() -> Hub<M> { Hub<M> {} }
 
@@ -22,6 +29,11 @@ pub fn cut<M>(lane: Option<u64>) -> Word<M> { Word<M> { what: .Cut { lane } } }
 /// For a test: breaks all connections, and allows no new ones until `up`.
 pub fn down<M>() -> Word<M> { Word<M> { what: .Down(true) } }
 pub fn up<M>() -> Word<M> { Word<M> { what: .Down(false) } }
+/// For a test: the network falls apart. These programs can reach each other, and so can all others. With no
+/// names it is whole again.
+pub fn apart<M>(names: Vec<str>) -> Word<M> { Word<M> { what: .Apart(names.clone()) } }
+/// For a test: only the connection between these two is blocked, or none.
+pub fn blocked<M>(two: Option<(str, str)>) -> Word<M> { Word<M> { what: .Blocked(two.clone()) } }
 
 /// Every event of a hub.
 pub fn Hub.handle<A: ?Discard + std.Portable + std.Storable, M: std.Portable + std.Storable + Carries, F: std.Portable + std.Storable>(mut h: Hub<M>, move e: kvasir.actor.Event<M, F>, c: kvasir.actor.Context<A, M, F>) {
@@ -43,6 +55,16 @@ pub fn Hub.handle<A: ?Discard + std.Portable + std.Storable, M: std.Portable + s
                     if h.end_of(line ^ 1) is .Some(i) { h.ends[i].ends = true; h.deliver(i, c) }
                 }
                 .Cut { lane } => h.sever(lane, c)
+                .Mind { me, seen, reply } => {
+                    h.minds.retain { x => x.me != me }
+                    h.minds.push(Mind<M> { me: me.clone(), seen: seen.clone(), reply: reply.clone() })
+                    h.mention(c)
+                }
+                .Apart(names) => {
+                    h.apart = names.clone()
+                    h.divide(c)
+                }
+                .Blocked(two) => { h.blocked = two.clone(); h.divide(c) }
                 .Down(d) => { h.down = d; if d { h.sever(.None, c) } else { h.join(c) } }
                 _ => {}
             }
@@ -52,11 +74,25 @@ pub fn Hub.handle<A: ?Discard + std.Portable + std.Storable, M: std.Portable + s
 fn Hub.end_of<M>(h: Hub<M>, line: u64) -> Option<u64> { for i in 0..h.ends.len() { if h.ends[i].line == line { return .Some(i) } }; .None }
 fn Hub.sever<A: ?Discard + std.Portable + std.Storable, M: std.Portable + std.Storable + Carries, F: std.Portable + std.Storable>(mut h: Hub<M>, lane: Option<u64>, c: kvasir.actor.Context<A, M, F>) {
     for i in 0..h.ends.len() {
-        if lane is .Some(n) { if h.ends[i].lane != n { continue } }
+        if lane is .Some(n) { if lane_of(h.ends[i].label) != n { continue } }
         h.ends[i].bytes.clear()
         h.ends[i].ends = true
         h.deliver(i, c)
     }
+}
+/// Ends the connections that are not possible any more.
+fn Hub.divide<A: ?Discard + std.Portable + std.Storable, M: std.Portable + std.Storable + Carries, F: std.Portable + std.Storable>(mut h: Hub<M>, c: kvasir.actor.Context<A, M, F>) {
+    for i in 0..h.ends.len() { if h.is_apart(h.ends[i].label) { h.ends[i].bytes.clear(); h.ends[i].ends = true; h.deliver(i, c) } }
+    h.join(c)
+}
+/// Whether the two programs cannot reach each other: only one of them is among those of `apart`, or they are blocked.
+fn Hub.is_apart<M>(h: Hub<M>, label: str) -> bool {
+    if h.apart.len() == 0 && h.blocked is .None { return false }
+    let one = false
+    let parts = label.split("\n")
+    if h.blocked is .Some((a, b)) { if parts.len() > 1 && ((parts[0] == a && parts[1] == b) || (parts[0] == b && parts[1] == a)) { return true } }
+    for i in 0..parts.len() { if i < 2 && h.apart.contains(parts[i]) { one = !one } }
+    one
 }
 /// Hands out what is there, if somebody waits for it.
 fn Hub.deliver<A: ?Discard + std.Portable + std.Storable, M: std.Portable + std.Storable + Carries, F: std.Portable + std.Storable>(mut h: Hub<M>, i: u64, c: kvasir.actor.Context<A, M, F>) {
@@ -65,26 +101,39 @@ fn Hub.deliver<A: ?Discard + std.Portable + std.Storable, M: std.Portable + std.
     h.ends[i].bytes.clear()
     h.ends[i].pull = .None
 }
+/// Tells about callers who are not waited for.
+fn Hub.mention<A: ?Discard + std.Portable + std.Storable, M: std.Portable + std.Storable + Carries, F: std.Portable + std.Storable>(mut h: Hub<M>, c: kvasir.actor.Context<A, M, F>) {
+    let left: Vec<Mind<M>> = []
+    for x in h.minds {
+        let names: Vec<str> = []
+        for p in h.ports { if p.calls && lane_of(p.label) == 0 && !h.is_apart(p.label) { if caller_of(p.label, x.me) is .Some(n) { if !names.contains(n) { names.push(n) } } } }
+        names.sort()
+        if names != x.seen { let _ = c.answer(x.reply.clone(), Word<M> { what: .Callers(names) }) } else { left.push(x.clone()) }
+    }
+    h.minds = move left
+}
 /// Connects those who fit together.
 fn Hub.join<A: ?Discard + std.Portable + std.Storable, M: std.Portable + std.Storable + Carries, F: std.Portable + std.Storable>(mut h: Hub<M>, c: kvasir.actor.Context<A, M, F>) {
     if h.down { return }
     for i in 0..h.ports.len() {
         if i >= h.ports.len() || !h.ports[i].calls { continue }
         let label = h.ports[i].label.clone()
+        if h.is_apart(label) { continue }
         let mate: Option<u64> = .None
         for k in 0..h.ports.len() { if !h.ports[k].calls && h.ports[k].label == label { mate = .Some(k) } }
         let .Some(k) = mate else { continue }
-        let lane = lane_of(label)
-        let both = [h.ports[i].reply.clone(), h.ports[k].reply.clone()]
-        for n: u64 in 0..2 {
-            h.ends.push(End<M> { line: 2 * h.next + n, lane })
-            let _ = c.answer(both[n].clone(), Word<M> { what: .Plugged { line: 2 * h.next + n } })
-        }
+        let (first, second) = (2 * h.next, 2 * h.next + 1)
         h.next += 1
+        // Somebody who has ended does not wait any more.
+        if c.answer(h.ports[k].reply.clone(), Word<M> { what: .Plugged { line: second } }).is_err() { let _ = try h.ports.remove(k); return h.join(c) }
+        let calls = c.answer(h.ports[i].reply.clone(), Word<M> { what: .Plugged { line: first } }).is_ok()
+        h.ends.push(End<M> { line: first, label: label.clone() })
+        h.ends.push(End<M> { line: second, label: label.clone(), ends: !calls })
         h.ports.retain { p => p.label != label }
         // The places have changed.
         return h.join(c)
     }
+    h.mention(c)
 }
 /// The number behind the last line break.
 fn lane_of(label: str) -> u64 {

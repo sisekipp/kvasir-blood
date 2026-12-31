@@ -6,9 +6,11 @@ Package {
         Dep { name: "kvasir.delivery", source: .Path { path: "../delivery" }, caps: [.Clock] },
         Dep { name: "kvasir.persist", source: .Path { path: "../persist" }, caps: [] },
         Dep { name: "kvasir.persist.files", source: .Path { path: "../persist_files" }, caps: [.Fs] },
-        Dep { name: "kvasir.persist.sqlite", source: .Path { path: "../persist_sqlite" }, caps: [.Clock, .Fs, .Stdio] },
+        Dep { name: "kvasir.persist.sqlite", source: .Path { path: "../persist_sqlite" }, caps: [.Clock, .Fs, .Random, .Stdio] },
         Dep { name: "kvasir.persist.postgres", source: .Path { path: "../persist_postgres" }, caps: [.Clock, .Fs, .Net, .Random] },
         Dep { name: "kvasir.remote", source: .Path { path: "../remote" }, caps: [.Clock, .Net, .Random] },
+        Dep { name: "crypto", source: .Blood, caps: [] },
+        Dep { name: "tls", source: .Blood, caps: [.Fs] },
     ]
     caps: [.Clock, .Env, .Fs, .Net, .Random, .Scheduler, .Stdio]
 }

@@ -1,0 +1,31 @@
+/// Where a node keeps what it must not forget: which number it votes under, and what it has promised.
+namespace kvasir.cluster
+
+@derive(Copy, Eq, Hash, Show)
+pub enum NotebookError {
+    /// Another program uses it.
+    InUse,
+    /// What is there was not written like this. Nobody may vote with it.
+    Damaged,
+    /// The disk is full or broken, or access was denied.
+    Failed,
+}
+
+/// `kvasir.cluster.files.Folder` keeps it in a folder. For your own one, two things matter: `write` returns
+/// only when everything would survive a power cut, and a power cut in between leaves the old note or the
+/// new one.
+pub shareable service Notebook {
+    /// Whether a note is still there after a new start of the program.
+    fn keeps() -> bool
+    /// The latest note, or `None` if there has never been one.
+    fn read() -> Option<Vec<u8>> fails { NotebookError }
+    fn write(note: [u8]) fails { NotebookError }
+}
+
+/// For a node that begins anew each time: a single one with nothing to keep, or one that is no founder.
+/// After a new start it joins as a new node, and it never votes for others.
+pub layer NoNotebook: Notebook {
+    fn keeps() -> bool { false }
+    fn read() -> Option<Vec<u8>> fails { NotebookError } { .None }
+    fn write(_note: [u8]) fails { NotebookError } {}
+}

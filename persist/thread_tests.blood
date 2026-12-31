@@ -14,6 +14,7 @@ layer Shaky(every: u64): Store {
     }
     fn read(name: str, from: u64, most: u64) -> Vec<Record> fails { StoreError } { all.with({ mut s => s.read(name, from, most) }) }
     fn reopen() fails { StoreError } {}
+    fn shares() -> bool { false }
 }
 
 /// Pays into its own account until there is enough. Whatever is safe goes into `safe`.

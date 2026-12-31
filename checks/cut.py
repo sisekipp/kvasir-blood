@@ -27,9 +27,9 @@ def free_port():
 class Proxy:
     """Passes everything on, and can cut any connection in the middle of a message."""
 
-    def __init__(self, to):
+    def __init__(self, to, port=0):
         self.to, self.pairs, self.closed, self.lock = to, [], False, threading.Lock()
-        self.door = socket.create_server(("127.0.0.1", 0))
+        self.door = socket.create_server(("127.0.0.1", port))
         self.port = self.door.getsockname()[1]
         with giving: given.add(self.port)
         threading.Thread(target=self.accept, daemon=True).start()

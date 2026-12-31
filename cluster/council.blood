@@ -1,0 +1,621 @@
+/// What one node knows and says: founding, voting, joining, leases, and the plan for the slots. It is a
+/// value without a clock, files or a network, so everything about it can be tested without them.
+namespace kvasir.cluster
+
+/// What a node is told by its application.
+@derive(Eq, Hash, Show)
+pub struct Rules {
+    pub me: str,
+    /// Where others reach it. Empty if nobody can.
+    pub at: str = "",
+    /// The names of the first voters, the same on each node.
+    pub founders: Vec<str>,
+    pub slots: u64 = 256,
+    /// How long a lease holds, in milliseconds. The one of the cluster counts, if there is one.
+    pub lease: u64 = 15000,
+    /// Whether this node wants slots.
+    pub owns: bool = true,
+    /// Whether what it writes down is there after a new start.
+    pub keeps: bool = true,
+}
+
+/// Something that the application should know.
+@derive(Eq, Hash, Show)
+pub enum News {
+    /// The cluster cannot be founded before these are there.
+    WaitsFor(Vec<str>),
+    /// This founder has other settings.
+    Differs(str),
+    /// This node belongs to the cluster, and holds a lease.
+    Joined,
+    /// It could not renew its lease, so everything that it owned is over. It joins again by itself.
+    Lost,
+    /// It has left, as it wanted.
+    Left,
+    /// It cannot join now, and tries again.
+    Refused(Verdict),
+    /// Another node has joined.
+    In(str),
+    /// Another node is gone, because it wanted to or because it has failed.
+    Out { node: str, failed: bool },
+    /// This one leads now.
+    Leads(str),
+    /// This node does not vote any more, and why.
+    Mute(Silence),
+    /// Somebody belongs to another cluster.
+    Stranger(str),
+    /// The store knows this term for a slot, so it is older than this cluster. Either all voters have lost
+    /// their notebooks, or another cluster uses the same store. The cluster takes a greater term now.
+    OldStore { slot: u64, term: u64 },
+    /// There is no connection to this member, or there is one again. Both are still members.
+    CannotReach(str), Reaches(str),
+    /// Nobody can listen at the address of this node now. It is tried again.
+    CannotListen,
+    /// A message did not reach its actor.
+    Back(Back),
+}
+@derive(Copy, Eq, Hash, Show)
+pub enum Silence {
+    /// What it has written down is damaged.
+    Damaged,
+    /// It cannot write, so it must not promise anything.
+    CannotWrite,
+    /// It was started with something old.
+    Forgotten,
+}
+
+@derive(Eq, Hash, Show)
+pub struct Council {
+    priv rules: Rules, priv disk: u64, priv start: u64, priv run: u64,
+    priv ballot: Option<Ballot> = .None, priv mute: Option<Silence> = .None,
+    /// Its number is 0 as long as nothing is known.
+    priv page: Page = Page {},
+    /// Founding: the disks of the founders, and which ones each of them sees.
+    priv seen: Vec<u64> = [], priv reports: Vec<Vec<u64>> = [], priv missing: Vec<str> = [], priv greets: u64 = 0, priv born: u64 = 0,
+    /// The end of the lease by the watch of this node, or 0. When it has asked, and when it asks next.
+    priv until: u64 = 0, priv asked: Vec<(u64, u64)> = [], priv count: u64 = 0, priv due: u64 = 0, priv turn: u64 = 0,
+    /// Whom it asks first, and the one that it has told the application.
+    priv leader: str = "", priv known: str = "",
+    /// False from the end of a lease until everything has stopped that depended on it.
+    priv stopped: bool = true,
+    priv given: Vec<Held> = [], priv higher: Vec<Held> = [], priv leaves: bool = false, priv handed: u64 = 0,
+    priv chair: Option<Chair> = .None,
+    priv own: Vec<Letter_What> = [], priv mail: Vec<(str, Vec<u8>)> = [], priv news: Vec<News> = [], priv dirty: bool = false,
+    priv refused: Option<Verdict> = .None,
+    /// Disks that were on a page, and the last start of each that is over.
+    priv past: Vec<(u64, u64)> = [],
+}
+impl std.Hash for Verdict { fn hash(v: Self) -> u64 { v.to_i32().hash() } }
+impl std.Hash for Letter_What { fn hash(l: Self) -> u64 { Letter { what: .Some(l.clone()) }.encode().hash() } }
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Duty {
+    /// It belongs to somebody else, or to nobody.
+    Nothing,
+    /// It is ours, with this term.
+    Open(u64),
+    /// It is ours, but somebody else shall get it. Call `give` when everything in it has ended.
+    Close(u64),
+}
+
+/// What only the one that leads knows. Nobody has to write it down, because the next one waits.
+@derive(Eq, Hash, Show)
+struct Chair {
+    term: u64, since: u64,
+    /// Whether a majority has confirmed it once. Before that it may not know the latest page.
+    sure: bool = false,
+    leases: Vec<(u64, u64)> = [],
+    waiting: Vec<Asking> = [], round: Option<(u64, Vec<Asking>)> = .None, again: u64 = 0,
+    wishes: Vec<Asking> = [],
+    /// The place in the log of the page that was proposed.
+    proposed: Option<u64> = .None,
+}
+
+/// What has to be done, in this order.
+pub struct Work {
+    /// To be written down first. If that fails, call `mute` and forget the letters.
+    pub note: Option<Vec<u8>> = .None
+    /// The names of nodes, and what to send to them. They may get lost.
+    pub letters: Vec<(str, Vec<u8>)> = []
+    pub news: Vec<News> = []
+}
+
+priv const MS: u64 = 1_000_000
+/// How often a founder greets the others, and how soon a question is repeated at the earliest.
+priv const GREET: u64 = 1000 * MS
+priv const SOON: u64 = 250 * MS
+
+/// Every start of every notebook has a mark of its own.
+fn run_of(disk: u64, start: u64) -> u64 { std.num.max(1, mixed(disk ^ mixed(start))) }
+fn mixed(x: u64) -> u64 {
+    let z = x.wrapping_add(0x9E3779B97F4A7C15)
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9)
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB)
+    z ^ (z >> 31)
+}
+
+/// Begins with what was written down, or with nothing. `random` is a number that nobody else has. Something
+/// has to be written down before anything else, so call `work` at once.
+pub fn Council.new(rules: Rules, note: Option<Vec<u8>>, random: u64, now: u64) -> Council {
+    let kept: Option<Note> = match note { .None => .Some(Note { disk: std.num.max(1, random) }), .Some(bytes) => (try Note.decode(bytes.view_of(), proto.Options.standard())).ok() }
+    let c = match move kept {
+        .Some(n) if n.disk != 0 => {
+            let start = n.starts + 1
+            let ballot: Option<Ballot> = if n.ballot.len() == 0 { .None } else { Ballot.read(n.ballot.view_of(), mixed(n.disk ^ start)) }
+            let damaged = n.ballot.len() > 0 && ballot is .None
+            let page = if ballot is .Some(b) { read_page(b.page().view_of()) } else { Page {} }
+            if n.page is .Some(p) { if p.is_fine() && p.number > page.number { page = p.clone() } }
+            Council { rules: rules.clone(), disk: n.disk, start, run: run_of(n.disk, start), ballot, page, mute: if damaged { Option<Silence>.Some(.Damaged) } else { .None } }
+        }
+        _ => Council { rules: rules.clone(), disk: std.num.max(1, random), start: 1, run: run_of(random, 1), mute: .Some(.Damaged) },
+    }
+    c.dirty = c.mute is .None
+    c.due = now
+    c.greets = now
+    c.born = now
+    for f in rules.founders { c.seen.push(if f == rules.me { c.disk } else { 0 }); c.reports.push([]) }
+    if c.mute is .Some(m) { c.news.push(.Mute(m)) }
+    c
+}
+fn read_page(bytes: [u8]) -> Page {
+    let p = (try Page.decode(bytes, proto.Options.standard())).ok() ?? Page {}
+    if p.is_fine() { p } else { Page {} }
+}
+
+/// The page as this node knows it. It may be old, but everything on it did hold.
+pub fn Council.page(c: Council) -> Page { c.page.clone() }
+/// The mark of this start, which is the owner of its slots.
+pub fn Council.run(c: Council) -> u64 { c.run }
+/// Whether this node may work now.
+pub fn Council.holds(c: Council, now: u64) -> bool { now < c.until }
+/// What this node has to do with a slot now.
+pub fn Council.duty(c: Council, slot: u64) -> Duty {
+    if c.until == 0 || slot >= c.page.slots.len() { return .Nothing }
+    let s = c.page.slots[slot]
+    // What it has given up is over, also if the others have not heard of it yet.
+    if s.owner != c.run || c.given.contains(Held { slot, term: s.term }) { return .Nothing }
+    let goes = c.leaves || (if c.page.member(c.run) is .Some(m) { m.leaves || !m.owns } else { true })
+    if s.next != 0 || goes { .Close(s.term) } else { .Open(s.term) }
+}
+/// Changes whenever `duty` or `where_is` can change.
+fn Council.version(c: Council) -> u64 {
+    let h = mixed(c.page.cluster ^ mixed(c.page.number ^ mixed(c.run)))
+    for x in c.given { h = mixed(h ^ mixed(x.slot * 4096 + x.term)) }
+    h ^ (if c.until == 0 { 1 } else { 0 }) ^ (if c.leaves { 2 } else { 0 })
+}
+/// The term of a slot, and the name of the node that has it.
+fn Council.where_is(c: Council, slot: u64) -> (u64, Option<str>) {
+    if slot >= c.page.slots.len() { return (0, .None) }
+    let s = c.page.slots[slot]
+    (s.term, if c.page.member(s.owner) is .Some(m) { Option<str>.Some(m.name.clone()) } else { .None })
+}
+fn Council.has_stopped(c: Council) -> bool { c.stopped }
+/// Until when it may work if nothing else comes.
+pub fn Council.until(c: Council) -> u64 { c.until }
+/// The name of the one that leads, or nothing.
+pub fn Council.leader(c: Council) -> str { c.known.clone() }
+/// Whether this node is going to leave.
+pub fn Council.is_leaving(c: Council) -> bool { c.leaves }
+
+/// Everything of this slot has ended here.
+pub fn Council.give(mut c: Council, slot: u64, term: u64, now: u64) {
+    let h = Held { slot, term }
+    if !c.given.contains(h) { c.given.push(h); c.due = now }
+}
+/// The store knows this term for the slot, and ours is smaller.
+pub fn Council.raise(mut c: Council, slot: u64, known: u64, now: u64) {
+    let h = Held { slot, term: known }
+    if !c.higher.contains(h) { c.higher.push(h); c.due = now }
+}
+/// Gives up everything in an orderly way. `News.Left` says when that is done.
+pub fn Council.leave(mut c: Council, now: u64) { c.leaves = true; c.due = now; if c.until == 0 { c.news.push(.Left) } }
+/// After `News.Lost`: everything has stopped that belonged to the lease. Only now it joins again.
+pub fn Council.stopped(mut c: Council, now: u64) { if !c.stopped { c.stopped = true; c.due = now } }
+/// It cannot write any more, so it does not vote any more.
+pub fn Council.mute(mut c: Council, why: Silence) { if c.mute is .None { c.mute = .Some(why); c.ballot = .None; c.chair = .None; c.news.push(.Mute(why)) } }
+
+/// Call it at regular intervals: this counts for the elections.
+pub fn Council.tick(mut c: Council, now: u64) {
+    if c.until != 0 && now >= c.until { c.lose(now) }
+    if c.ballot is .Some(_) { let b = c.take_ballot(); if move b is .Some(x) { let y = move x; y.tick(); c.ballot = .Some(move y) } }
+    if now >= c.greets { c.greet(now) }
+    if now >= c.due { let _ = c.ask(now) }
+}
+/// Whether it has a page from others that it has not agreed on itself yet.
+fn Council.is_ahead(c: Council) -> bool { if c.ballot is .Some(b) { read_page(b.page().view_of()).number < c.page.number } else { true } }
+/// The number under which it votes, or 0.
+fn Council.seat(c: Council) -> u64 { if c.ballot is .Some(b) { b.seat() } else { 0 } }
+fn Council.take_ballot(mut c: Council) -> Option<Ballot> { let b: Option<Ballot> = .None; std.mem.swap(mut c.ballot, mut b); b }
+
+fn Council.lose(mut c: Council, now: u64) {
+    c.until = 0
+    c.asked = []
+    c.given = []; c.higher = []
+    c.news.push(if c.leaves { News.Left } else { .Lost })
+    c.start += 1
+    c.run = run_of(c.disk, c.start)
+    c.dirty = c.mute is .None
+    c.stopped = false
+    c.due = now
+}
+
+// Founding.
+
+fn Council.founder(c: Council, name: str) -> Option<u64> { for i in 0..c.rules.founders.len() { if c.rules.founders[i] == name { return .Some(i) } }; .None }
+fn Council.greet(mut c: Council, now: u64) {
+    c.greets = now + GREET
+    if c.page.number != 0 {
+        // Founders with new disks could found another cluster, if nobody told them about this one.
+        if c.chair is .Some(_) { for f in c.rules.founders.clone() { if c.page.named(f) is .None { c.send(f, .Page(c.page.clone())) } } }
+        return
+    }
+    if c.mute is .Some(_) { return }
+    let .Some(me) = c.founder(c.rules.me) else { return }
+    c.reports[me] = c.seen.clone()
+    let missing: Vec<str> = []
+    for i in 0..c.seen.len() { if c.seen[i] == 0 { missing.push(c.rules.founders[i].clone()) } }
+    if missing.len() > 0 && missing != c.missing { c.missing = missing.clone(); c.news.push(.WaitsFor(missing)) }
+    for f in c.rules.founders.clone() { if f != c.rules.me { c.send(f, .Hello(Hello { founders: c.rules.founders.clone(), slots: c.rules.slots, lease: c.rules.lease, disk: c.disk, seen: c.seen.clone() })) } }
+    c.found(now)
+}
+/// If every founder has seen exactly the same ones, each of them can begin by itself, and all begin alike.
+/// Nobody who has begun says this any more. So there cannot be a second cluster with another disk.
+fn Council.found(mut c: Council, now: u64) {
+    let .Some(me) = c.founder(c.rules.me) else { return }
+    // Those who know better have this long to say so.
+    if c.page.number != 0 || (c.seen.len() > 1 && now < c.born + 2 * GREET) { return }
+    for i in 0..c.seen.len() { if c.seen[i] == 0 || c.reports[i] != c.seen { return } }
+    let mark: u64 = c.rules.slots
+    for d in c.seen { mark = mixed(mark ^ d) }
+    let page = Page { number: 1, cluster: std.num.max(1, mark), lease: c.rules.lease, seats_given: c.seen.len() }
+    let seats: Vec<u64> = []
+    for i in 0..c.seen.len() { page.seats.push(Seat { number: i + 1, name: c.rules.founders[i].clone(), disk: c.seen[i] }); seats.push(i + 1) }
+    for _ in 0..c.rules.slots { page.slots.push(Slot {}) }
+    c.ballot = .Some(Ballot.found(me + 1, seats, page.encode(), mixed(c.disk ^ c.start)))
+    c.dirty = true
+    c.adopt(move page, 0)
+}
+fn Council.hear_hello(mut c: Council, from: str, h: Hello, now: u64) {
+    if c.page.number != 0 { c.send(from, .Page(c.page.clone())); return }
+    let .Some(i) = c.founder(from) else { return }
+    if c.founder(c.rules.me) is .None { return }
+    if h.founders != c.rules.founders || h.slots != c.rules.slots || h.lease != c.rules.lease { c.tell(.Differs(from.clone())); return }
+    let is_new = c.seen[i] != h.disk || c.reports[i] != h.seen
+    c.seen[i] = h.disk
+    c.reports[i] = h.seen.clone()
+    if is_new { c.greet(now) }
+}
+/// News that would be repeated all the time.
+fn Council.tell(mut c: Council, n: News) { if !c.news.contains(n) { c.news.push(n.clone()) } }
+
+// Letters.
+
+fn Council.send(mut c: Council, to: str, move what: Letter_What) {
+    if to == c.rules.me { c.own.push(move what); return }
+    c.mail.push((to.clone(), Letter { cluster: c.page.cluster, what: .Some(move what) }.encode()))
+}
+/// A letter from another node. Arbitrary bytes do no harm.
+pub fn Council.hear(mut c: Council, from: str, bytes: [u8], now: u64) {
+    let l: Option<Letter> = (try Letter.decode(bytes, proto.Options.standard())).ok()
+    let .Some(x) = move l else { return }
+    let is_ours = x.cluster == c.page.cluster && x.cluster != 0
+    match x.what {
+        .Some(.Hello(h)) => c.hear_hello(from, h, now),
+        .Some(.Ballot(b)) => if is_ours { c.hear_ballot(from, b.view_of()) },
+        .Some(.Asking(a)) => if is_ours || (x.cluster == 0 && c.page.number != 0) { c.hear_asking(from, a.clone()) } else if c.page.number != 0 { c.send(from, .Page(c.page.clone())) },
+        .Some(.Answer(a)) => if a.to != c.rules.me { if is_ours { c.send(a.to, .Answer(a.clone())) } } else { c.hear_answer(from, a, now) },
+        .Some(.Page(p)) => c.hear_page(from, p, now),
+        .None => {}
+    }
+}
+fn Council.hear_ballot(mut c: Council, from: str, b: [u8]) {
+    let one = c.take_ballot()
+    let .Some(x) = move one else { return }
+    let y = move x
+    // One name can stand for two numbers, if a node got a new disk.
+    for seat in c.page.seats_of(from) { match y.hear(seat, b) { .Nonsense => {}, .Fine => break, .Forgotten => { c.mute(.Forgotten); return } } }
+    c.ballot = .Some(move y)
+}
+fn Council.hear_page(mut c: Council, from: str, p: Page, now: u64) {
+    if !p.is_fine() || (p.cluster == c.page.cluster && p.number <= c.page.number) { return }
+    // Whoever still belongs to another cluster does not change over by itself.
+    if c.page.number != 0 && p.cluster != c.page.cluster && (c.ballot is .Some(_) || c.until != 0) { c.tell(.Stranger(from.clone())); return }
+    c.adopt(p.clone(), now)
+}
+
+/// Whether a question of this one comes too late, because it was on a page and is not any more.
+fn Council.is_past(c: Council, m: Member) -> bool { for (disk, start) in c.past { if disk == m.disk { return m.start <= start } }; false }
+fn Council.pass_by(mut c: Council, m: Member) {
+    let start = m.start
+    let rest: Vec<(u64, u64)> = []
+    for (d, s) in c.past { if d == m.disk { start = std.num.max(start, s) } else { rest.push((d, s)) } }
+    if rest.len() >= MOST_MEMBERS { let _ = try rest.remove(0) }
+    rest.push((m.disk, start))
+    c.past = move rest
+}
+
+/// A newer page holds.
+fn Council.adopt(mut c: Council, move p: Page, now: u64) {
+    if c.page.cluster == p.cluster {
+        for m in c.page.members { if p.member(m.run) is .None {
+            c.pass_by(m)
+            if m.name != c.rules.me { c.news.push(.Out { node: m.name.clone(), failed: !m.leaves }) }
+        } }
+    } else { c.past = [] }
+    for m in p.members { if m.name != c.rules.me && c.page.member(m.run) is .None { c.news.push(.In(m.name.clone())) } }
+    c.page = move p
+    if c.ballot is .None { c.dirty = true }
+    let given: Vec<Held> = []
+    for h in c.given { if h.slot < c.page.slots.len() && c.page.slots[h.slot].owner == c.run && c.page.slots[h.slot].term == h.term { given.push(h.clone()) } }
+    c.given = move given
+    let higher: Vec<Held> = []
+    for h in c.higher { if h.slot < c.page.slots.len() && c.page.slots[h.slot].owner == c.run && c.page.slots[h.slot].term <= h.term { higher.push(h.clone()) } }
+    c.higher = move higher
+    let is_in = c.page.member(c.run) is .Some(_)
+    if !is_in && c.until != 0 { c.lose(now) }
+    if is_in && c.until == 0 { c.due = now }
+    // A place among the voters, for a disk that has never voted under this number.
+    if c.mute is .None { for s in c.page.seats { if s.name == c.rules.me && s.disk == c.disk && c.seat() != s.number {
+        c.ballot = .Some(Ballot.added(s.number, mixed(c.disk ^ c.start)))
+        c.dirty = true
+        break
+    } } }
+    // It was replaced, and that is over. It may get a new number one day.
+    if c.seat() != 0 && c.page.name_of(c.seat()) is .None { c.ballot = .None; c.dirty = true }
+    if c.chair is .Some(_) { let ch: Option<Chair> = .None; std.mem.swap(mut c.chair, mut ch); if move ch is .Some(x) { let y = move x; y.know(c.page, now); c.chair = .Some(move y) } }
+}
+
+// Joining and leases, for every node.
+
+/// How long to wait before the next one is asked.
+fn Council.patience(c: Council) -> u64 { std.num.max(SOON, c.length() / 15) }
+fn Council.length(c: Council) -> u64 { (if c.page.number != 0 { c.page.lease } else { c.rules.lease }) * MS }
+/// False if there is nothing to ask for.
+fn Council.ask(mut c: Council, now: u64) -> bool {
+    if !c.stopped || (c.leaves && c.until == 0) || (c.page.number == 0 && c.mute is .None && c.founder(c.rules.me) is .Some(_)) { return false }
+    let to: Vec<str> = []
+    // Voters first. If they have all been replaced meanwhile, anybody else has a newer page.
+    for s in c.page.seats { to.push(s.name.clone()) }
+    for m in c.page.members { if !to.contains(m.name) && m.name != c.rules.me { to.push(m.name.clone()) } }
+    for f in c.rules.founders { if !to.contains(f) && f != c.rules.me { to.push(f.clone()) } }
+    if to.len() == 0 { return false }
+    // The last question was not answered, so somebody else is asked.
+    if c.asked.len() > 0 && c.leader.len() > 0 { c.leader = "" }
+    let whom = if c.leader.len() > 0 { c.leader.clone() } else { c.turn += 1; to[c.turn % (if c.turn % 3 == 0 || c.page.seats.len() == 0 { to.len() } else { c.page.seats.len() })].clone() }
+    c.count += 1
+    c.asked.push((c.count, now))
+    if c.asked.len() > 16 { let _ = try c.asked.remove(0) }
+    c.due = now + c.patience()
+    let can_vote = c.mute is .None && (c.rules.keeps || c.founder(c.rules.me) is .Some(_))
+    let who: Option<Member> = .Some(Member { name: c.rules.me.clone(), run: c.run, start: c.start, at: c.rules.at.clone(), disk: c.disk, can_vote, owns: c.rules.owns, leaves: c.leaves })
+    c.send(whom, .Asking(Asking { who, count: c.count, page: c.page.number, slots: c.rules.slots, given: c.given.clone(), higher: c.higher.clone() }))
+    true
+}
+fn Council.led_by(mut c: Council, name: str) {
+    if name.len() == 0 { return }
+    if name != c.leader { c.leader = name.clone() }
+    if name != c.known { c.known = name.clone(); c.news.push(.Leads(name.clone())) }
+}
+fn Council.hear_answer(mut c: Council, from: str, a: Answer, now: u64) {
+    if a.run != c.run { return }
+    if a.page is .Some(p) { c.hear_page(from, p, now) }
+    c.led_by(a.leader)
+    let since: Option<u64> = .None
+    let rest: Vec<(u64, u64)> = []
+    for (n, at) in c.asked { if n == a.count { since = .Some(at) } else if n > a.count { rest.push((n, at)) } }
+    let .Some(at) = since else { return }
+    c.asked = move rest
+    if a.verdict is .Holds && c.page.member(c.run) is .Some(_) {
+        // The lease counts from the question. Whoever leads counts from its answer, so it ends later there.
+        let end = at + c.length() / 3 * 2
+        if end <= now { return }
+        if c.until == 0 { c.news.push(.Joined); c.refused = .None }
+        c.until = std.num.max(c.until, end)
+        if c.given.len() == 0 && c.higher.len() == 0 && !c.leaves { c.due = std.num.max(now, at + c.length() / 3) }
+        return
+    }
+    // It may never have heard that it was in.
+    if a.verdict is .Over {
+        if c.until != 0 { c.lose(now) } else { c.start += 1; c.run = run_of(c.disk, c.start); c.asked = []; c.dirty = c.mute is .None; c.due = now }
+        return
+    }
+    let is_said = if c.refused is .Some(v) { v == a.verdict } else { false }
+    if (a.verdict is .NameTaken || a.verdict is .OtherSlots) && !is_said { c.refused = .Some(a.verdict); c.news.push(.Refused(a.verdict)) }
+}
+
+// Only for the one that leads.
+
+fn Council.hear_asking(mut c: Council, from: str, move a: Asking) {
+    let leads = if c.ballot is .Some(b) { b.leads() } else { false }
+    if leads {
+        let ch: Option<Chair> = .None
+        std.mem.swap(mut c.chair, mut ch)
+        if move ch is .Some(x) { let y = move x; y.wait(move a); c.chair = .Some(move y) }
+        return
+    }
+    // What is on the page holds, whoever says it. The asker may be the one whose vote is missing.
+    if a.page < c.page.number { if a.who is .Some(m) { c.send(if a.via.len() > 0 { a.via } else { m.name }, .Page(c.page.clone())) } }
+    if a.via.len() > 0 { return }
+    let to = if c.ballot is .Some(b) { if b.leader() is .Some(s) { c.page.name_of(s) ?? "" } else { "" } } else { "" }
+    if to.len() == 0 || to == c.rules.me || to == from { return }
+    a.via = c.rules.me.clone()
+    c.send(to, .Asking(move a))
+}
+fn Chair.wait(mut h: Chair, move a: Asking) {
+    let rest: Vec<Asking> = []
+    for x in h.waiting { if a.who is .Some(m) && x.who is .Some(n) && m.run == n.run { continue }; rest.push(x.clone()) }
+    h.waiting = move rest
+    if h.waiting.len() < MOST_MEMBERS * 2 { h.waiting.push(move a) }
+}
+/// Everybody new gets a whole lease, and those that are gone need none.
+fn Chair.know(mut h: Chair, p: Page, now: u64) {
+    let leases: Vec<(u64, u64)> = []
+    for m in p.members { leases.push((m.run, h.lease_of(m.run) ?? now + p.lease * MS)) }
+    h.leases = move leases
+    h.again = now
+}
+fn Chair.lease_of(h: Chair, run: u64) -> Option<u64> { for (r, end) in h.leases { if r == run { return .Some(end) } }; .None }
+fn Chair.extend(mut h: Chair, run: u64, end: u64) { for i in 0..h.leases.len() { if h.leases[i].0 == run { h.leases[i] = (run, std.num.max(end, h.leases[i].1)) } } }
+
+/// Whether somebody new can have this name. A later start with the same notebook proves that the one before is
+/// over. Otherwise only the end of its lease does.
+fn Chair.is_free(h: Chair, p: Page, m: Member, now: u64) -> bool { if p.named(m.name) is .Some(x) { (x.disk == m.disk && x.start < m.start) || (h.lease_of(x.run) ?? 0) <= now } else { true } }
+
+/// A majority has confirmed this one after the question was asked, so its answers hold.
+fn Council.answer(mut c: Council, mut h: Chair, a: Asking, now: u64) {
+    let .Some(m) = a.who else { return }
+    let verdict: Verdict = .Wait
+    if a.slots != c.page.slots.len() { verdict = .OtherSlots } else if c.page.member(m.run) is .Some(_) {
+        // What has ended stays ended, because its slots may be on their way to somebody else already.
+        if (h.lease_of(m.run) ?? 0) <= now { return }
+        verdict = .Holds
+        h.extend(m.run, now + c.length())
+        h.wishes.push(a.clone())
+    } else if c.is_past(m) { verdict = .Over } else if !m.leaves {
+        if h.is_free(c.page, m, now) { h.wishes.push(a.clone()) } else { verdict = .NameTaken }
+    }
+    let page: Option<Page> = if a.page < c.page.number { .Some(c.page.clone()) } else { .None }
+    let say = Letter_What.Answer(Answer { to: m.name.clone(), run: m.run, count: a.count, verdict, leader: c.rules.me.clone(), page })
+    c.send(if a.via.len() > 0 { a.via } else { m.name }, move say)
+}
+
+/// The page that should hold now, and whether a voter has to be replaced for it.
+fn Council.draft(c: Council, h: Chair, now: u64, can_replace: bool) -> (Page, Option<(u64, u64)>) {
+    let p = c.page.clone()
+    for a in h.wishes { if a.who is .Some(m) {
+        let known = false
+        for i in 0..p.members.len() { if p.members[i].run == m.run { p.members[i] = m.clone(); known = true } }
+        // The page may have changed since it asked, and a question of an earlier start can be late.
+        // Whoever has left does not come back because it had asked twice.
+        if !known && (m.leaves || c.is_past(m) || !h.is_free(p, m, now)) { continue }
+        if !known {
+            let rest: Vec<Member> = []
+            for x in p.members { if x.name != m.name { rest.push(x.clone()) } }
+            if rest.len() < MOST_MEMBERS { rest.push(m.clone()) }
+            p.members = move rest
+        }
+        for x in a.given { if x.slot < p.slots.len() && p.slots[x.slot].owner == m.run && p.slots[x.slot].term == x.term { p.slots[x.slot] = Slot { term: x.term, owner: 0, next: p.slots[x.slot].next } } }
+        for x in a.higher { if x.slot < p.slots.len() && p.slots[x.slot].owner == m.run && p.slots[x.slot].term <= x.term { p.slots[x.slot].term = x.term + 1 } }
+    } }
+    let swap: Option<(u64, Member)> = if can_replace { h.vacant(p, now) } else { .None }
+    let rest: Vec<Member> = []
+    for m in p.members {
+        if (h.lease_of(m.run) ?? std.u64.MAX) <= now { continue }
+        // Whoever leaves stays until it has nothing any more. It also waits for the one that votes instead.
+        // And all have to know that it leaves, so that nobody takes it for a failure.
+        if m.leaves && (c.page.member(m.run) is .Some(x) && x.leaves) && p.owned(m.run) == 0 && swap is .None && can_replace { continue }
+        rest.push(m.clone())
+    }
+    p.members = move rest
+    for i in 0..p.slots.len() {
+        let s = p.slots[i].clone()
+        if s.owner != 0 && p.member(s.owner) is .None { p.slots[i] = Slot { term: s.term, owner: 0, next: s.next } }
+    }
+    p.spread()
+    // Only after this, because somebody could just have gone.
+    let change: Option<(u64, u64)> = .None
+    if can_replace { if h.vacant(p, now) is .Some((old, m)) {
+        p.seats_given += 1
+        change = .Some((old, p.seats_given))
+        for i in 0..p.seats.len() { if p.seats[i].number == old { p.before = [p.seats[i].clone()]; p.seats[i] = Seat { number: p.seats_given, name: m.name.clone(), disk: m.disk } } }
+    } }
+    (p, change)
+}
+/// A place among the voters whose owner is away, and somebody who can take it. If that is the same node with
+/// a new disk, then the old one is gone for sure. Otherwise a new leader waits, because it does not know yet
+/// who is only late.
+fn Chair.vacant(h: Chair, p: Page, now: u64) -> Option<(u64, Member)> { match h.vacant_for(p, now, true) { .Some(x) => .Some(x), .None => if now < h.since + p.lease * MS { .None } else { h.vacant_for(p, now, false) } } }
+fn Chair.vacant_for(h: Chair, p: Page, now: u64, same: bool) -> Option<(u64, Member)> {
+    for s in p.seats {
+        let is_there = false
+        for m in p.members { if m.name == s.name && m.disk == s.disk && m.can_vote && !m.leaves { is_there = true } }
+        if is_there { continue }
+        for m in p.members {
+            let votes = false
+            for x in p.seats { if x.name == m.name && x.disk == m.disk { votes = true } }
+            // Only somebody who was heard of lately, because from then on the cluster depends on it.
+            let is_well = (h.lease_of(m.run) ?? std.u64.MAX) > now + p.lease * MS / 2
+            if m.can_vote && !m.leaves && !votes && is_well && (!same || m.name == s.name) { return .Some((s.number, m.clone())) }
+        }
+    }
+    .None
+}
+
+/// Does what follows from everything that has happened, and says what is left to do.
+pub fn Council.work(mut c: Council, now: u64) -> Work {
+    for _ in 0..100u64 { if !c.turn_once(now) { break } }
+    let note: Option<Vec<u8>> = if c.dirty && c.mute is .None { .Some(Note { disk: c.disk, starts: c.start, ballot: if c.ballot is .Some(b) { b.write() } else { [] }, page: if c.page.number != 0 && (c.ballot is .None || c.is_ahead()) { .Some(c.page.clone()) } else { .None } }.encode()) } else { .None }
+    c.dirty = false
+    Work { note, letters: std.mem.take(mut c.mail), news: std.mem.take(mut c.news) }
+}
+/// False if there is nothing more to do.
+fn Council.turn_once(mut c: Council, now: u64) -> bool {
+    let busy = false
+    let one = c.take_ballot()
+    if move one is .Some(x) {
+        let b = move x
+        let term = b.term()
+        let ch: Option<Chair> = .None
+        std.mem.swap(mut c.chair, mut ch)
+        let chair: Option<Chair> = if !b.leads() { .None } else if ch is .Some(h) && h.term == term { ch } else {
+            let h = Chair { term, since: now }
+            h.know(c.page, now)
+            .Some(h)
+        }
+        if move chair is .Some(y) {
+            let h = move y
+            if h.proposed is .Some(at) && b.applied() >= at { h.proposed = .None }
+            // The library forgets the question if the voters change meanwhile.
+            if h.round is .Some((_, all)) && now >= h.again { for a in all { h.waiting.push(a.clone()) }; h.round = .None }
+            if h.round is .None && (h.waiting.len() > 0 || !h.sure) { if b.ask() is .Some(n) { h.round = .Some((n, std.mem.take(mut h.waiting))); h.again = now + 8 * SOON; busy = true } }
+            if h.sure && h.proposed is .None {
+                let (p, change) = c.draft(h, now, !b.is_between())
+                if p != c.page {
+                    p.number = c.page.number + 1
+                    h.proposed = match change { .Some((old, new)) => b.replace(old, new, p.encode()), .None => b.propose(p.encode()) }
+                    if h.proposed is .Some(_) { h.wishes = []; busy = true }
+                } else { h.wishes = [] }
+            }
+            // Somebody who has left should not go on leading. Two of them must not send it to and fro.
+            if c.leaves && c.until == 0 && now >= c.handed { c.handed = now + 1000 * MS; b.hand_over() }
+            c.chair = .Some(move h)
+        }
+        let out = b.work()
+        let lead = if b.leader() is .Some(s) { c.page.name_of(s) ?? "" } else { "" }
+        let page = if out.turned { b.page() } else { [] }
+        let leads = b.leads()
+        c.ballot = .Some(move b)
+        if out.dirty { c.dirty = true; busy = true }
+        if out.turned {
+            busy = true
+            let p = read_page(page.view_of())
+            if p.number > c.page.number || p.cluster != c.page.cluster { if p.number > 0 { c.adopt(move p, now) } }
+            // The others do not take part in the voting, so somebody has to tell them.
+            if leads { for m in c.page.members.clone() { if m.name != c.rules.me { c.send(m.name, .Page(c.page.clone())) } } }
+        }
+        for (seat, body) in out.letters { if c.page.name_of(seat) is .Some(name) { c.send(name, .Ballot(body.clone())) } }
+        if out.leads is .Some(n) { c.confirmed(n, now); busy = true }
+        c.led_by(lead)
+    }
+    // Only when the voting has settled, because then it is known who leads.
+    if !busy && c.own.len() > 0 {
+        busy = true
+        for l in std.mem.take(mut c.own) { match l { .Asking(a) => c.hear_asking(c.rules.me.clone(), a.clone()), .Answer(a) => c.hear_answer(c.rules.me.clone(), a, now), _ => {} } }
+    }
+    // The page says that it belongs to it now, or it has something new to say.
+    if !busy && c.page.number != 0 && now >= c.due { busy = c.ask(now) }
+    busy
+}
+fn Council.confirmed(mut c: Council, n: u64, now: u64) {
+    let ch: Option<Chair> = .None
+    std.mem.swap(mut c.chair, mut ch)
+    if move ch is .Some(x) {
+        let h = move x
+        let asked: Option<(u64, Vec<Asking>)> = .None
+        std.mem.swap(mut h.round, mut asked)
+        if move asked is .Some((k, all)) {
+            if k <= n { h.sure = true; for a in all { c.answer(mut h, a, now) } } else { h.round = .Some((k, move all)) }
+        }
+        c.chair = .Some(move h)
+    }
+}

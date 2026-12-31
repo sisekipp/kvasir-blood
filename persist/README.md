@@ -147,6 +147,7 @@ occupies one worker while it writes, so have at least two.
 | `kvasir.persist.files.Files("dir")` | `persist_files` | One program on one machine. The fastest one, with nothing to install. |
 | `kvasir.persist.sqlite.Sqlite("file.db")` | `persist_sqlite` | The same, if you want to look into the data. It is an ordinary SQLite database in one file. |
 | `kvasir.persist.postgres.Postgres("postgres://…")` | `persist_postgres` | If you have a PostgreSQL server that is taken care of and backed up already. |
+| `kvasir.persist.postgres.Shared("postgres://…")` | `persist_postgres` | [Several programs](#several-programs-in-one-store) that store in the same database at the same time. |
 | `kvasir.persist.Memory` | `persist` | Tests. At the end everything is gone. |
 
 All of them keep the same promises and pass the same tests. Some things differ:
@@ -158,12 +159,35 @@ All of them keep the same promises and pass the same tests. Some things differ:
   records. The log beside the database grows to about 4 MB.
 - **PostgreSQL.** The table is `kvasir_record`, in the first schema of the search path. Each program needs a schema of its own. A
   server that does not answer for 30 seconds counts as a failure.
+  Your `main` provides the encryption as well: `provide { crypto.Unaudited, tls.Unaudited }`, with `crypto` and `tls` from Blood.
 
 > [!WARNING]
 > Blood calls its [encryption](https://github.com/anomalyco/blood/blob/HEAD/pkg/README.md) unaudited and not ready for production.
 > Use PostgreSQL on the same machine or in a network that you trust.
 
-Only one program can use a store at a time. A second one gets `Locked`.
+Only one program can use a store at a time. A second one gets `Locked`. The exception is `Shared`.
+
+### Several programs in one store
+
+With `kvasir.persist.postgres.Shared` in every program, all of them store in the same database. Two programs must never believe that
+they own the same actor, not even one that was frozen for a minute and has not heard that it was replaced. So each actor belongs to a group,
+and each group has a **term**, a number that grows whenever somebody else takes over. Both are in its `Title`, the last argument:
+
+```rust
+        "account" => .Some(.Account(Account { saved: kvasir.persist.Saved.new(STORE, name, crew.journal.narrow(), Book { seen: kvasir.delivery.Inbox.new() }, kvasir.persist.Saving {}, .Some(who.title.clone())), desk: kvasir.delivery.Desk.new() }))
+```
+
+- The journal claims the group before it reads. From then on the database refuses everything from an older term, whatever clocks say.
+- Whoever was replaced fails with `Lost`, which has the newer term. Do not start this actor again there. Other groups are not touched.
+- `NoTitle` means that an actor without a title wanted to use a shared store.
+- There is no log and so no view in a shared store, because each program would only write down its own events. The journal says `Shared`
+  if you ask for one.
+- `Postgres` and `Shared` exclude each other for the same schema. The data is the same, so you can change from one to the other.
+
+You rarely write a title yourself. [`kvasir.cluster`](../cluster/README.md) decides which program owns what, and hands out the titles.
+
+Each batch asks the database whether the terms still hold. 100 actors that wait for each event store about 60,000 events per second
+instead of 100,000.
 
 ## Failures
 
@@ -192,6 +216,8 @@ Use a delay, as in the example. If the disk is full, trying again at once does n
 | `Store(Damaged)` | Bytes have changed. Get your backup | No |
 | `Store(Foreign)` | This is not a store, or one of a later version | No |
 | `NoAnswer`, `NoJournal` | The journal is stuck or gone | If the journal comes back |
+| `Lost` | Another program has taken over the group of this actor | No, it lives there now |
+| `NoTitle`, `Store(Shared)` | See [several programs](#several-programs-in-one-store) | No |
 | `Taken` | A second actor has recovered under this name | It would take the name back |
 | `Unreadable`, `Gap` | A record does not fit your types, or one is missing | No |
 | `Store(Incomplete)`, `NoLog`, `Missing` | See [the log](#what-a-log-costs-and-how-long-it-lasts) | No |
@@ -394,9 +420,12 @@ With `std.sim.SimDisk` the whole program runs on a disk that loses its power:
 
 ## A store of your own
 
-Write a `layer` for `kvasir.persist.Store`, the way [`Memory`](shelf.blood) does. It has three functions: `append` stores a batch, all of it or
+Write a `layer` for `kvasir.persist.Store`, the way [`Memory`](shelf.blood) does. It has four functions: `append` stores a batch, all of it or
 nothing, and returns when it is safe. `read` returns records in their order. `reopen` opens the store, or opens it again after a
-failure. [`store.blood`](store.blood) says exactly what each one promises.
+failure. `shares` says whether several programs can have it open. [`store.blood`](store.blood) says exactly what each one promises.
+
+A batch can also claim a term or rely on one. `groups_in(changes)` lists the records that your store has to look up for that, and
+`claims(changes, latest)` turns the batch into ordinary changes, or says that it has to fail with `Outdated`.
 
 Then check it. `check_store` plays random courses and answers with what is wrong, or with `None`:
 

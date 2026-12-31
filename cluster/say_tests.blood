@@ -1,0 +1,17 @@
+namespace kvasir.cluster
+/// `Parcel` is written by hand, so its bytes have to be those of the Protobuf package.
+test "a parcel for another node has the same bytes as Protobuf makes" {
+    verify.property(.{ name: "parcels", trials: 1000 }) { mut t =>
+        // Every length of a varint, and zero, which is left out.
+        let term = t.pick_any() >> t.pick(64)
+        let within = if t.pick(4) == 0 { 0 } else { t.pick_any() >> t.pick(64) }
+        let to = t.utf8(300)
+        let body = t.bytes(300)
+        let p = Parcel { to, body, term, within }
+        let out = std.bytes.Bytes.new()
+        kvasir.remote.Wire.write(p, mut out)
+        let b = out.into_vec()
+        let r: Option<Parcel> = kvasir.remote.Wire.read(b.view_of())
+        b == p.encode() && r == .Some(p)
+    }
+}

@@ -69,7 +69,7 @@ priv fn run_all<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Por
 
 /// Starts the workers from `me` on, calls `beside` in the caller's thread and waits for all of them.
 ///
-/// This is a recursion with one scope for each worker, because Blood 0.0.26 refuses to call a
+/// This is a recursion with one scope for each worker, because Blood 0.0.28 refuses to call a
 /// closure after a loop that forks.
 priv fn crew<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable>(
     sys: System<A, M, F>, me: u64,

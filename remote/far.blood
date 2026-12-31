@@ -6,7 +6,7 @@ pub struct Peer<M> { priv link: kvasir.actor.Ref<Word<M>>, priv lanes: Vec<kvasi
 
 /// An actor of another program that takes messages of type `P` and answers with an `R`.
 @derive(Eq, Hash, Show)
-pub struct Far<P, R, M> { priv lane: kvasir.actor.Ref<Word<M>>, priv name: str, priv longest: u64, priv marks: Option<Mail<P, R>> }
+pub struct Far<P, R, M> { priv lane: kvasir.actor.Ref<Word<M>>, priv name: str, priv longest: u64, priv marks: Option<Box<Mail<P, R>>> }
 
 /// A message that was not accepted, returned to its sender.
 @derive(Eq, Hash, Show)
@@ -65,6 +65,9 @@ fn line_new<M>(setup: Setup, road: Road<M>, calls: bool, lane: u64) -> Line<M> {
     Line<M> { road: road.clone(), calls, label: "$a\n$b\n$lane", key: setup.key.clone() }
 }
 
+/// For tests: there is no link, and whatever is sent goes to this actor. It can read it with `Word.posted`.
+pub fn Peer.beside<M>(to: kvasir.actor.Ref<Word<M>>) -> Peer<M> { Peer<M> { link: to, lanes: [to, to], longest: 100_000, largest: 1_000_000 } }
+
 /// The actor that the other program offers under this name.
 pub fn Peer.far<P, R, M>(p: Peer<M>, name: str) -> Far<P, R, M> {
     // Everything for one name takes the same way, so that it stays in order.
@@ -79,6 +82,9 @@ fn mixed(h: u64) -> u64 {
 /// The same, for messages that can be large. They have a connection of their own, so that they do not
 /// hold up others. There is no order between the two ways.
 pub fn Peer.far_large<P, R, M>(p: Peer<M>, name: str) -> Far<P, R, M> { Far<P, R, M> { lane: p.lanes[p.lanes.len() - 1], name: name.clone(), longest: p.largest, marks: .None } }
+
+/// The actor that keeps this link, to compare with `Event.ChildEnded`.
+pub fn Peer.id<M>(p: Peer<M>) -> kvasir.actor.Id { p.link.id() }
 
 /// Offers one more actor, or another one under the same name.
 pub fn Peer.offer<A: ?Discard + std.Portable + std.Storable, M: std.Portable + std.Storable + Carries, F: std.Portable + std.Storable>(p: Peer<M>, c: kvasir.actor.Context<A, M, F>, o: Offer<M>) -> bool {
@@ -115,11 +121,25 @@ pub fn Far.ask<A: ?Discard + std.Portable + std.Storable, M: std.Portable + std.
     Wire.write(msg, mut b)
     if b.len() > f.longest { return .Err(.TooLong { msg: move msg }) }
     let body = b.into_vec()
-    match move c.ask(f.lane, within, { move reply: kvasir.actor.Reply<Word<M>> => Word<M> { what: .Post { name: f.name.clone(), body: std.mem.take(mut body), asks: .Some(Asks<M> { reply: move reply, within: nanos(within) }) } } }) {
+    match move c.ask(f.lane, within, { move reply: kvasir.actor.Reply<Raw> => Word<M> { what: .Post { name: f.name.clone(), body: std.mem.take(mut body), asks: .Some(Asks { reply: move reply, within: nanos(within) }) } } }) {
         .Ok(id) => .Ok(id)
         .Err(.Full { .. }) => .Err(.Full { msg: move msg })
         .Err(.Stopped { .. }) => .Err(.Stopped { msg: move msg })
         .Err(.Busy { .. }) => .Err(.Busy { msg: move msg })
+    }
+}
+
+/// Passes on a question of somebody else, who gets the answer directly.
+pub fn Far.pass<A: ?Discard + std.Portable + std.Storable, M: std.Portable + std.Storable + Carries, F: std.Portable + std.Storable, P: Wire + std.Storable, R>(
+    f: Far<P, R, M>, c: kvasir.actor.Context<A, M, F>, within: std.time.Duration, reply: kvasir.actor.Reply<Raw>, move msg: P,
+) -> Result<(), Refused<P>> {
+    let b = std.bytes.Bytes.new()
+    Wire.write(msg, mut b)
+    if b.len() > f.longest { return .Err(.TooLong { msg: move msg }) }
+    match move c.tell(f.lane, Word<M> { what: .Post { name: f.name.clone(), body: b.into_vec(), asks: .Some(Asks { reply: reply.clone(), within: nanos(within) }) } }) {
+        .Ok(_) => .Ok(())
+        .Err(.Full { .. }) => .Err(.Full { msg: move msg })
+        .Err(.Stopped { .. }) => .Err(.Stopped { msg: move msg })
     }
 }
 
@@ -139,6 +159,8 @@ pub fn Far.unwatch<A: ?Discard + std.Portable + std.Storable, M: std.Portable + 
 
 /// For an actor of this program that asks one that is offered.
 pub fn Answer.here<R>(reply: kvasir.actor.Reply<R>) -> Answer<R> { Answer<R> { to: .Here(reply.clone()) } }
+/// The same for a question that may be passed on to another program, so its answer is written down.
+pub fn Answer.raw<R>(reply: kvasir.actor.Reply<Raw>) -> Answer<R> { Answer<R> { to: .There(reply.clone()) } }
 /// Answers. False if nobody waits for it any more.
 pub fn Answer.give<A: ?Discard + std.Portable + std.Storable, M: std.Portable + std.Storable + Carries, F: std.Portable + std.Storable, R: Wire + std.Portable + std.Storable + kvasir.actor.Protocol<M>>(
     a: Answer<R>, c: kvasir.actor.Context<A, M, F>, move r: R,

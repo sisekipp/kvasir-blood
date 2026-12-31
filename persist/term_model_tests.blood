@@ -1,0 +1,151 @@
+/// Two programs that share a store, as a model, and whether two real journals do the same along every edge.
+/// It says who may still store after somebody else has taken over, and at which moment that is decided.
+namespace kvasir.persist
+
+const TERMS: u8 = 4
+const PAYS: u8 = 3
+/// The actor on one node: the term of its title, or 0 if there is none, and what it believes to have.
+@derive(Copy, Eq, Hash, Show) struct Seat { term: u8 = 0, sum: u8 = 0 }
+@derive(Copy, Eq, Hash, Show) struct Rivals {
+    /// The latest term that was claimed, and what is stored in this group and in the other one.
+    latest: u8 = 0, stored: u8 = 0, other: u8 = 0,
+    seats: [Seat; 2],
+    /// How much somebody was told to be safe.
+    told: u8 = 0,
+}
+@derive(Copy, Eq, Hash, Show) enum Bout {
+    /// An actor starts on this node with this term.
+    Open(u8, u8),
+    /// The one on this node stores an event, alone or in one batch with an actor of another group.
+    Pay(u8), Both,
+    /// One stores while another one takes over with this term on the other node. The store hears first of
+    /// the event, or of the claim.
+    Race { pays: u8, term: u8, early: bool },
+}
+/// The mistakes that are planted into the model.
+@derive(Copy, Eq) enum TermSin { None, NobodyChecks, OldMayClaim, AllAreRefused }
+@derive(Copy) struct TermRules { sin: TermSin = TermSin.None, unchecked: bool = false }
+fn Rivals.with(r: Rivals, k: u8, s: Seat) -> Rivals { let x = r; x.seats[k.to_u64()] = s; x }
+fn Rivals.seat(r: Rivals, k: u8) -> Seat { r.seats[k.to_u64()] }
+fn bout_opened(m: TermRules, r: Rivals, k: u8, term: u8) -> Rivals {
+    if term < r.latest && m.sin != .OldMayClaim { return r }
+    Rivals { latest: std.num.max(r.latest, term), ..r.with(k, Seat { term, sum: r.stored }) }
+}
+fn bout_paid(m: TermRules, r: Rivals, k: u8) -> Rivals {
+    let s = r.seat(k)
+    // Whoever has an older term is told so, and ends.
+    if s.term != r.latest && m.sin != .NobodyChecks { return r.with(k, Seat {}) }
+    Rivals { stored: r.stored + 1, told: r.told + 1, ..r.with(k, Seat { sum: s.sum + 1, ..s }) }
+}
+impl verify.Named<Bout> for TermRules { fn action_name(_m: Self, a: Bout) -> str { "$a" } }
+impl verify.Model<Rivals, Bout> for TermRules {
+    fn init(_m: Self, mut out: Vec<Rivals>) { out.push(Rivals { seats: [Seat {}, Seat {}] }) }
+    fn actions(m: Self, r: Rivals, mut out: Vec<Bout>) {
+        for k: u8 in 0..2 {
+            for t: u8 in 1..TERMS + 1 {
+                for a in [Bout.Open(k, t), .Race { pays: k, term: t, early: true }, .Race { pays: k, term: t, early: false }] { if verify.Model.step(m, r, a) is .Some(_) { out.push(a) } }
+            }
+            if verify.Model.step(m, r, Bout.Pay(k)) is .Some(_) { out.push(.Pay(k)) }
+        }
+        if verify.Model.step(m, r, Bout.Both) is .Some(_) { out.push(.Both) }
+    }
+    fn step(m: Self, r: Rivals, a: Bout) -> Option<Rivals> {
+        match a {
+            // The cluster never gives the same term to two.
+            .Open(k, t) => if r.seat(k).term != 0 || r.seat(1 - k).term == t { .None } else { .Some(bout_opened(m, r, k, t)) }
+            .Pay(k) => if r.seat(k).term == 0 || r.stored == PAYS { .None } else { .Some(bout_paid(m, r, k)) }
+            .Both => {
+                if r.seat(0).term == 0 || r.stored == PAYS || r.other == PAYS { return .None }
+                let x = bout_paid(m, r, 0)
+                .Some(if m.sin == .AllAreRefused && x.stored == r.stored { x } else { Rivals { other: r.other + 1, ..x } })
+            }
+            .Race { pays, term, early } => {
+                if r.seat(pays).term == 0 || r.seat(1 - pays).term != 0 || r.stored == PAYS || term <= r.latest { return .None }
+                .Some(if early { bout_opened(m, bout_paid(m, r, pays), 1 - pays, term) } else { bout_paid(m, bout_opened(m, r, 1 - pays, term), pays) })
+            }
+        }
+    }
+    fn check(m: Self, r: Rivals, mut broken: Vec<verify.FailureId>) {
+        // To compare a mistake with the code.
+        if m.unchecked { return }
+        // Whoever has the latest term knows everything, and at most one has it.
+        for s in r.seats { if s.term != 0 && s.term == r.latest && s.sum != r.stored { broken.push(verify.FailureId.invariant("terms", .Custom("behind"))) } }
+        for s in r.seats { if s.term > r.latest { broken.push(verify.FailureId.invariant("terms", .Custom("unclaimed"))) } }
+        if r.told > r.stored { broken.push(verify.FailureId.invariant("terms", .Custom("lost"))) }
+    }
+}
+fn term_spec(m: TermRules) -> verify.Spec<TermRules, Rivals, Bout, verify.Exact<TermRules, Rivals>> { verify.spec<TermRules, Rivals, Bout>(m) }
+
+struct Duel { t: view Twins, books: [kvasir.actor.Ref<Bm>; 2], who: [Option<kvasir.actor.Ref<Bm>>; 2], terms: [u8; 2], other: kvasir.actor.Ref<Bm>, told: u8 = 0 }
+fn Duel.begin(o: Duel, k: u64, term: u8) -> kvasir.actor.Ref<Bm> { o.t.r.start(Bank.Acct(Acct { saved: Saved.new(KEY, "a", o.books[k].narrow(), Purse { cents: 0 }, .{ whole_after: 4 }, title("g", term.to_u64())) })) }
+fn Duel.run(o: Duel, who: kvasir.actor.Ref<Bm>) { while o.t.r.turn(who.id()) {} }
+fn Duel.settle(mut o: Duel) {
+    o.t.r.settle()
+    while move o.t.r.next() is .Some(e) { if move e is .Answered { msg: .Is(_), .. } { o.told += 1 } }
+    for i in 0..2u64 { if o.who[i] is .Some(w) { if !o.t.lives(w) { o.who[i] = .None; o.terms[i] = 0 } } }
+}
+impl verify.Sut<Rivals, Bout> for Duel {
+    fn reset(mut o: Self) {
+        let p = o.t.r.picture()
+        for id in p.ids() { let _ = o.t.r.me().stop(id) }
+        // The questions to those that have ended would stay open, and there can only be so many.
+        o.t.r.advance(std.time.seconds(200))
+        o.settle()
+        std.hot.with_box_mut<Shelf, ()>(o.t.at) { mut s => s = Shelf.new() }
+        for i in 0..2u64 { o.books[i] = o.t.r.start(Bank.Book(Journal.new())); o.who[i] = .None; o.terms[i] = 0 }
+        o.other = o.t.r.start(Bank.Acct(Acct { saved: Saved.new(KEY, "b", o.books[0].narrow(), Purse { cents: 0 }, .{ whole_after: 4 }, title("h", 1)) }))
+        o.settle()
+        o.told = 0
+    }
+    fn apply(mut o: Self, a: Bout) fails { verify.Refused } {
+        match a {
+            .Open(k, t) => { let i = k.to_u64(); o.who[i] = .Some(o.begin(i, t)); o.terms[i] = t }
+            .Pay(k) => { let .Some(w) = o.who[k.to_u64()] else { fail verify.Refused {} }; let _ = o.t.pay(w) }
+            .Both => {
+                let .Some(w) = o.who[0] else { fail verify.Refused {} }
+                let before = o.told
+                let _ = o.t.pay(w); let _ = o.t.pay(o.other)
+                o.settle()
+                // The other one is told as well, but that is not counted.
+                if o.told > before { o.told -= 1 }
+            }
+            .Race { pays, term, early } => {
+                let (i, j) = (pays.to_u64(), 1 - pays.to_u64())
+                let .Some(w) = o.who[i] else { fail verify.Refused {} }
+                let _ = o.t.pay(w)
+                o.run(w)
+                let next = o.begin(j, term)
+                o.run(next)
+                o.who[j] = .Some(next)
+                o.terms[j] = term
+                o.run(if early { o.books[i] } else { o.books[j] })
+            }
+        }
+        o.settle()
+    }
+    fn observe(o: Self) -> Rivals {
+        let r = Rivals { stored: o.t.has("a").to_u8(), other: o.t.has("b").to_u8(), told: o.told, seats: [Seat {}, Seat {}] }
+        for x in (std.hot.with_box_mut<Shelf, Vec<Record>>(o.t.at) { mut s => s.read(term_name("g"), 0, 9) }) { r.latest = x.number.to_u8() }
+        let p = o.t.r.picture()
+        for i in 0..2u64 { if o.who[i] is .Some(w) { if p.of(w.id()) is .Some(s) { if s.state is .Some(.Acct(a)) { r.seats[i] = Seat { term: o.terms[i], sum: a.saved.state().cents.to_u8() } } } } }
+        r
+    }
+}
+fn duel(m: TermRules) -> verify.Proof<Bout> needs { std.test.Asserts } {
+    let sp = term_spec(m)
+    let space = sp.try_explore(.{ name: "terms", max_states: .Some(100_000) }).space
+    let t = twins()
+    let nobody = t.books[0]
+    let o = Duel { t, books: [nobody, nobody], who: [.None, .None], terms: [0, 0], other: nobody }
+    let p = sp.try_conform(space, mut o, .{ name: "terms" })
+    twins_close(move t)
+    p
+}
+test "term model: every course is right" { let s = term_spec(TermRules {}).explore(.{ name: "terms", max_states: .Some(100_000) }); assert s.states_len() > 200 }
+test "term model: a planted mistake" { verify.assert_all_break([verify.breaks("nobody checks", term_spec(TermRules { sin: .NobodyChecks }).try_explore(.{ name: "terms", max_states: .Some(100_000) }).verdict, .{})]) }
+@timeout(ms: 90000) test "term model: two real journals follow it" { let p = duel(TermRules {}); if p is .Violated { detail, witness: .Edge { steps, .. }, .. } { std.test.fail_msg("$detail after $steps") } else if p is .Violated { detail, .. } { std.test.fail_msg(detail) } }
+@timeout(ms: 90000) test "term model: a model that differs from the code is noticed" {
+    let all: Vec<verify.BreakVerdict> = []
+    for (name, sin) in [("nobody checks", TermSin.NobodyChecks), ("an old one may claim", .OldMayClaim), ("the whole batch is refused", .AllAreRefused)] { all.push(verify.breaks(name, duel(TermRules { sin, unchecked: true }), .{})) }
+    verify.assert_all_break(all)
+}

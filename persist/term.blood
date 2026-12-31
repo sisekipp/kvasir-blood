@@ -1,0 +1,58 @@
+namespace kvasir.persist
+
+/// Whose turn it is to store for a **group** of actors, if several programs use one store. Each new
+/// owner has a greater term than the one before. The store refuses everybody else, whatever the
+/// clocks say. `kvasir.cluster` gives titles out, and `Saved` and the journal do the rest.
+@derive(Eq, Hash, Show)
+pub struct Title {
+    pub group: str,
+    /// Not 0.
+    pub term: u64,
+}
+
+/// The name under which the term of a group is stored. The number of its only record is the term.
+/// No actor can have such a name, see `is_name`.
+pub fn term_name(group: str) -> str { "\u{1}term $group" }
+
+/// For a store of your own: the names whose first record it has to look up before a batch, because
+/// there is a `Claim` or an `Under` in it. In the same order they go to `claims`.
+pub fn groups_in(changes: [Change]) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: std.Map<str, u64> = std.Map.new()
+    for c in changes {
+        if c is .Claim { group, .. } | .Under { group, .. } {
+            let n = term_name(group)
+            if seen.lookup_str(n) is .None { let _ = seen.insert(n.clone(), out.len()); out.push(move n) }
+        }
+    }
+    out
+}
+
+/// For a store of your own: what a batch means for the terms. `latest` has the numbers that belong
+/// to `groups_in`, and 0 if there is no record. The answer has the ordinary changes that take the
+/// place of every `Claim`. `None` means that the batch has to fail with `Outdated`, and nothing of it
+/// may be stored.
+///
+/// Nobody else may change these records before the batch is stored.
+pub fn claims(changes: [Change], latest: Vec<u64>) -> Option<Vec<Change>> {
+    let out: Vec<Change> = []
+    let now: std.Map<str, u64> = std.Map.new()
+    let names = groups_in(changes)
+    for i in 0..names.len() { let _ = now.insert(names[i].clone(), latest[i]) }
+    for c in changes {
+        match c {
+            .Claim { group, term } => {
+                let name = term_name(group)
+                let old = now.lookup_str(name) ?? 0
+                if old > term { return .None }
+                if old == term { continue }
+                if old > 0 { out.push(.Drop { name: name.clone(), first: old, last: old }) }
+                out.push(.Put { name: name.clone(), record: Record { number: term, whole: true, body: "{}" } })
+                let _ = now.replace(move name, term)
+            }
+            .Under { group, term } => { if now.lookup_str(term_name(group)) != .Some(term) { return .None } }
+            .Put { .. } | .Drop { .. } => {}
+        }
+    }
+    .Some(move out)
+}

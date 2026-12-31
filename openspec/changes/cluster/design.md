@@ -81,7 +81,20 @@ Blood itself has no Raft. Six libraries were found. Four of them can be consider
 
 The notebook is a service with two functions, `read` and `write`. Everything that a voter must not forget is a few kilobytes: its number, its vote, the page, and the changes after it. It is written as a whole to a new file, brought to the disk, and put in the place of the old one, before the voter sends anything. Tried here with 4 KB: 0.4 ms as the median, 1.5 ms at worst in 99 of 100 cases. A check sum notices damage, and then the voter does not start.
 
-**What is not known yet.** The libraries were only read, and not run. All of them are a few days old, and Blood Pact calls itself experimental. So the first task is a trial, before anything is built on it: its own tests, our random courses with three voters, and whether its state can be compared and copied as `kvasir.testkit` needs it. It is used in one file only. If it fails, AnonJon's core takes its place. That one is smaller and can be compared already, and only the question to the majority has to be added.
+**The trial.** All of these libraries are a few days old, and Blood Pact calls itself experimental. So it was tried before anything was built on it:
+
+| Question | Result |
+| --- | --- |
+| Its own tests | All 575 pass with Blood 0.0.28 |
+| Does it get access to anything? | No. `pact` and `pact.pb` are pinned to `v0.2.0` with their commit and the hash of their contents in `package.lock`, and have `caps: []` |
+| Do two ever decide differently? | No. 3,000 random courses with one, three and five voters that are killed, cut off, and lose their disks, with power cuts before and after writing, and with letters that get lost, come twice, or in any order. More than 7,000 elections and 400 replaced voters. In every one, all voters had the same page at the same place, no election had two leaders, and in the end all agreed on something new |
+| Does a leader notice that it was replaced? | Yes. Whenever a majority confirmed a leader, it knew everything that anybody had known when it asked |
+| Can its state be copied and compared? | Yes, with functions of our own. Only its next random number cannot be seen, so two equal voters can differ in when they want to lead for the next time |
+| Arbitrary bytes | It stops the whole program when something contradicts itself. So letters are checked before it sees them |
+
+Two things came up. A page that got lost on its way made the leader wait forever, so our wrapper tells the library that it has arrived, and the next sign of life shows whether that is true. And a voter that has forgotten something would have ended its program. Now it notices that, falls silent, and says so.
+
+It is used in one file, `cluster/ballot.blood`. If it has to go one day, AnonJon's core could take its place.
 
 ### 3. The store refuses the old owner
 
@@ -279,11 +292,120 @@ Left out: `linear` for the ownership of a slot. It would fit, because ownership 
 
 A restart by supervision does not touch the membership. What a node owns lies in the state of the cluster's actors, which is passed on. Only the end of the program or of the lease takes it away. A voter goes on from its notebook, also after a new start of the program, and does not vote twice in the same election. An actor that is started on another node recovers like one that was started again on the same one: from the store.
 
+### 13. What came out
+
+Everything is built as planned, apart from what stands here. The [guide](../../../cluster/README.md) describes how it is used.
+
+**What came to light while it was built:**
+
+- **14,000 random courses found two mistakes.** A question that had been under way for long could push out the later start of the same node. And a node that had just died could get the place of a voter. Now questions of an earlier start are ignored, and only somebody who was heard of lately can vote or lead.
+- **Founding needs two agreements.** It is not enough that a founder sees all others. Each one says whom it sees, and it only begins when all have seen all. Without that, the model finds two clusters.
+- **An ended lease stays ended.** Otherwise a leader extends one that is already over for the node itself. Now the node joins as a new one, with another mark and new terms.
+- **A leader answers only when it knows the latest page.** One that has just been elected can lack a change of its predecessor.
+- **Two programs that opened a new store at the same moment** disturbed each other, and one of them failed. Now it tries again.
+- **An actor could be put to rest while it was needed**, because messages of its own node now take a shorter way, and did not count there. A test looks for that.
+
+**Different from the plan:**
+
+| | Planned | Built |
+| --- | --- | --- |
+| Leaving | A shutdown of the program does it | The application calls `Town.leave`, for example after a signal. A signal has to be opened before the first thread, so only `main` can do that |
+| A question that waits when a slot moves | The asker learns `Moved` at once | The question goes on to the new owner. `Moved` comes only if nobody has taken it in time |
+| Waiting messages | | They wait up to 60 seconds, so that a move with a slow actor does not lose any |
+| `Someone` | What is sent is written down if it has to travel | The application says how, with one line for each kind. In one program its own message is moved, and nothing is written |
+| Who takes the place of a voter or leads next | Any member | Only a node that was heard of lately |
+| Every order, with two nodes and a store | One exploration of the real code | Models, and the real code has to follow them step by step. A rehearsal can be copied, but a store outside of its actors cannot |
+| What a node takes | A budget | Measured. A budget of Blood counts allocations and not bytes |
+
+- **Leaving takes at least half a second**, because the others have to see it on the page before it is taken off. Usually it takes one or two. The last node has nobody to hand over to, and gives up after 10 seconds.
+- **A message can still come back as `Unknown`**, if it was on its way to a node that has just failed. Whatever must not get lost needs `kvasir.delivery`.
+- **Order holds as long as the receiver does not move.** During a move, messages from two nodes, or one that is sent twice, can take different ways.
+- **`Eq` and `Hash` cannot be derived** for a type of the application that contains a `Part`, because the compiler gives up. `Show` works, and no more is needed.
+- A single founder without a folder founds a new cluster with each start. That is right for a program on its own.
+
+**Performance**, on the machine from decision 9. Where there are two numbers, the measurements differed:
+
+| | Result | Target | |
+| --- | --- | --- | --- |
+| By name in one program, 4 workers | 7.3 to 7.5 million per second | 8 | **Missed** |
+| By name to another node, 2 workers each | 0.9 to 1.0 million per second | 1.3 | **Missed** |
+| A question to another node | 0.10 ms | 0.25 | |
+| Starting an actor with its first message | 1.3 to 1.4 µs | 3 | |
+| Three voters agree, and an actor begins | 0.7 ms, at worst 5.3 | 10 | |
+| A second node takes 500 of 1,000 actors | The slowest question took 33 to 37 ms | 500 | |
+| Storing with `Shared`, compared with `Postgres` | About 60 % with 100 actors that wait | 70 % | **Missed** |
+| A cluster without work | 0.4 % of a core for each node | 1 % | |
+| Memory for each actor in addition | About 122 bytes | 200 | |
+| Memory for each further node | 0.4 to 0.5 MB | 0.1 | **Missed** |
+| Programs without a cluster | No difference in `bench`, `persist_bench` and `delivery_bench`. Links are 10 to 15 % faster | No difference | |
+
+- **By name in one program** it was 2.1 million at first. Now a message needs no memory of its own on the way. One more mailbox remains, and the search for the name.
+- **To another node**, each message carries the name of its receiver and the term, and is unpacked twice: once for the slot, and once for the actor. A plain link manages 1.7 to 1.9 million on the same day.
+- **`Shared`** asks the database for the terms with each batch, in the same transaction. A prepared statement has doubled it from 30 %. The rest is the price for never having two owners.
+- **Memory for a node** is mostly the buffers of its connections, two lanes and two others. With thirty nodes it would be about 13 MB for each program.
+- A million names of which few are in use ran with room for 500,000 actors. Resting ones take nothing.
+
+**The models** explore every state:
+
+| | States | What it proves | Planted mistakes |
+| --- | --- | --- | --- |
+| Slots and late writes, stored | 129,833 | Nothing confirmed gets lost, never two that store, and somebody owns the slot in the end | 8, together with the next one |
+| The same without a store | 1,872 | Never two at a time, if no program stands still for longer than its lease | |
+| Leases and a changing leader | 16,134 | Nobody else begins before the node has stopped | 7 |
+| Founding with lost disks | 451,980 | Never two clusters | 3 |
+| Moving, waiting and resting | 11,554 | Each message is done once and in its order, and all of them in the end. Two real places follow it | 6 |
+| Two programs with one store | 389 | The old owner is refused, and its other groups go on. Two real journals follow it | 3 |
+
+**Real programs.** `checks/town.py` runs four of them with PostgreSQL. They are killed, stopped, sent away, cut off from one or from all others, and lose their folders. In every run each payment has arrived once, 1,920 or 2,400 of them, also with programs that Blood's sanitizers for memory and for threads watch. With a lease of 3 seconds, the others noticed a dead node after 5.6 seconds in the last run. Leaving took 1.2.
+
+**Random courses.** 16,000 with voters and other nodes that are killed, frozen, cut off and replaced, and 4,000 of whole clusters with actors that get messages. The rule of the first ones was too strict at first: a leader that has just begun may take in a living node again that never got its lease. Planted mistakes in the finished code were all noticed, apart from one that changes nothing that is promised.
+
+**The scenarios of the specs and their tests:**
+
+| Scenario | Tests |
+| --- | --- |
+| Two want the same | `ballot: random courses`, `council: random courses`, `slot model: stored` |
+| The network falls into two halves | `council: random courses`, `checks/town.py` |
+| The leader fails | `council: a node is killed, and then the leader`, `town: others take over what a dead node had` |
+| One founder is missing | `council: three founders, and a fourth node`, `council: other settings` |
+| Two have forgotten everything | `council: two that have forgotten everything found no second cluster`, `founding model` |
+| A power cut | `folder: a power cut at every step leaves the old note or the new one`, `ballot: random courses` |
+| A voter that cannot write | `town: a voter promises nothing that it could not write down`, `folder: a full disk, and one that fails` |
+| A new disk | `council: founders with new disks join the cluster that is there`, `checks/town.py` |
+| A fourth node steps in | `council: a fourth node takes the place of a voter` |
+| Alone at first | `council: alone`, `town: a single node starts an actor for its first message` |
+| Started again at once | `council: started again at once`, `slot model: planted mistakes` |
+| A node is killed | `council: a node is killed, and then the leader`, `market: every payment arrives once, whichever program is killed` |
+| A leader that does not know that it was replaced | `council: whoever asks gets the latest page, while leaders come and go`, `lease model` |
+| The clocks differ | `council: random courses`, where each clock shows another time |
+| Cut off, no majority, a short outage | `council: short outage, long outage`, `lease model`, `cluster: random courses` |
+| A new version of the program | `town: a node that leaves gives everything away at once`, `market: nobody waits when a program ends in an orderly way`, `checks/town.py` |
+| A fourth node, only a sender | `page: the plan is even, stable, and moves no more than necessary`, `council: only a sender` |
+| Two cannot see each other | `town: two that cannot see each other` |
+| A look at the cluster | `town: a look at the cluster` |
+| The one that votes fails | `town: a part of the cluster fails, and no actor notices it` |
+| Every order | `slot model`, `move model: the code follows it`, `term model: two real journals follow it` |
+| The first message, on one's own machine | `town: a single node starts an actor for its first message`, `town: three nodes have one actor of each name` |
+| Nobody of that name | `town: nobody of this kind` |
+| Moving, messages during a move | `move model`, `town: a node that comes later gets its share`, `cluster: random courses` |
+| Frozen and awake again, a late write | `slot model: stored`, `term model`, the tests of `Shared`, `checks/town.py` |
+| Somebody does not want to end | `town: an actor that does not end when it is asked to` |
+| A question to somebody who is moving | `town: every question has one outcome while its actor moves` |
+| Payments while nodes are killed | `market: every payment arrives once, whichever program is killed`, `checks/town.py` |
+| Nobody takes over | `town: only so many messages wait, and the others come back at once` |
+| A message in the wrong moment | `move model`, `town: an actor that nobody needs is put to rest`, `town: an actor of the same node is not put to rest while it is needed` |
+| A million accounts | Measured, see above |
+| The one that writes the invoices | `town: somebody who is always there` |
+| One account always fails | `town: an actor that fails does not touch its neighbours` |
+| The same name twice, second program | The tests of the stores, as before |
+| Several programs, replaced, one mixture of events | `check_store`, `persist/term_tests.blood`, `term model`, the tests of `Shared` |
+| A cluster that has forgotten its terms | `town: a store that knows greater terms`, `persist/term_tests.blood` |
+
 ## Risks / Trade-offs
 
-- [The library is young, and nobody has run it for long] → The trial comes first. Only its core is used, in one file, and there is a second candidate. Even if it decided wrongly, the store would refuse the old owner, so what is stored is safe.
+- [The library is young, and nobody has run it for long] → The trial came first. Only its core is used, in one file, and there is a second candidate. Even if it decided wrongly, the store would refuse the old owner, so what is stored is safe.
 - [The library changes, or is given up] → It is pinned to a version and its contents are locked. The license allows us to go on with a copy. Its `NOTICE` has to be passed on with programs, and the guide says so.
-- [Blood 0.0.28 is needed] → Tried with a copy of this repository: the PostgreSQL package needs changes in seven places, because `pg` wants encryption to be provided now. Besides that, two package files need a line each. The 457 tests of all other packages pass. The benchmarks were not compared yet.
+- [Blood 0.0.28 is needed] → Done: the PostgreSQL package needed changes in seven places, because `pg` wants encryption to be provided now. All tests pass, and the benchmarks are not slower.
 - [More than half of the voters have lost their disks] → The cluster stands still, and nobody but a person can decide what holds. The guide says how to found it anew. Stored actors lose nothing by that.
 - [Somebody runs all voters on one machine] → Then they fail together. The guide says so.
 - [PostgreSQL has a [standby](https://www.postgresql.org/docs/16/high-availability.html) that takes over] → It has to replicate synchronously, because one that has missed the last term would let an old owner in again. The guide says so.
@@ -295,4 +417,4 @@ A restart by supervision does not touch the membership. What a node owns lies in
 
 ## Open Questions
 
-None that hold up the start. The trial decides whether the library stays, and if not, this design is updated first. The length of the lease and the number of slots can be changed after the first measurements.
+None. The length of the lease and the number of slots stay as planned.

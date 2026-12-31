@@ -1,0 +1,136 @@
+/// What the parts of a cluster say to each other, and what an application has to know about it.
+namespace kvasir.cluster
+
+/// The messages of an application whose actors live in a cluster, implemented for its message type
+/// beside `kvasir.remote.Carries`.
+pub trait Settles {
+    /// There is one variant for everything that the parts of the cluster say. These two usually just name it.
+    fn settle(move s: Say<Self>) -> Self from {};
+    fn unsettle(move m: Self) -> Option<Say<Self>> from {};
+    /// Asks an actor to come to an end, because nobody needs it now or because it has to move. Nothing follows
+    /// behind it. The actor finishes what it has begun, and then answers `.Stop`.
+    fn rest() -> Self from {};
+    /// For each message to an actor of the cluster: `mail.fill(mut docket)`. It says where the message goes, and
+    /// writes it down for another node. There, `Carries.read` gets the bytes, with the kind of the actor as the name.
+    fn mail(m: Self, mut docket: kvasir.remote.Docket);
+}
+/// For each kind of actor in the cluster: what it is told and what it answers, as a message of the
+/// application. `Carries.read` makes the same message from what comes over the network.
+pub trait Takes<P, R> { fn take(move m: kvasir.remote.Mail<P, R>) -> Self from {}; }
+impl<M: Settles> kvasir.actor.Protocol<M> for Say<M> { fn wrap(move s: Self) -> M { Settles.settle(move s) } }
+
+/// Only an address, because the messages of the application must stay small.
+@derive(Eq, Hash, Show)
+pub struct Say<M> { priv what: Box<What<M>> }
+@derive(Eq, Hash, Show)
+enum What<M> {
+    /// To a place, before anything else.
+    Town(Town<M>),
+    /// To a place: a message for an actor, from another node. Those of this node come as they are.
+    Parcel { parcel: Parcel, reply: Option<kvasir.actor.Reply<kvasir.remote.Raw>> },
+    /// To the hall: something for the council.
+    Letter { from: str, bytes: Vec<u8> },
+    /// To the hall from a place: what has become of the order with this number, and what shall it do next?
+    /// `waits` tells whether messages wait there.
+    Heed { slot: u64, number: u64, open: bool, waits: bool, higher: Option<u64>, reply: kvasir.actor.Reply<Say<M>> },
+    Order { number: u64, order: Order<M> },
+    /// To the hall from the gate: these can be reached. Who else should be? `number` is that of the latest answer.
+    /// `gone` says that all links have ended, because it was told so with `over`.
+    Reach { number: u64, gone: bool, peers: Vec<(str, kvasir.remote.Peer<M>)>, reply: kvasir.actor.Reply<Say<M>> },
+    Wants { number: u64, over: bool, all: Vec<Want> },
+    /// There is a newer question of the same actor.
+    Never,
+    /// To the gate: what a link has to tell.
+    Notice { from: str, notice: kvasir.remote.Notice },
+    Leave,
+    /// From an application to the hall: how is the cluster? And the answer.
+    Look(kvasir.actor.Reply<Say<M>>), Seen(Map),
+}
+/// The cluster as this node knows it. If the node is cut off, this can be old.
+@derive(Eq, Hash, Show)
+pub struct Map {
+    /// Everybody who belongs to it, and who of them votes.
+    pub members: Vec<str>, pub voters: Vec<str>,
+    /// Who leads, or nothing if this node does not know.
+    pub leader: str,
+    /// Who owns each slot. `None` as long as nobody does.
+    pub owners: Vec<Option<str>>,
+}
+/// For `Answered` after `Town.look`. `None` if this is something else.
+pub fn map_of<M: Settles>(move m: M) -> Option<Map> { if Settles.unsettle(move m) is .Some(s) { if s.what.view() is .Seen(x) { return .Some(x.clone()) } }; .None }
+impl std.Hash for Parcel { fn hash(p: Self) -> u64 { p.encode().hash() } }
+impl kvasir.remote.Wire for Parcel {
+    // The same bytes as `encode`, but straight to where they shall go, because every message to another node passes here.
+    fn write(p: Self, mut out: std.bytes.Bytes) {
+        out.reserve(p.encoded_len())
+        if p.to.len() > 0 { push_varint(mut out, 10); push_varint(mut out, p.to.len()); out.push_str(p.to) }
+        if p.term > 0 { push_varint(mut out, 16); push_varint(mut out, p.term) }
+        if p.body.len() > 0 { push_varint(mut out, 26); push_varint(mut out, p.body.len()); out.push_bytes(p.body.view_of()) }
+        if p.within > 0 { push_varint(mut out, 32); push_varint(mut out, p.within) }
+    }
+    fn read(b: [u8]) -> Option<Self> { (try Parcel.decode(b, proto.Options.standard())).ok() }
+}
+fn push_varint(mut out: std.bytes.Bytes, n: u64) {
+    let left = n
+    while left >= 128 { out.push_byte((left % 128 + 128).to_u8()); left /= 128 }
+    out.push_byte(left.to_u8())
+}
+/// A letter of the council, which is written down already.
+struct Sheet { bytes: Vec<u8> }
+impl kvasir.remote.Wire for Sheet {
+    fn write(s: Self, mut out: std.bytes.Bytes) { out.push_bytes(s.bytes.view_of()) }
+    fn read(b: [u8]) -> Option<Self> { .Some(Sheet { bytes: b.to_vec() }) }
+}
+
+/// What a place has to be, see `place.blood`. `term` is the latest one of the slot that this node knows.
+@derive(Eq, Hash, Show)
+enum Order<M> {
+    /// Nobody has the slot, or it cannot be reached yet.
+    Wait { term: u64 },
+    Door { term: u64, to: kvasir.remote.Far<Parcel, kvasir.remote.Nothing, M>, link: kvasir.actor.Id },
+    House { term: u64 },
+    /// It has to end what it has.
+    Closing { term: u64 },
+    /// This node has left the cluster. Nothing goes anywhere any more.
+    Over { term: u64 },
+}
+fn Order.term<M>(o: Order<M>) -> u64 { match o { .Wait { term } => term, .Door { term, .. } => term, .House { term } => term, .Closing { term } => term, .Over { term } => term } }
+
+fn Order.is_same<M>(a: Order<M>, b: Order<M>) -> bool {
+    a.term() == b.term() && (match a { .Wait { .. } => b is .Wait { .. }, .House { .. } => b is .House { .. }, .Closing { .. } => b is .Closing { .. }, .Over { .. } => b is .Over { .. }, .Door { link, .. } => if b is .Door { link: other, .. } { link == other } else { false } })
+}
+/// Somebody to whom there should be a link.
+@derive(Eq, Hash, Show)
+struct Want { name: str, at: str, calls: bool }
+
+/// The names under which nodes offer their halls and places to each other. No kind of actor can begin
+/// like this.
+const OURS: str = "\u{1}"
+fn hall_of(node: str) -> str { "${OURS}h$node" }
+fn place_of(slot: u64) -> str { "$OURS$slot" }
+
+/// For the beginning of `Carries.read`: everything that belongs to the cluster itself. `None` for all other
+/// names.
+pub fn mail<M>(name: str, body: [u8], reply: Option<kvasir.actor.Reply<kvasir.remote.Raw>>) -> Option<Say<M>> {
+    if !name.starts_with(OURS) { return .None }
+    if name.len() > 2 && name.byte(1) == 104 { return .Some(Say<M> { what: Box.new(What<M>.Letter { from: name[2..name.len()].clone(), bytes: body.to_vec() }) }) }
+    let p: Option<Parcel> = kvasir.remote.Wire.read(body)
+    match move p { .Some(parcel) => .Some(Say<M> { what: Box.new(What<M>.Parcel { parcel: move parcel, reply: if reply is .Some(r) { .Some(r.clone()) } else { .None } }) }), .None => .None }
+}
+
+/// A message that has come back.
+@derive(Eq, Hash, Show)
+pub struct Back { pub kind: str, pub name: str, pub why: kvasir.remote.Why, priv body: Vec<u8> }
+/// The message, if it is a `P`.
+pub fn Back.read<P: kvasir.remote.Wire + std.Storable>(b: Back) -> Option<P> from {} { let p: Option<P> = kvasir.remote.Wire.read(b.body.view_of()); move p }
+fn back(to: str, why: kvasir.remote.Why, move body: Vec<u8>) -> Back { let (kind, name) = parts_of(to); Back { kind, name, why, body } }
+fn parts_of(to: str) -> (str, str) {
+    for i in 0..to.len() { if to.byte(i) == 47 { return (to[0..i].clone(), to[i + 1..to.len()].clone()) } }
+    (to.clone(), "")
+}
+/// The slot of an actor. It has to be the same in every version of every program.
+fn slot_of(to: str, slots: u64) -> u64 {
+    let h: u64 = 0xCBF2_9CE4_8422_2325u64
+    for i in 0..to.len() { h = (h ^ to.byte(i).to_u64()).wrapping_mul(0x100_0000_01B3u64) }
+    mixed(h) % slots
+}

@@ -13,6 +13,7 @@ pub layer Files(path: str): kvasir.persist.Store needs { std.sys.Fs } {
         match move box.with({ mut c => c.read(name, from, most) }) { .Ok(v) => move v, .Err(e) => fail e }
     }
     fn reopen() fails { kvasir.persist.StoreError } { if box.with({ mut c => c.reopen() }) is .Some(e) { fail e } }
+    fn shares() -> bool { false }
 }
 
 /// Smaller records stay beside their keys. Larger ones have files of their own, which have to be
@@ -30,6 +31,7 @@ layer Busy(path: str): kvasir.persist.Store needs { std.sys.Fs } {
         match move box.with({ mut c => c.read(name, from, most) }) { .Ok(v) => move v, .Err(e) => fail e }
     }
     fn reopen() fails { kvasir.persist.StoreError } { if box.with({ mut c => c.reopen() }) is .Some(e) { fail e } }
+    fn shares() -> bool { false }
 }
 
 priv linear struct Cabinet {
@@ -78,22 +80,22 @@ priv fn key_of(name: str, number: u64) -> Vec<u8> {
     k
 }
 
+/// What takes the place of every `Claim`. Nobody else can change a term meanwhile.
+priv fn Cabinet.claims(mut c: Cabinet, changes: [kvasir.persist.Change]) -> Result<Vec<kvasir.persist.Change>, kvasir.persist.StoreError> needs { std.sys.Fs } {
+    let latest: Vec<u64> = []
+    for name in kvasir.persist.groups_in(changes) {
+        match move c.read(name, 0, 1) { .Ok(r) => latest.push(if r.len() > 0 { r[0].number } else { 0 }), .Err(e) => { return .Err(e) } }
+    }
+    match move kvasir.persist.claims(changes, latest) { .Some(v) => .Ok(move v), .None => .Err(.Outdated) }
+}
 priv fn Cabinet.append(mut c: Cabinet, changes: [kvasir.persist.Change]) -> Option<kvasir.persist.StoreError> needs { std.sys.Fs } {
+    let terms = match move c.claims(changes) { .Ok(v) => move v, .Err(e) => { return .Some(e) } }
     let size: u64 = 64
     for x in changes { if x is .Put { name, record } { size += name.len() + record.body.len() + 32 } }
     let all = kv.WriteBatch.with_capacity(size)
     let value: Vec<u8> = []
-    for x in changes {
-        match x {
-            .Put { name, record } => {
-                value.clear()
-                value.push(if record.whole { 1 } else { 0 })
-                value.push_bytes(std.bytes.of_str(record.body).view_of())
-                all.put(key_of(name, record.number).view_of(), value.view_of())
-            }
-            .Drop { name, first, last } => for n in first..last + 1 { all.delete(key_of(name, n).view_of()) }
-        }
-    }
+    for x in terms { add(mut all, mut value, x) }
+    for x in changes { add(mut all, mut value, x) }
     let now: Option<kv.KvDb> = .None
     std.mem.swap(mut c.db, mut now)
     match move now {
@@ -106,6 +108,18 @@ priv fn Cabinet.append(mut c: Cabinet, changes: [kvasir.persist.Change]) -> Opti
             c.put_back(move db)
             .None
         }
+    }
+}
+priv fn add(mut all: kv.WriteBatch, mut value: Vec<u8>, x: kvasir.persist.Change) {
+    match x {
+        .Put { name, record } => {
+            value.clear()
+            value.push(if record.whole { 1 } else { 0 })
+            value.push_bytes(std.bytes.of_str(record.body).view_of())
+            all.put(key_of(name, record.number).view_of(), value.view_of())
+        }
+        .Drop { name, first, last } => for n in first..last + 1 { all.delete(key_of(name, n).view_of()) }
+        .Claim { .. } | .Under { .. } => {}
     }
 }
 priv fn Cabinet.put_back(mut c: Cabinet, move db: kv.KvDb) needs { std.sys.Fs } {

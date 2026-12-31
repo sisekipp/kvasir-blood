@@ -128,7 +128,7 @@ pub fn Reader.heard<M>(mut r: Reader<M>, ask: kvasir.actor.AskId, move told: Tol
         .NoLog => r.trouble = .Some(.NoLog)
         .Missing => r.trouble = .Some(.Missing)
         .Refused(e) => r.trouble = .Some(.Store(e))
-        .Page { .. } | .Kept | .Taken => {}
+        .Page { .. } | .Kept | .Taken | .Lost { .. } | .NoTitle | .Claimed => {}
     }
     true
 }

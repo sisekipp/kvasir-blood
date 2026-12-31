@@ -1,0 +1,129 @@
+/// Random courses of a whole cluster: nodes die, leave, begin again and lose each other, and messages go to
+/// actors by name all the time.
+namespace kvasir.cluster
+
+/// A node of the test. `on` is its actor, and `note` what it has written down.
+struct Spot { name: str, on: Option<kvasir.actor.Ref<Um>> = .None, note: Vec<u8> = [], run: u64 = 0, goes: bool = false }
+/// A message, and from where it was sent.
+struct Sent { n: u64, spot: u64, run: u64, breaks: u64 }
+struct Course { r: kvasir.actor.Rehearsal<Labs, Ua, Um, Uf>, at: u64, hub: kvasir.actor.Ref<kvasir.remote.Word<Um>>, spots: Vec<Spot>, sent: Vec<Sent> = [], kills: u64 = 0 }
+
+fn course(fails: u64) -> Course {
+    let at = std.hot.box_new<Book>(Book {})
+    let r = kvasir.actor.Rehearsal.open<Labs, Ua, Um, Uf>(Labs { at, fails }, kvasir.actor.Config { max_actors: 512 })
+    let hub = add_hub(r)
+    let spots: Vec<Spot> = []
+    for i in 1..6 { spots.push(Spot { name: "n$i" }) }
+    Course { r: move r, at, hub, spots: move spots }
+}
+fn course_close(move w: Course) { let Course { r, at, .. } = move w; r.close(); std.hot.box_drop<Book>(at) }
+fn Course.book<R: std.Storable>(w: Course, f: (mut Book) -> R from { f }) -> R { std.hot.with_box_mut<Book, R>(w.at) { mut b => f(mut b) } }
+fn Course.begin(mut w: Course, i: u64) {
+    if w.spots[i].on is .Some(_) { return }
+    w.spots[i].run += 1
+    w.spots[i].goes = false
+    w.spots[i].on = .Some(add(w.r, Settings { note: .Some(w.spots[i].note.clone()), ..settings(w.spots[i].name, 3, 8) }, w.hub))
+}
+fn Course.kill(mut w: Course, i: u64) {
+    let .Some(node) = w.spots[i].on else { return }
+    for s in w.r.picture().states() { if s is .Part { node: n, part, .. } { if n == w.spots[i].name { if part.note() is .Some(b) { w.spots[i].note = b.clone() } } } }
+    w.spots[i].on = .None
+    kill(w.r, node)
+}
+fn Course.note(w: Course, what: str) { let now = w.r.now() / MS; w.book { mut b => b.log.push("$now ---- $what\n") } }
+fn Course.send(mut w: Course, i: u64, name: str) {
+    if w.spots[i].on is .None { return }
+    let .Some(t) = town_of(w.r, w.spots[i].name) else { return }
+    let n = w.sent.len() + 1
+    if pay(w.r, t, name, n) { w.sent.push(Sent { n, spot: i, run: w.spots[i].run, breaks: w.breaks() }) }
+}
+/// How often something has ended at once, with everything that waited there.
+fn Course.breaks(w: Course) -> u64 { w.kills + w.book { mut b => let n: u64 = 0; for x in b.news { if x.1 == News.Lost { n += 1 } }; n } }
+/// Who does not come to rest, and with what.
+fn Course.busy(w: Course) -> str {
+    let out = w.book { mut b => b.log.clone() }
+    for _ in 0..40 {
+        for id in w.r.ready() { let p = w.r.picture(); if p.of(id) is .Some(s) { out.push("$id ${s.upcoming()}\n") }; let _ = w.r.turn(id) }
+    }
+    out
+}
+fn Course.pass(mut w: Course, ms: i64) -> Option<str> {
+    let end = w.r.now() + ms.to_u64() * MS
+    loop {
+        if !w.r.settle_within(20_000) { return .Some(w.busy()) }
+        if w.r.now() >= end || !w.r.tick() { break }
+    }
+    // Whoever has left can end.
+    for i in 0..w.spots.len() { if w.spots[i].goes {
+        let name = w.spots[i].name.clone()
+        let left = w.book { mut b => let left = false; for x in b.news { if x.0 == name && x.1 == News.Left { left = true } }; left }
+        if left { w.kill(i); w.book { mut b => b.news.retain { x => x.0 != name || x.1 != News.Left } }; w.spots[i].goes = false }
+    } }
+    w.book { mut b => if b.wrong.len() > 0 { .Some(b.wrong[0].clone()) } else { Option<str>.None } }
+}
+
+struct Count { got: u64 = 0, backs: u64 = 0, starts: u64 = 0, trips: u64 = 0, kills: u64 = 0, sent: u64 = 0 }
+/// What was wrong, if anything was.
+fn run_course(seed: u64, fails: u64, calm: bool, mut sum: Count) -> Option<str> {
+    let g = std.rand.Rng { state: std.rand.splitmix_mix(seed) }
+    let w = course(fails)
+    let bad = play(mut w, mut g, fails, calm, mut sum)
+    course_close(move w)
+    bad
+}
+fn play(mut w: Course, mut g: std.rand.Rng, fails: u64, calm: bool, mut sum: Count) -> Option<str> {
+    for i in 0..3 { w.begin(i) }
+    if w.pass(5000) is .Some(x) { return .Some(x) }
+    for _ in 0..25 {
+        for _ in 0..g.below(8) { let i = g.below(5); let n = g.below(10); w.send(i, "t$n") }
+        let i = g.below(5)
+        match g.below(12) {
+            0 if !calm => { w.note("kill $i"); w.kill(i); w.kills += 1 }
+            1 | 2 | 3 => { w.note("begin $i"); w.begin(i) }
+            4 => if w.spots[i].on is .Some(node) { if !w.spots[i].goes { w.note("leave $i"); w.spots[i].goes = true; go(w.r, node) } }
+            5 if !calm => { let names: Vec<str> = [w.spots[i].name.clone()]; let k = g.below(5); if k != i { names.push(w.spots[k].name.clone()) }; w.note("apart $names"); let _ = w.r.me().tell(w.hub, kvasir.remote.apart<Um>(names)).is_ok() }
+            6 | 7 => { w.note("whole"); let _ = w.r.me().tell(w.hub, kvasir.remote.apart<Um>([])).is_ok() }
+            _ => {}
+        }
+        if w.pass((if g.below(3) == 0 { g.below(9000) } else { g.below(300) }).to_i64()) is .Some(x) { return .Some(x) }
+    }
+    w.note("all is well")
+    // Everything is well again, so everybody comes together.
+    let _ = w.r.me().tell(w.hub, kvasir.remote.apart<Um>([])).is_ok()
+    for i in 0..5 { if w.spots[i].goes { continue }; w.begin(i) }
+    for _ in 0..45 { if w.pass(2000) is .Some(x) { return .Some(x) } }
+    for i in 0..5 { w.begin(i) }
+    for _ in 0..30 { if w.pass(2000) is .Some(x) { return .Some(x) } }
+    let first = w.sent.len()
+    for i in 0..5 { for k in 0..10 { w.send(i, "t$k") } }
+    if w.pass(3000) is .Some(x) { return .Some(x) }
+    if w.pass(60_000) is .Some(x) { return .Some(x) }
+    let (got, back, news) = w.book { mut b =>
+        let back: Vec<(u64, kvasir.remote.Why)> = []
+        let news = ""
+        for x in b.news { if x.1 is .Back(y) { let d: Option<Deal> = y.read(); if d is .Some(.Pay { n }) { back.push((n, y.why)) } } }; news.push(b.log)
+        (b.got.clone(), move back, move news)
+    }
+    if fails == 0 { for i in first..w.sent.len() { if !got.contains(w.sent[i].n) { return .Some("${w.sent[i].n} from ${w.spots[w.sent[i].spot].name} did not arrive at the end: $back $news") } } }
+    for (n, why) in back { if why != kvasir.remote.Why.Unknown && got.contains(n) { return .Some("$n came back, but it has arrived") } }
+    if fails == 0 { for s in w.sent {
+        let is_back = false
+        for (n, _) in back { if n == s.n { is_back = true } }
+        if !got.contains(s.n) && !is_back && w.breaks() == s.breaks { return .Some("nobody knows what has become of ${s.n} from ${w.spots[s.spot].name}: $back $news") }
+    } }
+    sum.got += got.len()
+    sum.backs += back.len()
+    sum.sent += w.sent.len()
+    sum.kills += w.kills
+    let (starts, trips) = w.book { mut b => (b.starts, b.trips) }
+    sum.starts += starts
+    sum.trips += trips
+    .None
+}
+fn courses(from: u64, to: u64, fails: u64, calm: bool) needs { std.test.Asserts } {
+    let sum = Count {}
+    for seed in from..to { if run_course(seed, fails, calm, mut sum) is .Some(x) { std.test.fail_msg("seed $seed: $x") } }
+}
+test "cluster: one course" (seed: u64) { let sum = Count {}; if run_course(seed, if seed % 4 == 3 { 300 } else { 0 }, seed % 4 == 1, mut sum) is .Some(x) { std.test.fail_msg("seed $seed: $x") } }
+@timeout(ms: 110000) test "cluster: random courses 1" { courses(0, 10, 0, false) }
+@timeout(ms: 110000) test "cluster: calm courses 1" { courses(0, 10, 0, true) }

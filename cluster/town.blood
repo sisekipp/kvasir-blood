@@ -1,0 +1,192 @@
+/// Several programs that work as one. See `cluster/README.md`.
+namespace kvasir.cluster
+
+/// What a node has to know at its start.
+@derive(Eq, Hash, Show)
+pub struct Settings {
+    /// The name of this node. No other one may have it.
+    pub node: str,
+    /// Where the other nodes reach it. Empty if they cannot, for example behind a firewall.
+    pub at: str = "",
+    /// All nodes need the same one.
+    pub key: kvasir.remote.Key,
+    /// The names and addresses of the first voters: one, three or five. The same on every node.
+    pub founders: Vec<(str, str)>,
+    /// Into how many parts the names are divided. It cannot be changed as long as the cluster lives.
+    pub slots: SlotCount = 256,
+    /// How long the others wait after they have heard nothing of a node, before they take over.
+    pub lease: std.time.Duration = std.time.Duration { ns: 15_000_000_000 },
+    /// Whether actors live on this node.
+    pub owns: bool = true,
+    /// An actor is put to rest when nobody has told it anything for so long. 0 for never.
+    pub rest_after: std.time.Duration = std.time.Duration { ns: 120_000_000_000 },
+    /// How long an actor can take to end when it is asked to.
+    pub end_within: std.time.Duration = std.time.Duration { ns: 30_000_000_000 },
+    /// How long a message waits for somebody who takes over, and how many can wait for each slot. It should be
+    /// longer than `end_within`. A question waits as long as its sender does.
+    pub wait_for: std.time.Duration = std.time.Duration { ns: 60_000_000_000 },
+    pub most_waiting: u64 = 1000,
+    /// Kinds and names of actors that are there without a message. The same on every node.
+    pub always: Vec<(str, str)> = [],
+    /// See `kvasir.remote.Setup`.
+    pub lanes: kvasir.remote.LaneCount = 2,
+    /// For tests: a notebook in memory, empty or from `Part.note` of a node that has ended.
+    pub note: Option<Vec<u8>> = .None,
+}
+pub type SlotCount = u64 where self >= 1 && self <= 4096
+
+/// A single node that needs no others. It can still be called by some that join it later.
+pub fn Settings.alone(node: str) -> Settings { Settings { node: node.clone(), key: kvasir.remote.Key.new("nobody can call this one"), founders: [(node.clone(), "")] } }
+
+/// Why a part of the cluster cannot go on. Let `decide` answer `Restart`.
+@derive(Copy, Eq, Hash, Show)
+pub enum Trouble {
+    /// The notebook cannot be read now, or another program uses it.
+    Notebook(NotebookError),
+    Link(kvasir.remote.Trouble),
+    /// The mailbox size of the system is too small.
+    TooManyTimers,
+}
+
+/// One of the actors that belong to the cluster itself. `join` starts them, and the application gives each of
+/// their events to `handle`.
+pub struct Part<M> { priv one: One<M> }
+enum One<M> { Hall(Box<Hall<M>>), Gate(Box<Gate<M>>), Place(Box<Place<M>>), Link(Box<Cord<M>>), Gone }
+
+// Written by hand, because this is too much for `@derive`.
+impl<M: std.Eq> std.Eq for Part<M> {
+    fn eq(a: Self, b: Self) -> bool {
+        match a.one {
+            .Hall(x) => if b.one is .Hall(y) { x.view() == y.view() } else { false }
+            .Gate(x) => if b.one is .Gate(y) { x.view() == y.view() } else { false }
+            .Place(x) => if b.one is .Place(y) { x.view() == y.view() } else { false }
+            .Link(x) => if b.one is .Link(y) { x.view() == y.view() } else { false }
+            .Gone => b.one is .Gone
+        }
+    }
+}
+impl<M: std.Hash> std.Hash for Part<M> { fn hash(p: Self) -> u64 { match p.one { .Hall(x) => x.view().hash(), .Gate(x) => x.view().hash(), .Place(x) => x.view().hash(), .Link(x) => x.view().hash(), .Gone => 0 } } }
+impl<M: std.Show> std.Show for Part<M> { fn show(p: Self, mut out: str) { match p.one { .Hall(x) => x.view().show(mut out), .Gate(x) => x.view().show(mut out), .Place(x) => x.view().show(mut out), .Link(x) => x.view().show(mut out), .Gone => out.push("gone") } } }
+
+/// The cluster, as the actors of this node see it. It is small and can be copied and put into messages.
+@derive(Eq, Hash, Show)
+pub struct Town<M> { priv hall: kvasir.actor.Ref<Say<M>>, priv places: kvasir.actor.Refs<Say<M>> }
+
+/// An actor of the cluster that takes messages of type `P` and answers with an `R`, wherever it lives. It can
+/// be copied and put into messages.
+@derive(Eq, Hash, Show)
+pub struct Someone<P, R, M> { priv place: kvasir.actor.Ref<M>, priv to: str, priv marks: Option<Box<kvasir.remote.Mail<P, R>>> }
+
+/// How many actors the cluster itself needs on each node, for `Config.max_actors`.
+pub fn actors_for(slots: u64, nodes: u64, lanes: u64 = 2) -> u64 { 2 + slots + (nodes + 8) * (lanes + 2) }
+
+/// Joins a cluster, or founds it. Everything that belongs to it is a child of the actor that calls this, and
+/// `part` puts each of them into the state type of the application.
+pub fn join<A: std.Portable + std.Storable, M: std.Portable + std.Storable + Settles + kvasir.remote.Carries, F: std.Portable + std.Storable>(
+    c: kvasir.actor.Context<A, M, F>, s: Settings, way: Way<M>, part: (move Part<M>) -> A,
+) -> Result<Town<M>, kvasir.actor.SpawnRefused<A>> {
+    let names: Vec<str> = []
+    for (n, _) in s.founders { names.push(n.clone()) }
+    let views: Vec<View<M>> = []
+    for _ in 0..s.slots { views.push(View<M> {}) }
+    let rules = Rules { me: s.node.clone(), at: s.at.clone(), founders: move names, slots: s.slots, lease: ns_of(s.lease) / MS, owns: s.owns }
+    let first: Result<kvasir.actor.Ref<Say<M>>, kvasir.actor.SpawnRefused<A>> = c.spawn(part(Part<M> { one: .Hall(Box.new(Hall<M> { rules: move rules, shelf: s.note.clone(), founders: s.founders.clone(), places: move views })) }))
+    let hall = match move first { .Ok(r) => r, .Err(e) => { return .Err(move e) } }
+    let habits = Habits { rest: ns_of(s.rest_after), end: ns_of(s.end_within), wait: ns_of(s.wait_for), most: s.most_waiting }
+    let places: Vec<kvasir.actor.Ref<Say<M>>> = []
+    for i in 0..s.slots {
+        let always: Vec<str> = []
+        for (kind, name) in s.always { let to = "$kind/$name"; if slot_of(to, s.slots) == i { always.push(move to) } }
+        let got: Result<kvasir.actor.Ref<Say<M>>, kvasir.actor.SpawnRefused<A>> = c.spawn(part(Part<M> { one: .Place(Box.new(place_new(i, hall, habits, always))) }))
+        match move got { .Ok(r) => places.push(r), .Err(e) => { let _ = c.stop(hall.id()); for p in places { let _ = c.stop(p.id()) }; return .Err(move e) } }
+    }
+    let gate = Gate<M> { me: s.node.clone(), key: s.key.clone(), lanes: s.lanes, patience: ns_of(s.lease) * 2 / 3, way: way.clone(), hall, places: places.clone() }
+    let last: Result<kvasir.actor.Ref<Say<M>>, kvasir.actor.SpawnRefused<A>> = c.spawn(part(Part<M> { one: .Gate(Box.new(move gate)) }))
+    let town = Town<M> { hall, places: kvasir.actor.Refs.of(places) }
+    match move last { .Ok(_) => { for p in places { let _ = c.tell(p, Say<M> { what: Box.new(What<M>.Town(town.clone())) }) }; .Ok(move town) }, .Err(e) => { let _ = c.stop(hall.id()); for p in places { let _ = c.stop(p.id()) }; .Err(move e) } }
+}
+fn ns_of(d: std.time.Duration) -> u64 { if d.ns > 0 { d.ns.to_u64() } else { 0 } }
+
+/// Every event of a part. `start` answers the state of a new actor, or `None` if there is none of this kind and
+/// name. `lost` tells the greater term if a stored actor has failed with `kvasir.persist.SaveError.Lost`.
+/// Afterwards `next` says what the application should know.
+pub fn Part.handle<A: std.Portable + std.Storable, M: std.Portable + std.Storable + Settles + kvasir.remote.Carries + kvasir.actor.Protocol<M>, F: std.Portable + std.Storable>(
+    mut p: Part<M>, move e: kvasir.actor.Event<M, F>, c: kvasir.actor.Context<A, M, F>, part: (move Part<M>) -> A, start: (Called<M>) -> Option<A>, lost: (F) -> Option<u64>,
+) -> Result<kvasir.actor.Next, Trouble> needs { Notebook, kvasir.remote.Cable, std.sys.Clock } {
+    let one: One<M> = .Gone
+    std.mem.swap(mut p.one, mut one)
+    match move one {
+        .Place(x) => { let y = move x; let v = y.view_of_mut(); let r = v[0].handle(move e, c, start, lost); p.one = .Place(move y); r }
+        .Link(x) => { let y = move x; let v = y.view_of_mut(); let r = v[0].handle(move e, c); p.one = .Link(move y); r }
+        .Hall(x) => { let y = move x; let v = y.view_of_mut(); let r = v[0].handle(move e, c); p.one = .Hall(move y); r }
+        .Gate(x) => { let y = move x; let v = y.view_of_mut(); let r = v[0].handle(move e, c, part); p.one = .Gate(move y); r }
+        .Gone => .Ok(.Continue)
+    }
+}
+/// The next piece of news.
+pub fn Part.next<M: std.Storable>(mut p: Part<M>) -> Option<News> {
+    if match p.one { .Place(x) => x.view().news.len(), .Link(x) => x.view().news.len(), .Hall(x) => x.view().news.len(), .Gate(x) => x.view().news.len(), .Gone => 0 } == 0 { return .None }
+    let one: One<M> = .Gone
+    std.mem.swap(mut p.one, mut one)
+    match move one {
+        .Place(x) => { let y = move x; let v = y.view_of_mut(); let n = first_of(mut v[0].news); p.one = .Place(move y); n }
+        .Link(x) => { let y = move x; let v = y.view_of_mut(); let n = first_of(mut v[0].news); p.one = .Link(move y); n }
+        .Hall(x) => { let y = move x; let v = y.view_of_mut(); let n = first_of(mut v[0].news); p.one = .Hall(move y); n }
+        .Gate(x) => { let y = move x; let v = y.view_of_mut(); let n = first_of(mut v[0].news); p.one = .Gate(move y); n }
+        .Gone => .None
+    }
+}
+fn first_of(mut all: Vec<News>) -> Option<News> { if all.len() == 0 { .None } else { (try all.remove(0)).ok() } }
+/// For `renew`.
+pub fn Part.renewed<M: std.Storable>(move p: Part<M>) -> Part<M> {
+    let Part { one } = move p
+    Part<M> { one: match move one {
+        .Place(x) => One<M>.Place(Box.new(Box.into_inner(move x).renewed()))
+        .Link(x) => { let l = Box.into_inner(move x); let Cord { link, gate, name, left, news } = move l; One<M>.Link(Box.new(Cord<M> { link: link.renewed(), gate, name: move name, left: move left, news: move news })) }
+        .Hall(x) => One<M>.Hall(Box.new(Box.into_inner(move x).renewed()))
+        .Gate(x) => One<M>.Gate(Box.new(Box.into_inner(move x).renewed()))
+        .Gone => One<M>.Gone
+    } }
+}
+/// For `finish`.
+pub fn Part.finish<M>(p: Part<M>) needs { kvasir.remote.Cable } {
+    match p.one {
+        .Link(x) => x.view().link.finish()
+        .Gate(x) => if x.view().porch is .Some(q) { let r = q.clone(); r.close() }
+        _ => {}
+    }
+}
+/// For tests with `Settings.note`: what this node has written down. `None` for all parts but one.
+pub fn Part.note<M>(p: Part<M>) -> Option<Vec<u8>> { if p.one is .Hall(x) { x.view().shelf.clone() } else { .None } }
+
+/// The actor of this kind with this name. The kind must not contain a slash.
+pub fn Town.find<P, R, M: Settles>(t: Town<M>, kind: str, name: str) -> Someone<P, R, M> {
+    let to = "$kind/$name"
+    Someone<P, R, M> { place: t.places.at(slot_of(to, t.places.len())).widen<Say<M>, M>(), to: move to, marks: .None }
+}
+/// The slot of an actor. It decides where the actor lives, see `Map.owners`.
+pub fn Town.slot_of<M>(t: Town<M>, kind: str, name: str) -> u64 { slot_of("$kind/$name", t.places.len()) }
+/// Asks how the cluster is. `map_of` reads the answer.
+pub fn Town.look<A: std.Portable + std.Storable, M: std.Portable + std.Storable + Settles, F: std.Portable + std.Storable>(t: Town<M>, c: kvasir.actor.Context<A, M, F>, within: std.time.Duration) -> Option<kvasir.actor.AskId> needs { std.sys.Clock } {
+    (c.ask(t.hall, within, { move r: kvasir.actor.Reply<Say<M>> => Say<M> { what: Box.new(What<M>.Look(move r)) } })).ok()
+}
+/// Gives up all actors of this node in an orderly way, so that others can take over at once. `News.Left` says
+/// when that is done, and then the program can end.
+pub fn Town.leave<A: std.Portable + std.Storable, M: std.Portable + std.Storable + Settles, F: std.Portable + std.Storable>(t: Town<M>, c: kvasir.actor.Context<A, M, F>) -> bool { c.tell(t.hall, Say<M> { what: Box.new(What<M>.Leave) }).is_ok() }
+
+/// Sends `msg`. Never waits. If it does not arrive, it comes back as `News.Back`. A refused one comes back at
+/// once.
+pub fn Someone.tell<A: std.Portable + std.Storable, M: std.Portable + std.Storable + Settles + Takes<P, R> + kvasir.actor.Protocol<M>, F: std.Portable + std.Storable, P: std.Storable, R: std.Storable>(
+    s: Someone<P, R, M>, c: kvasir.actor.Context<A, M, F>, move msg: P,
+) -> Result<(), kvasir.actor.Refused<M>> {
+    c.tell(s.place, Takes.take(kvasir.remote.Mail<P, R> { msg: move msg, reply: .None, to: s.to.clone() }))
+}
+/// Asks a question that has to be answered within `within`. The handler is told exactly once: `Answered`
+/// with a message that `kvasir.remote.Word.answer` can read, or `Unanswered`. If `Word.answer` has nothing,
+/// then `Word.returned` says why the question was certainly not processed.
+pub fn Someone.ask<A: std.Portable + std.Storable, M: std.Portable + std.Storable + Settles + kvasir.remote.Carries + Takes<P, R> + kvasir.actor.Protocol<M>, F: std.Portable + std.Storable, P: std.Clone + std.Storable, R: std.Storable>(
+    s: Someone<P, R, M>, c: kvasir.actor.Context<A, M, F>, within: std.time.Duration, msg: P,
+) -> Result<kvasir.actor.AskId, kvasir.actor.AskRefused<M>> needs { std.sys.Clock } {
+    let due = std.sys.Clock.now().saturating_add(ns_of(within))
+    c.ask(s.place, within, { move reply: kvasir.actor.Reply<kvasir.remote.Raw> => Takes.take(kvasir.remote.Mail<P, R> { msg: msg.clone(), reply: .Some(kvasir.remote.Answer.raw(reply)), to: s.to.clone(), due }) })
+}

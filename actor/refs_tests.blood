@@ -1,0 +1,19 @@
+namespace kvasir.actor
+
+test "refs: each is the one that was put in" (seed: u64) {
+    let g = std.rand.Rng { state: std.rand.splitmix_mix(seed) }
+    let all: Vec<Ref<u64>> = []
+    for _ in 0..g.below(6) {
+        let (slot, gen) = (g.below(40), 1 + g.below(2))
+        for k in 0..g.below(5) { all.push(Ref { to: Id { slot: (slot + k).to_u32(), gen: gen.to_u32() } }) }
+    }
+    let refs = Refs.of(all)
+    assert refs.len() == all.len()
+    for i in 0..all.len() { assert refs.at(i) == all[i] }
+}
+test "refs: a row needs no memory" {
+    let all: Vec<Ref<u64>> = []
+    for i in 0..1000 { all.push(Ref { to: Id { slot: (7 + i).to_u32(), gen: 1 } }) }
+    let refs = Refs.of(all)
+    assert refs.rest.len() == 0 && refs.at(999) == all[999] && std.mem.size_of<Refs<u64>>() <= 56
+}

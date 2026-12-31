@@ -10,6 +10,7 @@ pub shareable service Exchange {
     fn enter(at: std.sys.SocketAddr, label: str, bell: kvasir.actor.Bell, fd: Option<i32>) -> u64
     fn is_open(at: std.sys.SocketAddr) -> bool
     fn arrived(door: u64) -> Option<u64>
+    fn strangers(door: u64) -> Vec<str>
     /// The socket of a line. `Err` if it is broken, and `None` if it is not connected yet.
     fn socket(line: u64) -> Result<Option<i32>, ()>
     fn leave(line: u64)
@@ -18,6 +19,8 @@ pub shareable service Exchange {
     fn orders() -> Vec<Order>
     fn connected(line: u64, fd: Option<i32>) -> Option<kvasir.actor.Bell>
     fn place(at: std.sys.SocketAddr, label: str, fd: i32) -> Option<(u64, kvasir.actor.Bell)>
+    /// Nobody waits for this one. Whoever wants to know that is rung.
+    fn mention(at: std.sys.SocketAddr, label: str) -> Option<kvasir.actor.Bell>
     fn bell_of(line: u64) -> Option<kvasir.actor.Bell>
     fn attend(move w: Option<std.sys.Waker>)
 }
@@ -31,7 +34,7 @@ pub enum Order {
 
 linear struct Desk { next: u64, lines: std.Map<u64, Plug>, doors: std.Map<u64, Door>, ears: Vec<std.sys.SocketAddr>, orders: Vec<Order>, waker: Option<std.sys.Waker> }
 @derive(Copy) struct Plug { bell: kvasir.actor.Bell, fd: Option<i32>, broken: bool }
-struct Door { at: std.sys.SocketAddr, label: str, bell: kvasir.actor.Bell, came: Option<u64> }
+struct Door { at: std.sys.SocketAddr, label: str, bell: kvasir.actor.Bell, came: Option<u64>, strangers: Vec<str> = [] }
 
 fn desk_new() -> std.sync.Mutex<Desk> { std.sync.Mutex.new(Desk { next: 1, lines: std.Map.new(), doors: std.Map.new(), ears: [], orders: [], waker: .None }) }
 fn desk_drop(move m: std.sync.Mutex<Desk>) { let Desk { waker, .. } = m.into_inner(); let_go(move waker) }
@@ -61,6 +64,7 @@ pub layer Switch: Exchange {
     }
     fn is_open(at: std.sys.SocketAddr) -> bool { desk.with { mut d => d.ears.contains(at) } }
     fn arrived(door: u64) -> Option<u64> { desk.with { mut d => if d.doors.lookup(door) is .Some(x) { let y = x.clone(); y.came = .None; let _ = d.doors.replace(door, move y); x.came } else { .None } } }
+    fn strangers(door: u64) -> Vec<str> { desk.with { mut d => if d.doors.lookup(door) is .Some(x) { let _ = d.doors.replace(door, Door { strangers: [], ..x.clone() }); x.strangers.clone() } else { [] } } }
     fn socket(line: u64) -> Result<Option<i32>, ()> { desk.with { mut d => if d.lines.lookup(line) is .Some(p) { if p.broken { Result<Option<i32>, ()>.Err(()) } else { .Ok(p.fd) } } else { .Err(()) } } }
     fn leave(line: u64) { desk.with { mut d => if d.lines.remove(line) is .Some(p) { d.order(.Drop { line, fd: p.fd }) } } }
     fn close(door: u64) { desk.with { mut d => if d.doors.remove(door) is .Some(x) { if x.came is .Some(line) { if d.lines.remove(line) is .Some(p) { d.order(.Drop { line, fd: p.fd }) } } } } }
@@ -85,6 +89,20 @@ pub layer Switch: Exchange {
                 break
             }
             out
+        }
+    }
+    fn mention(at: std.sys.SocketAddr, label: str) -> Option<kvasir.actor.Bell> {
+        desk.with { mut d =>
+            for k in d.doors.keys() {
+                let .Some(x) = d.doors.lookup(k) else { continue }
+                if x.at != at || x.label.len() > 0 { continue }
+                if x.strangers.contains(label) || x.strangers.len() >= STRANGERS { return .None }
+                let all = x.strangers.clone()
+                all.push(label.clone())
+                let _ = d.doors.replace(k, Door { strangers: all, ..x.clone() })
+                return Option<kvasir.actor.Bell>.Some(x.bell)
+            }
+            .None
         }
     }
     fn bell_of(line: u64) -> Option<kvasir.actor.Bell> { desk.with { mut d => if d.lines.lookup(line) is .Some(p) { Option<kvasir.actor.Bell>.Some(p.bell) } else { .None } } }
@@ -114,6 +132,7 @@ pub layer Sockets: Cable needs { Exchange, std.sys.Net, std.sys.Random } {
         }
     }
     fn arrived(door: u64) -> Option<u64> { Exchange.arrived(door) }
+    fn strangers(door: u64) -> Vec<str> { Exchange.strangers(door) }
     fn send(line: u64, bytes: std.bytes.Bytes, from: u64) -> Option<u64> {
         let raw = match Exchange.socket(line) { .Ok(.Some(r)) => r, .Ok(.None) => { return .Some(0) }, .Err(_) => { return .None } }
         let fd = std.os.from_raw(raw)
@@ -151,6 +170,8 @@ struct Dialing { line: u64, fd: i32, label: str }
 struct Guest { token: u64, fd: i32, at: std.sys.SocketAddr, said: std.bytes.Bytes, since: u64 }
 /// So many strangers at the same time. When there are more, the oldest has to go.
 const GUESTS: u64 = 64
+/// So many names of callers are remembered until somebody asks for them.
+const STRANGERS: u64 = 64
 /// The numbers of sockets that are not lines.
 const PRIVATE: u64 = 0x4000_0000_0000_0000u64
 /// How long the thread waits at most, in nanoseconds. It only matters for the end of the program and
@@ -285,9 +306,12 @@ fn Porter.listen_to(mut p: Porter, mut poller: std.sys.Poller, i: u64, mut bells
         match got { .Ok(n) => if n == 0 { return p.send_away(mut poller, i) }, .Err(e) => { return if e.kind is .WouldBlock { () } else { p.send_away(mut poller, i) } } }
     }
     let name = (try std.text.from_utf8_slice(p.guests[i].said.view_range(1, p.guests[i].said.len()))).ok()
-    let to: Option<(u64, kvasir.actor.Bell)> = if name is .Some(s) { Exchange.place(p.guests[i].at, s, raw) } else { .None }
+    let to: Option<(u64, kvasir.actor.Bell)> = if name is .Some(s) && s.len() > 0 { Exchange.place(p.guests[i].at, s, raw) } else { .None }
     // Perhaps the link is only about to come. The other side tries again.
-    let .Some(x) = to else { return p.send_away(mut poller, i) }
+    let .Some(x) = to else {
+        if name is .Some(s) { if s.len() > 0 { if Exchange.mention(p.guests[i].at, s) is .Some(b) { bells.push(b) } } }
+        return p.send_away(mut poller, i)
+    }
     let (line, bell) = x
     let _ = try p.guests.swap_remove(i)
     let _ = try std.sys.Poll.modify(mut poller, raw, std.sys.Token { raw: line }, both())

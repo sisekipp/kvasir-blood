@@ -1,0 +1,50 @@
+/// For programs that do not know in advance who will call them.
+namespace kvasir.remote
+
+/// Tells who calls this program and is not waited for. It is a part of the state of an actor, which calls
+/// `look` and `goes_on` with each of its events. A name proves nothing yet: only the link that waits for it asks for the key.
+@derive(Eq, Hash, Show)
+pub struct Porch<M> { priv me: str, priv road: Road<M>, priv key: u64, priv door: Option<u64> = .None, priv ask: Option<kvasir.actor.AskId> = .None, priv seen: Vec<str> = [] }
+
+/// At an address of this machine. Links can wait at the same one. The actor must not use the timer `key`
+/// for anything else.
+pub fn Porch.at<M>(me: str, at: std.sys.SocketAddr, key: u64) -> Porch<M> { Porch<M> { me: me.clone(), road: .Cable { at }, key } }
+/// At a `Hub`, for tests.
+pub fn Porch.beside<M>(me: str, hub: kvasir.actor.Ref<Word<M>>, key: u64) -> Porch<M> { Porch<M> { me: me.clone(), road: .Hub { to: hub }, key } }
+
+/// Looks who has called since the last time. `Err` if nobody can listen at this address now.
+pub fn Porch.look<A: ?Discard + std.Portable + std.Storable, M: std.Portable + std.Storable + Carries, F: std.Portable + std.Storable>(
+    mut p: Porch<M>, c: kvasir.actor.Context<A, M, F>,
+) -> Result<Vec<str>, Trouble> needs { Cable } {
+    let names: Vec<str> = []
+    if p.road is .Cable { at } {
+        if p.door is .None { p.door = Cable.wait(at, "", c.bell(p.key)) }
+        let .Some(d) = p.door else { return .Err(.CannotListen) }
+        for label in Cable.strangers(d) { if caller_of(label, p.me) is .Some(n) { if !names.contains(n) { names.push(n) } } }
+    }
+    .Ok(move names)
+}
+/// For `Answered`: the names that a hub knows.
+pub fn Porch.told<M>(mut p: Porch<M>, ask: kvasir.actor.AskId, w: Word<M>) -> Vec<str> {
+    if p.ask != .Some(ask) { return [] }
+    p.ask = .None
+    if w.what is .Callers(all) { p.seen = all.clone(); all.clone() } else { [] }
+}
+/// For `Started`: the questions of the one before are gone.
+pub fn Porch.renewed<M>(move p: Porch<M>) -> Porch<M> { Porch<M> { ask: .None, seen: [], ..p } }
+/// Call it at the end of each event.
+pub fn Porch.goes_on<A: ?Discard + std.Portable + std.Storable, M: std.Portable + std.Storable + Carries, F: std.Portable + std.Storable>(mut p: Porch<M>, c: kvasir.actor.Context<A, M, F>) needs { std.sys.Clock } {
+    if p.road is .Hub { to } { if p.ask is .None {
+        let (me, seen) = (p.me.clone(), p.seen.clone())
+        p.ask = c.ask(to, FOREVER, { move r: kvasir.actor.Reply<Word<M>> => Word<M> { what: .Mind { me: me.clone(), seen: seen.clone(), reply: move r } } }).ok()
+    } }
+}
+/// For the end of the actor.
+pub fn Porch.close<M>(mut p: Porch<M>) needs { Cable } { if p.door is .Some(d) { Cable.close(d) }; p.door = .None }
+
+/// Who calls `me` with this label, if it is a link.
+fn caller_of(label: str, me: str) -> Option<str> {
+    let parts = label.split("\n")
+    if parts.len() != 3 || parts[1] != me || parts[0].len() == 0 || parts[0].len() > MAX_PROGRAM { return .None }
+    .Some(parts[0].clone())
+}

@@ -1,0 +1,7 @@
+Package {
+    name: "kvasir.cluster.files"
+    version: "0.1.0"
+    deps: [Dep { name: "kvasir.cluster", source: .Path { path: "../cluster" }, caps: [.Clock, .Net, .Random] }]
+    caps: [.Clock, .Fs, .Net, .Random]
+    test_caps: [.Clock, .Fs, .Scheduler, .Stdio]
+}

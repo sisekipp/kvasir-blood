@@ -1,0 +1,36 @@
+namespace kvasir.actor
+
+/// Many addresses in little space, for a library that hands all of them to each actor. If they were started
+/// one after the other, they often live side by side, and then a thousand need no more room than one.
+@derive(Eq, Hash)
+pub struct Refs<P> { priv first: Run, priv rest: Vec<Run>, priv marks: Option<Ref<P>> = .None }
+/// The actors in `count` places from `slot` on, which all have the same `gen`.
+@derive(Copy, Eq, Hash, Show)
+priv struct Run { slot: u32 = 0, gen: u32 = 0, count: u32 = 0 }
+impl<P> std.Show for Refs<P> { fn show(r: Self, mut out: str) { out.push("${r.len()} actors") } }
+
+pub fn Refs.of<P>(all: Vec<Ref<P>>) -> Refs<P> {
+    let runs: Vec<Run> = []
+    for r in all {
+        let n = runs.len()
+        if n > 0 { let last = runs[n - 1]; if last.gen == r.to.gen && last.slot + last.count == r.to.slot { runs[n - 1].count += 1; continue } }
+        runs.push(Run { slot: r.to.slot, gen: r.to.gen, count: 1 })
+    }
+    if runs.len() == 0 { return Refs<P> { first: Run {}, rest: [] } }
+    let first = runs[0]
+    let _ = try runs.remove(0)
+    Refs<P> { first, rest: move runs }
+}
+pub fn Refs.len<P>(r: Refs<P>) -> u64 { let n = r.first.count.to_u64(); for x in r.rest { n += x.count.to_u64() }; n }
+/// The one with this number, from 0 on.
+pub fn Refs.at<P>(r: Refs<P>, i: u64) -> Ref<P>
+requires i < r.len()
+{
+    if i < r.first.count.to_u64() { return Ref { to: Id { slot: r.first.slot + i.to_u32(), gen: r.first.gen } } }
+    let left = i - r.first.count.to_u64()
+    for x in r.rest {
+        if left < x.count.to_u64() { return Ref { to: Id { slot: x.slot + left.to_u32(), gen: x.gen } } }
+        left -= x.count.to_u64()
+    }
+    Ref { to: ROOT }
+}

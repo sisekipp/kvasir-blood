@@ -1,0 +1,19 @@
+syntax = "proto3";
+package kvasir.examples.market;
+
+// What a shop owes the account with the same number.
+message Payment {
+  uint64 cents = 1;
+}
+
+// To an account: a parcel with payments, or a question for what it has.
+message ToAccount {
+  bytes parcel = 1;
+  bool how_much = 2;
+}
+
+// From an account: which payments are done, or its balance.
+message FromAccount {
+  bytes receipt = 1;
+  uint64 cents = 2;
+}

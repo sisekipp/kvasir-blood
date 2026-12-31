@@ -133,7 +133,7 @@ fn stall_look(d: Stall, guess: Press) -> Press {
         if p.of(d.all[i.to_u64()].id()) is .Some(seat) {
             y.words = []
             for m in seat.mail { if m is .Told(t) { y.words.push(match t.what {
-                .Page { records, .. } => .Page(snap_of(records)), .Kept => .Kept, .Refused(_) | .Taken | .NoLog => .Refused, .Later => .Later, .Missing => .Missing
+                .Page { records, .. } => .Page(snap_of(records)), .Kept => .Kept, .Refused(_) | .Taken | .NoLog | .Lost { .. } | .NoTitle | .Claimed => .Refused, .Later => .Later, .Missing => .Missing
                 .News { records, next, end } => { let all: Vec<Vec<u8>> = []; for r in records { all.push(page_of(r)) }; .News { all, next: next.to_u8(), end } }
             }) } }
             if seat.state is .Some(.Seer(v)) {
@@ -163,7 +163,7 @@ fn stall_look(d: Stall, guess: Press) -> Press {
                 .Read { .. } => .Load { who, live }
                 .Store(s) => if who == 9 { .Write((s.before).to_u8()) } else { .Save { who, live, snap: snap_of(s.records) } }
                 .Follow { from, most, waits, .. } => .Ask { who, live, from: spot(from), many: most > 1, waits }
-                .Mark => .Mark
+                .Mark | .Claim(_) => .Mark
             })
         } }
         if seat.state is .Some(.Book(j)) {

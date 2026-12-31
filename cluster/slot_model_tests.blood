@@ -1,0 +1,142 @@
+/// One slot as a model, with a store: two nodes, the page that says who owns the slot, and the terms. Nodes
+/// die, freeze and are cut off, and a write can come late, even after the death of its sender. It is checked
+/// completely. How the leader changes is in `lease_model_tests.blood`, and how messages move is in
+/// `move_model_tests.blood`.
+namespace kvasir.cluster
+
+@derive(Copy, Eq, Hash, Show) struct Holder {
+    up: bool = true, frozen: bool = false,
+    /// What the page thinks: the lease has not ended.
+    live: bool = true,
+    /// What the node thinks of its own lease.
+    sure: bool = true,
+    /// The term it holds, or 0. Whether it works, and with which state.
+    term: u8 = 0, open: bool = false, read: bool = false, state: u8 = 0,
+    /// A write on its way: its term and the state that it follows.
+    way: bool = false, way_term: u8 = 0, way_on: u8 = 0,
+}
+@derive(Copy, Eq, Hash, Show) struct Realm { n: [Holder; 2] = [Holder {}, Holder {}], owner: u8 = 0, term: u8 = 0, fence: u8 = 0, value: u8 = 0, told: u8 = 0, bad: u8 = 0, hand: u8 = 0, fault: u8 = 0 }
+@derive(Copy, Eq, Hash, Show) enum SlotDeed { Take(u8), Read(u8), Claim(u8), Work(u8), Arrive(u8), LoseWay(u8), Release(u8), Lapse(u8), Expire(u8), Learn(u8), Join(u8), Die(u8), Start(u8), Freeze(u8), Wake(u8) }
+@derive(Copy, Eq) enum SlotSin { None, NoFence, ReadsFirst, SameTerm, ExpiresEarly, WorksOn, NobodyLooks, SameRun }
+@derive(Copy) struct SlotRules { bads: u8 = 3, hands: u8 = 1, freezes: bool = true, stored: bool = true, sin: SlotSin = SlotSin.None }
+const VALUES: u8 = 3
+fn with_holder(w: Realm, k: u8, x: Holder) -> Realm { let v = w; v.n[k.to_u64()] = x; v }
+fn broken_realm(w: Realm, f: u8) -> Realm { if w.fault == 0 { Realm { fault: f, ..w } } else { w } }
+/// It gives up everything it holds.
+fn emptied(x: Holder) -> Holder { Holder { term: 0, open: false, read: false, state: 0, ..x } }
+
+impl verify.Named<SlotDeed> for SlotRules { fn action_name(_m: Self, a: SlotDeed) -> str { "$a" } }
+impl verify.Model<Realm, SlotDeed> for SlotRules {
+    fn init(_m: Self, mut out: Vec<Realm>) { out.push(Realm {}) }
+    fn actions(m: Self, w: Realm, mut out: Vec<SlotDeed>) {
+        for k: u8 in 0..2 { for a in [SlotDeed.Take(k), SlotDeed.Read(k), SlotDeed.Claim(k), SlotDeed.Work(k), SlotDeed.Arrive(k), SlotDeed.LoseWay(k), SlotDeed.Release(k), SlotDeed.Lapse(k), SlotDeed.Expire(k), SlotDeed.Learn(k), SlotDeed.Join(k), SlotDeed.Die(k), SlotDeed.Start(k), SlotDeed.Freeze(k), SlotDeed.Wake(k)] { if verify.Model.step(m, w, a) is .Some(_) { out.push(a) } } }
+    }
+    fn step(m: Self, w: Realm, a: SlotDeed) -> Option<Realm> {
+        match a {
+            // The page gives the slot to somebody if nobody has it, or if the owner's lease has ended.
+            .Take(k) => {
+                let x = w.n[k.to_u64()]
+                if !x.up || x.frozen || !x.sure || !x.live || x.term != 0 || w.term >= 6 { return .None }
+                if w.owner != 0 && (w.owner == k + 1 || w.n[(w.owner - 1).to_u64()].live) { return .None }
+                let term = if m.sin == SlotSin.SameTerm && w.term > 0 { w.term } else { w.term + 1 }
+                .Some(Realm { owner: k + 1, term, ..with_holder(w, k, Holder { term, ..x }) })
+            }
+            // Only for the mistake of reading before claiming.
+            .Read(k) => {
+                let x = w.n[k.to_u64()]
+                if m.sin != SlotSin.ReadsFirst || !x.up || x.frozen || x.term == 0 || x.read || x.open { return .None }
+                .Some(with_holder(w, k, Holder { read: true, state: w.value, ..x }))
+            }
+            // The store learns the new term, refuses older ones from now on, and hands out what it has.
+            .Claim(k) => {
+                let x = w.n[k.to_u64()]
+                if !x.up || x.frozen || x.term == 0 || x.open || (m.sin == SlotSin.ReadsFirst && !x.read) { return .None }
+                if x.term < w.fence && m.sin != SlotSin.NoFence { return .Some(with_holder(w, k, emptied(x))) }
+                .Some(Realm { fence: std.num.max(x.term, w.fence), ..with_holder(w, k, Holder { open: true, state: if x.read { x.state } else { w.value }, ..x }) })
+            }
+            // The actor gets a message. If it stores, the write is on its way.
+            .Work(k) => {
+                let x = w.n[k.to_u64()]
+                if !x.up || x.frozen || !x.open || (!x.sure && m.sin != SlotSin.WorksOn) { return .None }
+                let y = w.n[(1 - k).to_u64()]
+                if !m.stored {
+                    // Two of them work at the same time.
+                    if !(y.up && y.open && (y.sure || m.sin == SlotSin.WorksOn) && !y.frozen) { return .None }
+                    return .Some(broken_realm(w, 1))
+                }
+                if x.way || w.value >= VALUES || x.state >= VALUES { return .None }
+                .Some(with_holder(w, k, Holder { way: true, way_term: x.term, way_on: x.state, state: x.state + 1, ..x }))
+            }
+            .Arrive(k) => {
+                let x = w.n[k.to_u64()]
+                if !x.way { return .None }
+                let y = Holder { way: false, way_term: 0, way_on: 0, ..x }
+                if x.way_term != w.fence && m.sin != SlotSin.NoFence { return .Some(with_holder(w, k, if x.up && x.term == x.way_term { emptied(y) } else { y })) }
+                // Somebody else has stored something that this one does not know.
+                if x.way_on != w.value { return .Some(broken_realm(w, 2)) }
+                .Some(Realm { value: w.value + 1, told: w.value + 1, ..with_holder(w, k, y) })
+            }
+            .LoseWay(k) => { let x = w.n[k.to_u64()]; if !x.way || x.up { return .None }; .Some(with_holder(w, k, Holder { way: false, way_term: 0, way_on: 0, ..x })) }
+            // The other one shall have it. Everything on its way is finished first.
+            .Release(k) => {
+                let x = w.n[k.to_u64()]
+                if !x.up || x.frozen || !x.open || x.way || w.hand == m.hands || w.owner != k + 1 || w.term != x.term { return .None }
+                .Some(Realm { owner: 0, hand: w.hand + 1, ..with_holder(w, k, emptied(x)) })
+            }
+            // Cut off from the page: the node's own clock ends the lease first.
+            .Lapse(k) => {
+                let x = w.n[k.to_u64()]
+                if !x.up || x.frozen || !x.sure || w.bad == m.bads { return .None }
+                .Some(Realm { bad: w.bad + 1, ..with_holder(w, k, Holder { sure: false, ..if m.sin == SlotSin.WorksOn { x } else { emptied(x) } }) })
+            }
+            .Expire(k) => {
+                let x = w.n[k.to_u64()]
+                if !x.live || m.sin == SlotSin.NobodyLooks || (x.up && !x.frozen && x.sure && m.sin != SlotSin.ExpiresEarly) { return .None }
+                .Some(with_holder(w, k, Holder { live: false, ..x }))
+            }
+            // It is awake again, and the page says that its lease is over.
+            .Learn(k) => { let x = w.n[k.to_u64()]; if !x.up || x.frozen || x.live || !x.sure { return .None }; .Some(with_holder(w, k, Holder { sure: false, ..emptied(x) })) }
+            .Join(k) => { let x = w.n[k.to_u64()]; if !x.up || x.frozen || x.live || x.sure { return .None }; .Some(Realm { owner: if w.owner == k + 1 && m.sin != SlotSin.SameRun { 0 } else { w.owner }, ..with_holder(w, k, Holder { live: true, sure: true, ..emptied(x) }) }) }
+            .Die(k) => { let x = w.n[k.to_u64()]; if !x.up || w.bad == m.bads { return .None }; .Some(Realm { bad: w.bad + 1, ..with_holder(w, k, Holder { up: false, frozen: false, sure: false, ..emptied(x) }) }) }
+            .Start(k) => { let x = w.n[k.to_u64()]; if x.up { return .None }; .Some(with_holder(w, k, Holder { up: true, ..x })) }
+            .Freeze(k) => { let x = w.n[k.to_u64()]; if !m.freezes || !x.up || x.frozen || w.bad == m.bads { return .None }; .Some(Realm { bad: w.bad + 1, ..with_holder(w, k, Holder { frozen: true, ..x }) }) }
+            .Wake(k) => { let x = w.n[k.to_u64()]; if !x.frozen { return .None }; .Some(with_holder(w, k, Holder { frozen: false, ..x })) }
+        }
+    }
+    fn check(_m: Self, w: Realm, mut broken: Vec<verify.FailureId>) {
+        if w.fault != 0 { broken.push(verify.FailureId.invariant("cluster", .Custom(if w.fault == 1 { "two_at_once" } else { "forked" }))) }
+        if w.told > w.value { broken.push(verify.FailureId.invariant("cluster", .Custom("lost"))) }
+    }
+}
+@derive(Copy, Eq, Hash) enum SlotHope { Always, Served }
+@derive(Copy, Eq) struct SlotTurn { bit: u8 }
+impl verify.Temporal<Realm, SlotDeed, SlotHope, SlotTurn> for SlotRules {
+    fn holds(_m: Self, h: SlotHope, w: Realm) -> bool { match h { .Always => true, .Served => { for x in w.n { if x.up && x.open && x.sure && x.term == w.term { return true } }; false } } }
+    fn law(_m: Self, a: SlotDeed) -> Option<SlotTurn> { match a { .Take(k) => .Some(SlotTurn { bit: k }), .Claim(k) => .Some(SlotTurn { bit: 2 + k }), .Arrive(k) => .Some(SlotTurn { bit: 4 + k }), .Expire(k) => .Some(SlotTurn { bit: 6 + k }), .Learn(k) => .Some(SlotTurn { bit: 8 + k }), .Join(k) => .Some(SlotTurn { bit: 10 + k }), .Start(k) => .Some(SlotTurn { bit: 12 + k }), .Wake(k) => .Some(SlotTurn { bit: 14 + k }), _ => .None } }
+    fn law_bit(_m: Self, l: SlotTurn) -> u8 { l.bit }
+    fn properties(_m: Self, mut props: Vec<verify.Property<SlotHope>>, mut fair: Vec<verify.Fairness<SlotTurn>>) {
+        props.push(.LeadsTo { trigger: .Always, response: .Served })
+        for i: u8 in 0..16 { fair.push(.Weak(SlotTurn { bit: i })) }
+    }
+}
+fn slot_spec(m: SlotRules) -> verify.Spec<SlotRules, Realm, SlotDeed, verify.Exact<SlotRules, Realm>> { verify.spec<SlotRules, Realm, SlotDeed>(m) }
+fn slot_proves(name: str, m: SlotRules) needs { std.test.Asserts } {
+    let sp = slot_spec(m)
+    let space = sp.explore(.{ name: name.clone(), max_states: .Some(1_500_000) })
+    sp.liveness(space, .{ name: name.clone() })
+    if space.states_len() < 1000 { std.test.fail_msg("${space.states_len()} states") }
+}
+@timeout(ms: 90000) test "slot model: stored" { slot_proves("stored", SlotRules {}) }
+@timeout(ms: 90000) test "slot model: not stored" { slot_proves("not stored", SlotRules { stored: false, freezes: false }) }
+fn slot_slip(name: str, m: SlotRules) -> verify.BreakVerdict { verify.breaks(name, slot_spec(m).try_explore(.{ name: "slip", max_states: .Some(1_500_000) }).verdict, .{}) }
+fn slot_stall(name: str, m: SlotRules) -> verify.BreakVerdict { let sp = slot_spec(m); let seen = sp.try_explore(.{ name: "stall", max_states: .Some(1_500_000) }); verify.breaks(name, sp.try_liveness(seen.space, .{ name: "stall" }), .{}) }
+@timeout(ms: 90000) test "slot model: planted mistakes" { verify.assert_all_break([
+    slot_slip("the store does not look at the term", SlotRules { sin: .NoFence }),
+    slot_slip("read before the store knows the new term", SlotRules { sin: .ReadsFirst }),
+    slot_slip("the term stays the same", SlotRules { sin: .SameTerm }),
+    slot_slip("frozen, without a store", SlotRules { stored: false }),
+    slot_slip("the page is quicker than the node", SlotRules { stored: false, freezes: false, sin: .ExpiresEarly }),
+    slot_slip("goes on without a lease", SlotRules { stored: false, freezes: false, sin: .WorksOn }),
+    slot_stall("a new run is taken for the old one", SlotRules { sin: .SameRun }),
+    slot_stall("nobody ends a lease", SlotRules { sin: .NobodyLooks }),
+]) }

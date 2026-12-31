@@ -24,7 +24,7 @@ fn over(mut tape: std.Tape) -> bool needs { std.sim.Disk } {
 
 test "sqlite: nothing is lost in any life" {
     let (lost, kept, batches, cuts) = (0u64, 0u64, 0u64, 0u64)
-    for seed in 0..100u64 {
+    for seed in 0..140u64 {
         let tape = std.tape.fresh(seed)
         let t = kvasir.persist.Trial.new()
         provide { std.sim.SimDisk } {

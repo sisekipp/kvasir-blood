@@ -1,0 +1,10 @@
+Package {
+    name: "kvasir.cluster.bench"
+    entry: "kvasir.cluster.bench.main"
+    deps: [
+        Dep { name: "kvasir.actor", source: .Path { path: "../actor" }, caps: [] },
+        Dep { name: "kvasir.remote", source: .Path { path: "../remote" }, caps: [.Clock, .Net, .Random] },
+        Dep { name: "kvasir.cluster", source: .Path { path: "../cluster" }, caps: [.Clock, .Net, .Random] },
+    ]
+    caps: [.Clock, .Env, .Net, .Random, .Scheduler, .Stdio]
+}
