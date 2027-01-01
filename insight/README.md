@@ -1,7 +1,7 @@
 # kvasir.insight
 
 See what the actors of a running program are doing, and be told when something is wrong. This is the guide. The
-[design](../openspec/changes/insight/design.md) explains why it is built this way. You should know [actors](../actor/README.md) first.
+[design](../openspec/changes/archive/2027-01-01-insight/design.md) explains why it is built this way. You should know [actors](../actor/README.md) first.
 
 [What you see](#what-you-see) · [Add it](#add-it) · [Watch a program](#watch-a-program) · [Findings](#findings) ·
 [Prometheus](#prometheus) · [Look yourself](#look-yourself) · [Testing](#testing) · [What it costs](#what-it-costs) · [Limits](#limits)

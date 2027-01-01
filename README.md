@@ -114,7 +114,8 @@ blood run kvasir.examples.account.main
 | [`reliable-delivery`](openspec/changes/archive/2026-12-30-reliable-delivery/proposal.md) | [Messages that are kept until they are processed or stored](delivery/README.md) | Works |
 | [`cluster`](openspec/changes/archive/2026-12-31-cluster/proposal.md) | [Several machines share the actors](cluster/README.md), and take over for each other | Works |
 | **All three** | | |
-| [`insight`](openspec/changes/insight/proposal.md) | [See full mailboxes, stuck actors and constant restarts](insight/README.md) while the program runs, also in Prometheus | Works |
+| [`insight`](openspec/changes/archive/2027-01-01-insight/proposal.md) | [See full mailboxes, stuck actors and constant restarts](insight/README.md) while the program runs, also in Prometheus | Works |
+| [`rolling-updates`](openspec/changes/rolling-updates/proposal.md) | Replace the programs of a cluster one after the other, with a way back | Planned |
 
 ## How fast
 
@@ -167,7 +168,7 @@ The designs of [the core](openspec/changes/archive/2026-12-29-actor-core/design.
 [remoting](openspec/changes/archive/2026-12-30-remoting/design.md#13-what-came-out), of
 [reliable delivery](openspec/changes/archive/2026-12-30-reliable-delivery/design.md#11-what-came-out), of the
 [cluster](openspec/changes/archive/2026-12-31-cluster/design.md#13-what-came-out) and of
-[watching a program](openspec/changes/insight/design.md#12-what-came-out) have all numbers. [`bench`](bench/main.blood),
+[watching a program](openspec/changes/archive/2027-01-01-insight/design.md#12-what-came-out) have all numbers. [`bench`](bench/main.blood),
 [`persist_bench`](persist_bench/main.blood), [`remote_bench`](remote_bench/main.blood), [`delivery_bench`](delivery_bench/main.blood) and
 [`cluster_bench`](cluster_bench/main.blood) are the programs.
 
