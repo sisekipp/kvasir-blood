@@ -63,6 +63,7 @@ fn Hall.handle<A: std.Portable + std.Storable, M: std.Portable + std.Storable + 
             match move Box.into_inner(move s.what) {
                 .Letter { from, bytes } => council.hear(from, bytes.view_of(), now)
                 .Leave => council.leave(now)
+                .Release => council.release(now)
                 .Look(reply) => { let _ = c.answer(move reply, Say<M> { what: Box.new(What<M>.Seen(map_from(council))) }) }
                 .Heed { slot, number, open, waits, higher, reply } => if slot < h.places.len() {
                     if h.places[slot].reply is .Some(old) { let _ = c.answer(old.clone(), Say<M> { what: Box.new(What<M>.Never) }) }
@@ -94,7 +95,7 @@ fn Hall.handle<A: std.Portable + std.Storable, M: std.Portable + std.Storable + 
 
 fn map_from(c: Council) -> Map {
     let p = c.page()
-    let m = Map { members: [], voters: [], leader: c.leader(), owners: [] }
+    let m = Map { members: [], voters: [], leader: c.leader(), owners: [], level: c.level(), level_waits_for: c.behind(), is_calm: c.is_calm() }
     for x in p.members { m.members.push(x.name.clone()) }
     for x in p.seats { m.voters.push(x.name.clone()) }
     for s in p.slots { m.owners.push(if p.member(s.owner) is .Some(x) { .Some(x.name.clone()) } else { Option<str>.None }) }
@@ -147,7 +148,7 @@ fn Hall.post<A: std.Portable + std.Storable, M: std.Portable + std.Storable + Se
 fn Hall.direct<A: std.Portable + std.Storable, M: std.Portable + std.Storable + Settles, F: std.Portable + std.Storable>(mut h: Hall<M>, council: Council, slot: u64, c: kvasir.actor.Context<A, M, F>) {
     let (term, owner) = council.where_is(slot)
     let order = if h.is_over { Order<M>.Over { term } } else { match council.duty(slot) {
-        .Open(t) => Order<M>.House { term: t }
+        .Open(t) => Order<M>.House { term: t, level: council.level() }
         .Close(t) => Order<M>.Closing { term: t }
         .Nothing => {
             let order: Order<M> = .Wait { term }

@@ -17,7 +17,23 @@ pub struct Rules {
     pub owns: bool = true,
     /// Whether what it writes down is there after a new start.
     pub keeps: bool = true,
+    pub levels: Levels = Levels {},
+    /// How much it understands of what nodes say to each other. Something else only in tests.
+    pub inner: u64 = INNER,
 }
+/// Which levels the program of this node understands. An application raises the level when it begins to store
+/// or to send something in a new way. Whoever says nothing stays at the first one for ever.
+@derive(Copy, Eq, Hash, Show)
+pub struct Levels {
+    /// It reads everything that was written in the way of these, and everything between them.
+    pub oldest: Level = 1, pub newest: Level = 1,
+    /// The cluster does not rise above this one until `Town.release` was called, so that there is a way back to
+    /// the program before. 0 if nothing shall hold it.
+    pub hold: u64 = 0,
+}
+pub type Level = u64 where self >= 1 && self <= 1_000_000_000
+/// Nothing has needed a second one yet.
+const INNER: u64 = 1
 
 /// Something that the application should know.
 @derive(Eq, Hash, Show)
@@ -34,6 +50,18 @@ pub enum News {
     Left,
     /// It cannot join now, and tries again.
     Refused(Verdict),
+    /// The cluster has this level, which the program of this node does not understand, because it is too old.
+    /// It can neither join nor vote.
+    TooOld(u64),
+    /// The cluster has this level, and the program of this node cannot read any more what was written with it.
+    /// It joins when the level has risen.
+    TooNew(u64),
+    /// This node has just refused another one, whose program is too old or too new.
+    Refuses(str),
+    /// The cluster has this level now.
+    Level(u64),
+    /// The level does not rise, because these are away, have an older program, or hold it.
+    LevelWaitsFor(Vec<str>),
     /// Another node has joined.
     In(str),
     /// Another node is gone, because it wanted to or because it has failed.
@@ -53,6 +81,9 @@ pub enum News {
     CannotListen,
     /// A message did not reach its actor.
     Back(Back),
+    /// Every voter is there and knows everything, every slot has its owner, and none is about to move. So the
+    /// next node can be replaced. It comes again whenever that was not so in between.
+    Calm,
 }
 @derive(Copy, Eq, Hash, Show)
 pub enum Silence {
@@ -62,6 +93,8 @@ pub enum Silence {
     CannotWrite,
     /// It was started with something old.
     Forgotten,
+    /// Its program is too old for the level of the cluster.
+    TooOld,
 }
 
 @derive(Eq, Hash, Show)
@@ -82,6 +115,14 @@ pub struct Council {
     priv chair: Option<Chair> = .None,
     priv own: Vec<Letter_What> = [], priv mail: Vec<(str, Vec<u8>)> = [], priv news: Vec<News> = [], priv dirty: bool = false,
     priv refused: Option<Verdict> = .None,
+    /// The highest level in everything that it has written down for the voting, and that of the nodes.
+    priv sealed: [u64; 2] = [1, 1],
+    /// Whether everything is in its place, as far as it knows.
+    priv calm: bool = false,
+    /// The level that the application knows, and whether it knows that it does not fit.
+    priv stage: u64 = 1, priv unfit: u64 = 0, priv turned_away: Vec<str> = [],
+    /// Who keeps the level from rising, since when, and whether the application knows that.
+    priv behind: Vec<str> = [], priv behind_since: u64 = 0, priv behind_told: bool = false,
     /// Disks that were on a page, and the last start of each that is over.
     priv past: Vec<(u64, u64)> = [],
 }
@@ -105,6 +146,8 @@ struct Chair {
     /// Whether a majority has confirmed it once. Before that it may not know the latest page.
     sure: bool = false,
     leases: Vec<(u64, u64)> = [],
+    /// When each member has asked it last. A new leader knows nothing about that.
+    heard: Vec<(u64, u64)> = [],
     waiting: Vec<Asking> = [], round: Option<(u64, Vec<Asking>)> = .None, again: u64 = 0,
     wishes: Vec<Asking> = [],
     /// The place in the log of the page that was proposed.
@@ -141,11 +184,16 @@ pub fn Council.new(rules: Rules, note: Option<Vec<u8>>, random: u64, now: u64) -
     let c = match move kept {
         .Some(n) if n.disk != 0 => {
             let start = n.starts + 1
-            let ballot: Option<Ballot> = if n.ballot.len() == 0 { .None } else { Ballot.read(n.ballot.view_of(), mixed(n.disk ^ start)) }
-            let damaged = n.ballot.len() > 0 && ballot is .None
+            let bytes = if n.sealed.len() > 0 { n.sealed.view_of() } else { n.ballot.view_of() }
+            let ballot: Option<Ballot> = if bytes.len == 0 { .None } else { Ballot.read(bytes, mixed(n.disk ^ start)) }
+            let damaged = bytes.len > 0 && ballot is .None
             let page = if ballot is .Some(b) { read_page(b.page().view_of()) } else { Page {} }
             if n.page is .Some(p) { if p.is_fine() && p.number > page.number { page = p.clone() } }
-            Council { rules: rules.clone(), disk: n.disk, start, run: run_of(n.disk, start), ballot, page, mute: if damaged { Option<Silence>.Some(.Damaged) } else { .None } }
+            let sealed = if ballot is .Some(b) { levels_in(b) } else { [1u64, 1] }
+            // It must not vote, and not write either. Then a newer program can go on with the notebook.
+            let too_old = sealed[0] > rules.newest() || sealed[1] > rules.inner
+            if too_old { ballot = .None }
+            Council { rules: rules.clone(), disk: n.disk, start, run: run_of(n.disk, start), ballot, page, sealed, mute: if damaged { Option<Silence>.Some(.Damaged) } else if too_old { .Some(.TooOld) } else { .None } }
         }
         _ => Council { rules: rules.clone(), disk: std.num.max(1, random), start: 1, run: run_of(random, 1), mute: .Some(.Damaged) },
     }
@@ -156,6 +204,13 @@ pub fn Council.new(rules: Rules, note: Option<Vec<u8>>, random: u64, now: u64) -
     for f in rules.founders { c.seen.push(if f == rules.me { c.disk } else { 0 }); c.reports.push([]) }
     if c.mute is .Some(m) { c.news.push(.Mute(m)) }
     c
+}
+fn Rules.newest(r: Rules) -> u64 { if r.levels.newest < r.levels.oldest { r.levels.oldest } else { r.levels.newest } }
+/// The highest level of any page that this voter has, also of one that does not hold yet.
+fn levels_in(b: Ballot) -> [u64; 2] {
+    let (level, inner) = (1u64, 1u64)
+    for x in b.pages() { let p = read_page(x.view_of()); level = std.num.max(level, p.level); inner = std.num.max(inner, p.inner) }
+    [level, inner]
 }
 fn read_page(bytes: [u8]) -> Page {
     let p = (try Page.decode(bytes, proto.Options.standard())).ok() ?? Page {}
@@ -192,6 +247,10 @@ fn Council.where_is(c: Council, slot: u64) -> (u64, Option<str>) {
 fn Council.has_stopped(c: Council) -> bool { c.stopped }
 /// Until when it may work if nothing else comes.
 pub fn Council.until(c: Council) -> u64 { c.until }
+/// Whether the next node can be replaced, as far as this one knows.
+pub fn Council.is_calm(c: Council) -> bool { c.until != 0 && c.calm }
+/// Who keeps the level from rising. Empty if this node cannot do more itself.
+pub fn Council.behind(c: Council) -> Vec<str> { c.page.behind(c.rules.newest()) }
 /// The name of the one that leads, or nothing.
 pub fn Council.leader(c: Council) -> str { c.known.clone() }
 /// Whether this node is going to leave.
@@ -207,6 +266,10 @@ pub fn Council.raise(mut c: Council, slot: u64, known: u64, now: u64) {
     let h = Held { slot, term: known }
     if !c.higher.contains(h) { c.higher.push(h); c.due = now }
 }
+/// The level does not have to wait for this node any more.
+pub fn Council.release(mut c: Council, now: u64) { if c.rules.levels.hold != 0 { c.rules.levels.hold = 0; c.due = now } }
+/// The level of the cluster, as this node knows it.
+pub fn Council.level(c: Council) -> u64 { c.page.stage() }
 /// Gives up everything in an orderly way. `News.Left` says when that is done.
 pub fn Council.leave(mut c: Council, now: u64) { c.leaves = true; c.due = now; if c.until == 0 { c.news.push(.Left) } }
 /// After `News.Lost`: everything has stopped that belonged to the lease. Only now it joins again.
@@ -220,6 +283,10 @@ pub fn Council.tick(mut c: Council, now: u64) {
     if c.ballot is .Some(_) { let b = c.take_ballot(); if move b is .Some(x) { let y = move x; y.tick(); c.ballot = .Some(move y) } }
     if now >= c.greets { c.greet(now) }
     if now >= c.due { let _ = c.ask(now) }
+    let behind = if c.until == 0 { [] } else { c.page.behind(c.rules.newest()) }
+    if behind != c.behind { c.behind = move behind; c.behind_since = now; c.behind_told = false }
+    // Not at once, because during an update this is as it should be.
+    if c.behind.len() > 0 && !c.behind_told && now >= c.behind_since + c.length() { c.behind_told = true; c.news.push(.LevelWaitsFor(c.behind.clone())) }
 }
 /// Whether it has a page from others that it has not agreed on itself yet.
 fn Council.is_ahead(c: Council) -> bool { if c.ballot is .Some(b) { read_page(b.page().view_of()).number < c.page.number } else { true } }
@@ -228,6 +295,7 @@ fn Council.seat(c: Council) -> u64 { if c.ballot is .Some(b) { b.seat() } else {
 fn Council.take_ballot(mut c: Council) -> Option<Ballot> { let b: Option<Ballot> = .None; std.mem.swap(mut c.ballot, mut b); b }
 
 fn Council.lose(mut c: Council, now: u64) {
+    c.calm = false
     c.until = 0
     c.asked = []
     c.given = []; c.higher = []
@@ -255,9 +323,11 @@ fn Council.greet(mut c: Council, now: u64) {
     let missing: Vec<str> = []
     for i in 0..c.seen.len() { if c.seen[i] == 0 { missing.push(c.rules.founders[i].clone()) } }
     if missing.len() > 0 && missing != c.missing { c.missing = missing.clone(); c.news.push(.WaitsFor(missing)) }
-    for f in c.rules.founders.clone() { if f != c.rules.me { c.send(f, .Hello(Hello { founders: c.rules.founders.clone(), slots: c.rules.slots, lease: c.rules.lease, disk: c.disk, seen: c.seen.clone() })) } }
+    for f in c.rules.founders.clone() { if f != c.rules.me { c.send(f, .Hello(Hello { founders: c.rules.founders.clone(), slots: c.rules.slots, lease: c.rules.lease, disk: c.disk, seen: c.seen.clone(), level: c.rules.first() })) } }
     c.found(now)
 }
+/// The level of a new cluster. 0 is the first one, as for programs that know nothing of levels.
+fn Rules.first(r: Rules) -> u64 { if r.levels.oldest == 1 { 0 } else { r.levels.oldest } }
 /// If every founder has seen exactly the same ones, each of them can begin by itself, and all begin alike.
 /// Nobody who has begun says this any more. So there cannot be a second cluster with another disk.
 fn Council.found(mut c: Council, now: u64) {
@@ -267,7 +337,7 @@ fn Council.found(mut c: Council, now: u64) {
     for i in 0..c.seen.len() { if c.seen[i] == 0 || c.reports[i] != c.seen { return } }
     let mark: u64 = c.rules.slots
     for d in c.seen { mark = mixed(mark ^ d) }
-    let page = Page { number: 1, cluster: std.num.max(1, mark), lease: c.rules.lease, seats_given: c.seen.len() }
+    let page = Page { number: 1, cluster: std.num.max(1, mark), lease: c.rules.lease, seats_given: c.seen.len(), level: c.rules.first() }
     let seats: Vec<u64> = []
     for i in 0..c.seen.len() { page.seats.push(Seat { number: i + 1, name: c.rules.founders[i].clone(), disk: c.seen[i] }); seats.push(i + 1) }
     for _ in 0..c.rules.slots { page.slots.push(Slot {}) }
@@ -279,7 +349,7 @@ fn Council.hear_hello(mut c: Council, from: str, h: Hello, now: u64) {
     if c.page.number != 0 { c.send(from, .Page(c.page.clone())); return }
     let .Some(i) = c.founder(from) else { return }
     if c.founder(c.rules.me) is .None { return }
-    if h.founders != c.rules.founders || h.slots != c.rules.slots || h.lease != c.rules.lease { c.tell(.Differs(from.clone())); return }
+    if h.founders != c.rules.founders || h.slots != c.rules.slots || h.lease != c.rules.lease || h.level != c.rules.first() { c.tell(.Differs(from.clone())); return }
     let is_new = c.seen[i] != h.disk || c.reports[i] != h.seen
     c.seen[i] = h.disk
     c.reports[i] = h.seen.clone()
@@ -302,6 +372,8 @@ pub fn Council.hear(mut c: Council, from: str, bytes: [u8], now: u64) {
     match x.what {
         .Some(.Hello(h)) => c.hear_hello(from, h, now),
         .Some(.Ballot(b)) => if is_ours { c.hear_ballot(from, b.view_of()) },
+        // Whoever does not understand the level has no say any more.
+        .Some(.Sealed(s)) => if is_ours && s.level <= c.rules.newest() && s.inner <= c.rules.inner { c.hear_ballot(from, s.ballot.view_of()) },
         .Some(.Asking(a)) => if is_ours || (x.cluster == 0 && c.page.number != 0) { c.hear_asking(from, a.clone()) } else if c.page.number != 0 { c.send(from, .Page(c.page.clone())) },
         .Some(.Answer(a)) => if a.to != c.rules.me { if is_ours { c.send(a.to, .Answer(a.clone())) } } else { c.hear_answer(from, a, now) },
         .Some(.Page(p)) => c.hear_page(from, p, now),
@@ -322,6 +394,9 @@ fn Council.hear_page(mut c: Council, from: str, p: Page, now: u64) {
     if c.page.number != 0 && p.cluster != c.page.cluster && (c.ballot is .Some(_) || c.until != 0) { c.tell(.Stranger(from.clone())); return }
     c.adopt(p.clone(), now)
 }
+
+/// The application learns the level as long as its node belongs to the cluster.
+fn Council.tell_level(mut c: Council) { if c.until != 0 && c.page.stage() != c.stage { c.stage = c.page.stage(); c.news.push(.Level(c.stage)) } }
 
 /// Whether a question of this one comes too late, because it was on a page and is not any more.
 fn Council.is_past(c: Council, m: Member) -> bool { for (disk, start) in c.past { if disk == m.disk { return m.start <= start } }; false }
@@ -344,6 +419,8 @@ fn Council.adopt(mut c: Council, move p: Page, now: u64) {
     } else { c.past = [] }
     for m in p.members { if m.name != c.rules.me && c.page.member(m.run) is .None { c.news.push(.In(m.name.clone())) } }
     c.page = move p
+    c.turned_away = []
+    c.tell_level()
     if c.ballot is .None { c.dirty = true }
     let given: Vec<Held> = []
     for h in c.given { if h.slot < c.page.slots.len() && c.page.slots[h.slot].owner == c.run && c.page.slots[h.slot].term == h.term { given.push(h.clone()) } }
@@ -370,6 +447,13 @@ fn Council.adopt(mut c: Council, move p: Page, now: u64) {
 /// How long to wait before the next one is asked.
 fn Council.patience(c: Council) -> u64 { std.num.max(SOON, c.length() / 15) }
 fn Council.length(c: Council) -> u64 { (if c.page.number != 0 { c.page.lease } else { c.rules.lease }) * MS }
+/// What this node says about itself.
+fn Council.self(c: Council) -> Member {
+    let can_vote = c.mute is .None && (c.rules.keeps || c.founder(c.rules.me) is .Some(_))
+    Member { name: c.rules.me.clone(), run: c.run, start: c.start, at: c.rules.at.clone(), disk: c.disk, can_vote, owns: c.rules.owns, leaves: c.leaves, oldest: c.rules.levels.oldest, newest: c.rules.newest(), hold: c.rules.levels.hold, inner: c.rules.inner }
+}
+/// Whether it can belong to the cluster, as far as it knows. Somebody who reads everything can ask without that.
+fn Council.fits(c: Council, me: Member) -> bool { if c.page.number == 0 { c.rules.levels.oldest == 1 } else { me.fits(c.page) } }
 /// False if there is nothing to ask for.
 fn Council.ask(mut c: Council, now: u64) -> bool {
     if !c.stopped || (c.leaves && c.until == 0) || (c.page.number == 0 && c.mute is .None && c.founder(c.rules.me) is .Some(_)) { return false }
@@ -381,14 +465,21 @@ fn Council.ask(mut c: Council, now: u64) -> bool {
     if to.len() == 0 { return false }
     // The last question was not answered, so somebody else is asked.
     if c.asked.len() > 0 && c.leader.len() > 0 { c.leader = "" }
+    // Nobody else would pass the question on to this one.
+    if c.chair is .Some(_) { c.leader = c.rules.me.clone() }
     let whom = if c.leader.len() > 0 { c.leader.clone() } else { c.turn += 1; to[c.turn % (if c.turn % 3 == 0 || c.page.seats.len() == 0 { to.len() } else { c.page.seats.len() })].clone() }
     c.count += 1
     c.asked.push((c.count, now))
     if c.asked.len() > 16 { let _ = try c.asked.remove(0) }
     c.due = now + c.patience()
-    let can_vote = c.mute is .None && (c.rules.keeps || c.founder(c.rules.me) is .Some(_))
-    let who: Option<Member> = .Some(Member { name: c.rules.me.clone(), run: c.run, start: c.start, at: c.rules.at.clone(), disk: c.disk, can_vote, owns: c.rules.owns, leaves: c.leaves })
-    c.send(whom, .Asking(Asking { who, count: c.count, page: c.page.number, slots: c.rules.slots, given: c.given.clone(), higher: c.higher.clone() }))
+    let me = c.self()
+    let fits = c.fits(me)
+    if fits { c.unfit = 0 } else {
+        c.due = now + c.length() / 3
+        if c.page.number != 0 && c.unfit != c.page.stage() { c.unfit = c.page.stage(); c.news.push(if c.rules.levels.oldest > c.page.stage() { News.TooNew(c.page.stage()) } else { .TooOld(c.page.stage()) }) }
+    }
+    // Whoever does not fit only wants to see the page, also from a leader that knows nothing of levels.
+    c.send(whom, .Asking(Asking { who: .Some(move me), count: c.count, page: c.page.number, slots: if fits { c.rules.slots } else { 0 }, given: c.given.clone(), higher: c.higher.clone() }))
     true
 }
 fn Council.led_by(mut c: Council, name: str) {
@@ -405,13 +496,22 @@ fn Council.hear_answer(mut c: Council, from: str, a: Answer, now: u64) {
     for (n, at) in c.asked { if n == a.count { since = .Some(at) } else if n > a.count { rest.push((n, at)) } }
     let .Some(at) = since else { return }
     c.asked = move rest
+    if !c.fits(c.self()) { return }
+    // It knows the page only now, and sees that it fits.
+    if c.unfit != 0 || (a.verdict is .OtherSlots && c.page.slots.len() == c.rules.slots) { c.due = now; return }
     if a.verdict is .Holds && c.page.member(c.run) is .Some(_) {
         // The lease counts from the question. Whoever leads counts from its answer, so it ends later there.
         let end = at + c.length() / 3 * 2
         if end <= now { return }
         if c.until == 0 { c.news.push(.Joined); c.refused = .None }
         c.until = std.num.max(c.until, end)
-        if c.given.len() == 0 && c.higher.len() == 0 && !c.leaves { c.due = std.num.max(now, at + c.length() / 3) }
+        c.tell_level()
+        // Kvasir 0.2.0 says nothing about this. Then only the page can tell.
+        let calm = c.page.is_settled() && (a.calm || (c.page.named(a.leader) is .Some(x) && x.newest == 0))
+        if calm && !c.calm { c.news.push(.Calm) }
+        c.calm = calm
+        // As long as something is about to happen, somebody may be waiting for the end of it.
+        if c.given.len() == 0 && c.higher.len() == 0 && !c.leaves { c.due = std.num.max(now, at + if calm { c.length() / 3 } else { c.patience() }) }
         return
     }
     // It may never have heard that it was in.
@@ -452,6 +552,7 @@ fn Chair.know(mut h: Chair, p: Page, now: u64) {
     let leases: Vec<(u64, u64)> = []
     for m in p.members { leases.push((m.run, h.lease_of(m.run) ?? now + p.lease * MS)) }
     h.leases = move leases
+    h.heard.retain { x => p.member(x.0) is .Some(_) }
     h.again = now
 }
 fn Chair.lease_of(h: Chair, run: u64) -> Option<u64> { for (r, end) in h.leases { if r == run { return .Some(end) } }; .None }
@@ -465,17 +566,21 @@ fn Chair.is_free(h: Chair, p: Page, m: Member, now: u64) -> bool { if p.named(m.
 fn Council.answer(mut c: Council, mut h: Chair, a: Asking, now: u64) {
     let .Some(m) = a.who else { return }
     let verdict: Verdict = .Wait
+    let fits = m.fits(c.page)
+    if a.slots != 0 && !fits && !c.turned_away.contains(m.name) { c.turned_away.push(m.name.clone()); c.news.push(.Refuses(m.name.clone())) }
     if a.slots != c.page.slots.len() { verdict = .OtherSlots } else if c.page.member(m.run) is .Some(_) {
         // What has ended stays ended, because its slots may be on their way to somebody else already.
         if (h.lease_of(m.run) ?? 0) <= now { return }
         verdict = .Holds
         h.extend(m.run, now + c.length())
+        h.heard.retain { x => x.0 != m.run }
+        h.heard.push((m.run, now))
         h.wishes.push(a.clone())
     } else if c.is_past(m) { verdict = .Over } else if !m.leaves {
         if h.is_free(c.page, m, now) { h.wishes.push(a.clone()) } else { verdict = .NameTaken }
     }
     let page: Option<Page> = if a.page < c.page.number { .Some(c.page.clone()) } else { .None }
-    let say = Letter_What.Answer(Answer { to: m.name.clone(), run: m.run, count: a.count, verdict, leader: c.rules.me.clone(), page })
+    let say = Letter_What.Answer(Answer { to: m.name.clone(), run: m.run, count: a.count, verdict, leader: c.rules.me.clone(), page, calm: c.sees_calm(h, now) })
     c.send(if a.via.len() > 0 { a.via } else { m.name }, move say)
 }
 
@@ -487,7 +592,7 @@ fn Council.draft(c: Council, h: Chair, now: u64, can_replace: bool) -> (Page, Op
         for i in 0..p.members.len() { if p.members[i].run == m.run { p.members[i] = m.clone(); known = true } }
         // The page may have changed since it asked, and a question of an earlier start can be late.
         // Whoever has left does not come back because it had asked twice.
-        if !known && (m.leaves || c.is_past(m) || !h.is_free(p, m, now)) { continue }
+        if !known && (m.leaves || !m.fits(p) || c.is_past(m) || !h.is_free(p, m, now)) { continue }
         if !known {
             let rest: Vec<Member> = []
             for x in p.members { if x.name != m.name { rest.push(x.clone()) } }
@@ -519,6 +624,8 @@ fn Council.draft(c: Council, h: Chair, now: u64, can_replace: bool) -> (Page, Op
         change = .Some((old, p.seats_given))
         for i in 0..p.seats.len() { if p.seats[i].number == old { p.before = [p.seats[i].clone()]; p.seats[i] = Seat { number: p.seats_given, name: m.name.clone(), disk: m.disk } } }
     } }
+    // While somebody is being replaced, the old voter still decides, and it may be no member any more.
+    if can_replace && change is .None { p.rise() }
     (p, change)
 }
 /// A place among the voters whose owner is away, and somebody who can take it. If that is the same node with
@@ -544,7 +651,9 @@ fn Chair.vacant_for(h: Chair, p: Page, now: u64, same: bool) -> Option<(u64, Mem
 /// Does what follows from everything that has happened, and says what is left to do.
 pub fn Council.work(mut c: Council, now: u64) -> Work {
     for _ in 0..100u64 { if !c.turn_once(now) { break } }
-    let note: Option<Vec<u8>> = if c.dirty && c.mute is .None { .Some(Note { disk: c.disk, starts: c.start, ballot: if c.ballot is .Some(b) { b.write() } else { [] }, page: if c.page.number != 0 && (c.ballot is .None || c.is_ahead()) { .Some(c.page.clone()) } else { .None } }.encode()) } else { .None }
+    let ballot: Vec<u8> = if c.dirty && c.ballot is .Some(b) { b.write() } else { [] }
+    let is_sealed = ballot.len() > 0 && c.sealed != [1, 1]
+    let note: Option<Vec<u8>> = if c.dirty && c.mute is .None { .Some(Note { disk: c.disk, starts: c.start, ballot: if is_sealed { [0] } else { ballot.clone() }, sealed: if is_sealed { ballot.clone() } else { [] }, page: if c.page.number != 0 && (c.ballot is .None || c.is_ahead()) { .Some(c.page.clone()) } else { .None } }.encode()) } else { .None }
     c.dirty = false
     Work { note, letters: std.mem.take(mut c.mail), news: std.mem.take(mut c.news) }
 }
@@ -584,6 +693,7 @@ fn Council.turn_once(mut c: Council, now: u64) -> bool {
         let lead = if b.leader() is .Some(s) { c.page.name_of(s) ?? "" } else { "" }
         let page = if out.turned { b.page() } else { [] }
         let leads = b.leads()
+        if out.dirty { c.sealed = levels_in(b) }
         c.ballot = .Some(move b)
         if out.dirty { c.dirty = true; busy = true }
         if out.turned {
@@ -593,7 +703,7 @@ fn Council.turn_once(mut c: Council, now: u64) -> bool {
             // The others do not take part in the voting, so somebody has to tell them.
             if leads { for m in c.page.members.clone() { if m.name != c.rules.me { c.send(m.name, .Page(c.page.clone())) } } }
         }
-        for (seat, body) in out.letters { if c.page.name_of(seat) is .Some(name) { c.send(name, .Ballot(body.clone())) } }
+        for (seat, body) in out.letters { if c.page.name_of(seat) is .Some(name) { c.send(name, if c.sealed == [1, 1] { Letter_What.Ballot(body.clone()) } else { .Sealed(Sealed { ballot: body.clone(), level: c.sealed[0], inner: c.sealed[1] }) }) } }
         if out.leads is .Some(n) { c.confirmed(n, now); busy = true }
         c.led_by(lead)
     }
@@ -618,4 +728,11 @@ fn Council.confirmed(mut c: Council, n: u64, now: u64) {
         }
         c.chair = .Some(move h)
     }
+}
+/// Whether everybody who votes was heard of in the last half of a lease, and has everything.
+fn Council.sees_calm(c: Council, h: Chair, now: u64) -> bool {
+    let .Some(b) = c.ballot else { return false }
+    if h.proposed is .Some(_) || b.is_between() || !b.is_even() || !c.page.is_settled() { return false }
+    for s in c.page.seats { if c.page.named(s.name) is .Some(m) { let ok = false; for (run, at) in h.heard { if run == m.run && now < at + c.length() / 2 { ok = true } }; if !ok { return false } } }
+    true
 }

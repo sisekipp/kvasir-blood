@@ -1,0 +1,192 @@
+namespace kvasir.persist
+
+/// What an earlier version of a program has stored, one line of JSON for each event or state. With it a test
+/// finds out whether the types of today still fit, without the types of that time. The lines belong into the
+/// repository. See "A new version of your program" in the guide.
+@derive(Eq, Hash, Show)
+pub struct Samples { priv lines: Vec<str> = [] }
+
+/// A sample that the type of today does not fit.
+@derive(Eq, Hash, Show)
+pub struct Misfit { pub sample: str, pub loss: Loss }
+@derive(Eq, Hash, Show)
+pub enum Loss {
+    /// It cannot be read at all. This is why.
+    Unreadable(str),
+    /// It can be read, but what was in this field is lost.
+    Forgets(str),
+}
+
+pub fn Samples.new() -> Samples { Samples {} }
+/// Reads what `text` has written. Empty lines do not count.
+pub fn Samples.read(text: str) -> Samples {
+    let s = Samples {}
+    for line in text.split("\n") { let l = line.trim(); if l.len() > 0 { s.lines.push(l.clone()) } }
+    s
+}
+/// For a file.
+pub fn Samples.text(s: Samples) -> str { let out = ""; for l in s.lines { out.push(l); out.push("\n") }; out }
+pub fn Samples.len(s: Samples) -> u64 { s.lines.len() }
+/// Adds a value, unless it has nothing that is not in other samples already. So a test can add whatever it
+/// stores, and the file stays small.
+pub fn Samples.add<T: std.Json>(mut s: Samples, value: T) { if s.loses(value).len() > 0 { s.lines.push(std.json.encode(value)) } }
+
+/// Every sample that `T` cannot read, or of which it forgets something.
+/// Nobody misses an empty text, a zero, `false` or `null`, so a field with one of them may be gone.
+pub fn Samples.misfits<T: std.Json>(s: Samples) -> Vec<Misfit> {
+    let out: Vec<Misfit> = []
+    for line in s.lines {
+        match move try std.json.decode<T>(line) { .Err(e) => { out.push(Misfit { sample: line.clone(), loss: .Unreadable(e.format()) }); continue }, .Ok(_) => {} }
+        let .Some(root) = (try std.json.Value.parse(line)).ok() else { continue }
+        let lost: Vec<str> = []
+        forgotten<T>(root, root, [], "", mut lost)
+        for x in lost { out.push(Misfit { sample: line.clone(), loss: .Forgets(x.clone()) }) }
+    }
+    out
+}
+
+/// What the earlier version would not understand, or would lose, if it read this value: the names of fields and
+/// variants that no sample has. Empty if everything is fine. It knows only the samples, so it also reports what
+/// the earlier version had but never stored.
+pub fn Samples.loses<T: std.Json>(s: Samples, value: T) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(root) = (try std.json.Value.parse(std.json.encode(value))).ok() else { return out }
+    let known: Vec<std.json.Value> = []
+    for line in s.lines { if (try std.json.Value.parse(line)).ok() is .Some(v) { known.push(v.clone()) } }
+    unknown<T>(root, root, [], "", known, mut out)
+    out
+}
+
+// Both work by changing something in the JSON and looking what `T` makes of it.
+
+/// Something that no program has written.
+priv const STRANGE: str = "\u{1}kvasir"
+priv enum Edit { Drop, Put(std.json.Value), Extra(std.json.Value) }
+
+/// The same value with a change at one place. Each step of the path says which field or item it is.
+priv fn edited(v: std.json.Value, path: Vec<u64>, at: u64, e: Edit) -> std.json.Value {
+    if at == path.len() {
+        match e {
+            .Put(x) => { return x.clone() }
+            .Extra(x) => { if v is .Object { keys, values } {
+                let o = std.json.ObjectBuilder { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+                for i in 0..keys.len() { o.push(keys[i], values[i]) }
+                o.push(STRANGE, x)
+                return o.finish()
+            } }
+            .Drop => {}
+        }
+        return v.clone()
+    }
+    let last = at + 1 == path.len()
+    match v {
+        .Object { keys, values } => {
+            let o = std.json.ObjectBuilder { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+            for i in 0..keys.len() { if i == path[at] { if !(last && e is .Drop) { o.push(keys[i], edited(values[i], path, at + 1, e)) } } else { o.push(keys[i], values[i]) } }
+            o.finish()
+        }
+        .List { items } => {
+            let all: Vec<std.json.Value> = []
+            for i in 0..items.len() { all.push(if i == path[at] { edited(items[i], path, at + 1, e) } else { items[i].clone() }) }
+            listed(all)
+        }
+        _ => v.clone()
+    }
+}
+priv fn listed(all: Vec<std.json.Value>) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    for x in all { out.push(x.clone()) }
+    .List { items: move out }
+}
+/// What `T` writes after it has read this, or nothing if it cannot read it.
+priv fn through<T: std.Json>(v: std.json.Value) -> Option<str> { match move try std.json.decode<T>(v.encode()) { .Ok(x) => .Some(std.json.encode(x)), .Err(_) => .None } }
+priv fn step_to(path: Vec<u64>, i: u64) -> Vec<u64> { let p = path.clone(); p.push(i); p }
+priv fn named(label: str, key: str) -> str { if label.len() == 0 { key.clone() } else { "$label.$key" } }
+priv fn note(mut out: Vec<str>, label: str) { let l = if label.len() == 0 { "everything" } else { label.clone() }; if !out.contains(l) { out.push(move l) } }
+
+/// Another value of the same kind. Nothing if there is none that could also be meant.
+priv fn other_than(v: std.json.Value) -> Vec<std.json.Value> {
+    match v {
+        .Null => [std.json.Value.from_u64(1)]
+        .Bool { value } => [std.json.Value.Bool { value: !value }]
+        .Number { .. } => [std.json.Value.from_u64(if v.as_u64() == .Some(1) { 2 } else { 1 })]
+        .Str { value } => similar(value)
+        .List { .. } | .Object { .. } => [std.json.Value.Null]
+    }
+}
+/// The same text with another letter or digit at one place. Something like a number or a date is still one
+/// after some of these changes, and the name of a variant after none.
+priv fn similar(s: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = [std.json.Value.Str { value: STRANGE }]
+    for i in 0..std.num.min(s.len(), 64) {
+        let b = s.byte(i)
+        let c = if b >= 48 && b < 57 || b >= 97 && b < 122 || b >= 65 && b < 90 { b + 1 } else if b == 57 || b == 122 || b == 90 { b - 1 } else { continue }
+        let bytes = std.bytes.of_str(s)
+        bytes[i] = c
+        if (try std.text.from_utf8_slice(bytes.view_of())).ok() is .Some(t) { out.push(.Str { value: t.clone() }) }
+    }
+    out
+}
+
+priv fn forgotten<T: std.Json>(root: std.json.Value, v: std.json.Value, path: Vec<u64>, label: str, mut out: Vec<str>) {
+    match v {
+        .Object { keys, values } => {
+            let whole = through<T>(root)
+            for i in 0..keys.len() {
+                let p = step_to(path, i)
+                let l = named(label, keys[i])
+                // `T` ignores a field if it makes no difference whether it is there, and what is in it.
+                let counts = through<T>(edited(root, p, 0, .Drop)) != whole
+                if !counts { for x in other_than(values[i]) { if through<T>(edited(root, p, 0, .Put(x.clone()))) != whole { counts = true; break } } }
+                if counts { forgotten<T>(root, values[i], p, l, mut out) } else if !is_nothing(values[i]) { note(mut out, l) }
+            }
+        }
+        .List { items } => for i in 0..items.len() { forgotten<T>(root, items[i], step_to(path, i), "${label}[]", mut out) }
+        _ => {}
+    }
+}
+/// Nobody misses it if it is gone.
+priv fn is_nothing(v: std.json.Value) -> bool {
+    match v { .Null => true, .Bool { value } => !value, .Number { .. } => v.as_f64() == .Some(0.0), .Str { value } => value.len() == 0, .List { items } => items.len() == 0, .Object { keys, .. } => keys.len() == 0 }
+}
+
+priv fn unknown<T: std.Json>(root: std.json.Value, v: std.json.Value, path: Vec<u64>, label: str, known: Vec<std.json.Value>, mut out: Vec<str>) {
+    let same: Vec<std.json.Value> = []
+    for k in known { if std.json.Value.kind(k) == std.json.Value.kind(v) { same.push(k.clone()) } }
+    if same.len() == 0 { return note(mut out, if v is .Str { value } { if is_variant<T>(root, v, path) { named(label, value) } else { label.clone() } } else if v is .Object { keys, .. } { if keys.len() == 1 && known.len() > 0 { named(label, keys[0]) } else { label.clone() } } else { label.clone() }) }
+    match v {
+        .Object { keys, values } => {
+            let is_map: Option<bool> = .None
+            for i in 0..keys.len() {
+                let (p, l) = (step_to(path, i), named(label, keys[i]))
+                let below: Vec<std.json.Value> = []
+                for s in same { if s.get_view(keys[i]) is .Some(x) { below.push(x.to_owned()) } }
+                if below.len() == 0 {
+                    let extra = through<T>(edited(root, path, 0, .Extra(values[i].clone())))
+                    // The names in a map are data, and not fields.
+                    let maps = is_map ?? (extra is .Some(t) && t.contains("\\u0001kvasir"))
+                    is_map = .Some(maps)
+                    if !maps {
+                        // If a field is not there, `T` takes the default. The earlier version ignores it, if it ignores any.
+                        if extra is .None || through<T>(edited(root, p, 0, .Drop)) != through<T>(root) { note(mut out, l) }
+                        continue
+                    }
+                    for s in same { if s is .Object { values: all, .. } { for k in 0..all.len() { below.push(all[k].clone()) } } }
+                }
+                if below.len() == 0 { note(mut out, l) } else { unknown<T>(root, values[i], p, if is_map == .Some(true) { "${label}{}" } else { l }, below, mut out) }
+            }
+        }
+        .List { items } => {
+            let below: Vec<std.json.Value> = []
+            for s in same { if s is .List { items: all } { for k in 0..all.len() { below.push(all[k].clone()) } } }
+            for i in 0..items.len() { if below.len() == 0 { note(mut out, "${label}[]") } else { unknown<T>(root, items[i], step_to(path, i), "${label}[]", below, mut out) } }
+        }
+        .Str { value } => {
+            for s in same { if s is .Str { value: x } { if x == value { return } } }
+            if is_variant<T>(root, v, path) { note(mut out, named(label, value)) }
+        }
+        _ => {}
+    }
+}
+/// Whether this text is the name of a variant.
+priv fn is_variant<T: std.Json>(root: std.json.Value, v: std.json.Value, path: Vec<u64>) -> bool { for x in other_than(v) { if through<T>(edited(root, path, 0, .Put(x.clone()))) is .Some(_) { return false } }; true }

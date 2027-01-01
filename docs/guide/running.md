@@ -91,7 +91,25 @@ What is stored was written by the old version, so the new one has to understand 
 
 Test it with a copy of real data before you do it.
 
-In a cluster you replace [one node after the other](../../cluster/README.md#leaving), and nobody notices.
+Going back is the harder way. The old version silently drops fields that it does not know, and cannot read new kinds of events. [`Samples`](../../persist/README.md#changing-your-types) tells you in a test what it would lose.
+
+In a cluster you replace one node after the other, and nobody notices. Wait for `Calm` each time, and write new things only when the [level of the cluster](../../cluster/README.md#updating) allows it.
+
+## With Kubernetes
+
+> [!NOTE]
+> We have tried updates with real programs, but not yet inside Kubernetes. Try this in a test cluster first.
+
+A [StatefulSet](https://kubernetes.io/docs/concepts/workloads/controllers/statefulset/) fits: each node keeps its name and its volume, and an update replaces one after the other, as soon as the one before is ready. So let
+`Calm` decide what ready means:
+
+- **Readiness probe:** say yes from the first `Calm` on, and do not take it back. A node that is not calm for a moment because another one is being replaced can still work. Leave the liveness probe to something simpler, or a cluster that waits for somebody is killed for it.
+- **`podManagementPolicy: Parallel`**. Otherwise Kubernetes starts the second founder when the first one is ready, and the first one waits for the second. Updates still go one after the other.
+- **A Service for each founder**, which selects its pod by the label [`statefulset.kubernetes.io/pod-name`](https://kubernetes.io/docs/reference/labels-annotations-taints/). A pod gets a new address each time, and the address of a founder must not change.
+  Use the address of the Service for `at` and in `founders`, and let the node listen at `0.0.0.0`. Set `publishNotReadyAddresses: true`, because the founders have to find each other before they are ready.
+- **A volume for the notebook**, so that a voter that comes back is the same one.
+- **`terminationGracePeriodSeconds`** longer than `end_within`, for example 60. Kubernetes sends `SIGTERM`, and your program [leaves](../../cluster/README.md#leaving).
+- **A [PodDisruptionBudget](https://kubernetes.io/docs/tasks/run-application/configure-pdb/)** with `maxUnavailable: 1`, so that nobody empties two machines at the same time.
 
 ## Safety
 

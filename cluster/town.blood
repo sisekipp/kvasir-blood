@@ -30,6 +30,8 @@ pub struct Settings {
     pub always: Vec<(str, str)> = [],
     /// See `kvasir.remote.Setup`.
     pub lanes: kvasir.remote.LaneCount = 2,
+    /// Which levels this program understands, see `Levels`.
+    pub levels: Levels = Levels {},
     /// For tests: a notebook in memory, empty or from `Part.note` of a node that has ended.
     pub note: Option<Vec<u8>> = .None,
 }
@@ -105,7 +107,7 @@ pub fn join<A: std.Portable + std.Storable, M: std.Portable + std.Storable + Set
     for (n, _) in s.founders { names.push(n.clone()) }
     let views: Vec<View<M>> = []
     for _ in 0..s.slots { views.push(View<M> {}) }
-    let rules = Rules { me: s.node.clone(), at: s.at.clone(), founders: move names, slots: s.slots, lease: ns_of(s.lease) / MS, owns: s.owns }
+    let rules = Rules { me: s.node.clone(), at: s.at.clone(), founders: move names, slots: s.slots, lease: ns_of(s.lease) / MS, owns: s.owns, levels: s.levels }
     let first: Result<kvasir.actor.Ref<Say<M>>, kvasir.actor.SpawnRefused<A>> = c.spawn(part(Part<M> { one: .Hall(Box.new(Hall<M> { rules: move rules, shelf: s.note.clone(), founders: s.founders.clone(), places: move views })) }))
     let hall = match move first { .Ok(r) => r, .Err(e) => { return .Err(move e) } }
     let habits = Habits { rest: ns_of(s.rest_after), end: ns_of(s.end_within), wait: ns_of(s.wait_for), most: s.most_waiting }
@@ -189,6 +191,8 @@ pub fn Town.look<A: std.Portable + std.Storable, M: std.Portable + std.Storable 
 /// Gives up all actors of this node in an orderly way, so that others can take over at once. `News.Left` says
 /// when that is done, and then the program can end.
 pub fn Town.leave<A: std.Portable + std.Storable, M: std.Portable + std.Storable + Settles, F: std.Portable + std.Storable>(t: Town<M>, c: kvasir.actor.Context<A, M, F>) -> bool { c.tell(t.hall, Say<M> { what: Box.new(What<M>.Leave) }).is_ok() }
+/// Does not hold the level back any more, see `Levels.hold`. Do it when nobody wants to go back to the program before.
+pub fn Town.release<A: std.Portable + std.Storable, M: std.Portable + std.Storable + Settles, F: std.Portable + std.Storable>(t: Town<M>, c: kvasir.actor.Context<A, M, F>) -> bool { c.tell(t.hall, Say<M> { what: Box.new(What<M>.Release) }).is_ok() }
 
 /// Sends `msg`. Never waits. If it does not arrive, it comes back as `News.Back`. A refused one comes back at
 /// once.

@@ -30,6 +30,8 @@ struct Place<M> {
     armed: u64 = 0,
     /// How many of the actors shall end, and whether one is missing that should always be there.
     ending: u64 = 0, absent: bool = false,
+    /// Whether somebody does not know the level yet, because its mailbox was full.
+    untold: bool = false,
 }
 /// What the application has chosen for all actors of the cluster, in nanoseconds.
 @derive(Copy, Eq, Hash, Show)
@@ -45,6 +47,8 @@ struct Room<M> {
     /// Whether it was told, and whether it was stopped because it took too long.
     told: bool = false, stopped: bool = false,
     always: bool = false,
+    /// The level that it knows.
+    level: u64 = 1,
 }
 /// A message that waits. `due` is the end of the time that it can.
 @derive(Eq, Hash, Show)
@@ -214,7 +218,7 @@ fn Place.heed<A: std.Portable + std.Storable, M: std.Portable + std.Storable + S
 }
 
 /// Whether messages can go to actors here now.
-fn Place.is_house<M>(p: Place<M>) -> bool { p.open is .Some(t) && p.order is .House { term } && t == term && p.higher is .None }
+fn Place.is_house<M>(p: Place<M>) -> bool { p.open is .Some(t) && p.order is .House { term, .. } && t == term && p.higher is .None }
 
 fn Place.arrive<A: std.Portable + std.Storable, M: std.Portable + std.Storable + Settles + kvasir.remote.Carries + kvasir.actor.Protocol<M>, F: std.Portable + std.Storable>(mut p: Place<M>, move x: Item<M>, now: u64, c: kvasir.actor.Context<A, M, F>, start: (Called<M>) -> Option<A>) {
     if p.order is .Over { .. } { return refuse(move x, .NotSent, mut p.news, c) }
@@ -267,15 +271,17 @@ pub struct Called<M> {
     pub title: kvasir.persist.Title,
     /// To find others.
     pub town: Town<M>,
+    /// The level of the cluster. What the actor stores and sends has to be as all programs of this level read it.
+    pub level: u64 = 1,
 }
 /// Starts an actor. Why not, if that is not possible.
 fn Place.begin<A: std.Portable + std.Storable, M: std.Portable + std.Storable + kvasir.actor.Protocol<M>, F: std.Portable + std.Storable>(mut p: Place<M>, to: str, c: kvasir.actor.Context<A, M, F>, start: (Called<M>) -> Option<A>) -> Option<kvasir.remote.Why> {
     let (kind, name) = parts_of(to)
     let .Some(town) = p.town.clone() else { return .Some(.Stopped) }
-    let .Some(a) = move start(Called<M> { town: move town, kind, name, title: kvasir.persist.Title { group: "slot ${p.slot}", term: p.open ?? 0 } }) else { return .Some(.NoSuchName) }
+    let .Some(a) = move start(Called<M> { town: move town, kind, name, title: kvasir.persist.Title { group: "slot ${p.slot}", term: p.open ?? 0 }, level: p.level() }) else { return .Some(.NoSuchName) }
     let got: Result<kvasir.actor.Ref<M>, kvasir.actor.SpawnRefused<A>> = c.spawn(move a)
     match move got {
-        .Ok(r) => { p.who.all.insert(r.id(), to.clone()); p.rooms.all.insert(to.clone(), Room<M> { to: r, beat: p.beat, always: p.always.contains(to) }); .None }
+        .Ok(r) => { p.who.all.insert(r.id(), to.clone()); p.rooms.all.insert(to.clone(), Room<M> { to: r, beat: p.beat, always: p.always.contains(to), level: p.level() }); .None }
         .Err(_) => .Some(.Full)
     }
 }
@@ -317,7 +323,7 @@ fn hand<A: std.Portable + std.Storable, M: std.Portable + std.Storable + Settles
 /// Does what the latest order says, as far as that is possible now.
 fn Place.obey<A: std.Portable + std.Storable, M: std.Portable + std.Storable + Settles + kvasir.remote.Carries + kvasir.actor.Protocol<M>, F: std.Portable + std.Storable>(mut p: Place<M>, now: u64, c: kvasir.actor.Context<A, M, F>, start: (Called<M>) -> Option<A>) {
     if p.open is .Some(t) {
-        let goes_on = p.higher is .None && p.order is .House { term } && term == t
+        let goes_on = p.higher is .None && p.order is .House { term, .. } && term == t
         if !goes_on {
             let in_order = p.higher is .None && p.order is .Closing { term } && term == t
             p.empty(in_order, now, c)
@@ -326,10 +332,10 @@ fn Place.obey<A: std.Portable + std.Storable, M: std.Portable + std.Storable + S
         }
     }
     if p.higher is .Some(h) {
-        if p.order is .House { term } { if term > h { p.news.push(.OldStore { slot: p.slot, term: h }); p.higher = .None } } else if p.order.term() > h { p.higher = .None }
+        if p.order is .House { term, .. } { if term > h { p.news.push(.OldStore { slot: p.slot, term: h }); p.higher = .None } } else if p.order.term() > h { p.higher = .None }
     }
-    if p.open is .None && p.higher is .None { if p.order is .House { term } { p.open = .Some(term) } }
-    if p.is_house() { p.attend(c, start) }
+    if p.open is .None && p.higher is .None { if p.order is .House { term, .. } { p.open = .Some(term) } }
+    if p.is_house() { p.raise(c); p.attend(c, start) }
     p.flush(now, c, start)
 }
 /// Starts those who are always there.
@@ -346,6 +352,20 @@ fn Place.empty<A: std.Portable + std.Storable, M: std.Portable + std.Storable + 
         else if !rooms[i].stopped { rooms[i].stopped = true; let _ = c.stop(rooms[i].to.id()) }
     }
 }
+/// The level that holds for this slot. A later owner never knows a smaller one, because it is on a later page.
+fn Place.level<M>(p: Place<M>) -> u64 { if p.order is .House { level, .. } { level } else { 1 } }
+/// Tells all actors the level that do not know it yet.
+fn Place.raise<A: std.Portable + std.Storable, M: std.Portable + std.Storable + Settles + kvasir.actor.Protocol<M>, F: std.Portable + std.Storable>(mut p: Place<M>, c: kvasir.actor.Context<A, M, F>) {
+    let level = p.level()
+    p.untold = false
+    let rooms = p.rooms.all.values_view_mut()
+    for i in 0..rooms.len {
+        if rooms[i].level >= level || rooms[i].ends != 0 { continue }
+        if move level_of<M>(level) is .Some(m) { if c.tell(rooms[i].to, move m) is .Err(.Full { .. }) { p.untold = true; continue } }
+        rooms[i].level = level
+    }
+}
+fn level_of<M: Settles>(level: u64) -> Option<M> { Settles.level(level) }
 fn rest_of<M: Settles>() -> M { Settles.rest() }
 
 /// The store does not let our actors store, because it knows a greater term.
@@ -398,12 +418,13 @@ fn Place.wait_on<A: std.Portable + std.Storable, M: std.Portable + std.Storable 
             else if !rooms[i].told { rooms[i].told = c.tell(rooms[i].to, rest_of<M>()).is_ok() }
         }
     }
+    if p.untold && p.is_house() { p.raise(c) }
     if p.absent && p.is_house() { p.attend(c, start) }
     p.flush(now, c, start)
 }
 /// Sets the timer if there is something to do even if nothing happens.
 fn Place.arm<A: std.Portable + std.Storable, M: std.Portable + std.Storable, F: std.Portable + std.Storable>(mut p: Place<M>, now: u64, c: kvasir.actor.Context<A, M, F>) -> Result<kvasir.actor.Next, Trouble> needs { std.sys.Clock } {
-    let at = if p.ending > 0 || p.line.len() > 0 || p.heeding is .None { now + AGAIN } else if p.absent { now + 1000 * MS } else if p.rooms.all.len() > 0 && p.habits.rest > 0 { if p.beats < now { p.beats = now + p.habits.rest / BEATS }; p.beats } else { 0 }
+    let at = if p.ending > 0 || p.untold || p.line.len() > 0 || p.heeding is .None { now + AGAIN } else if p.absent { now + 1000 * MS } else if p.rooms.all.len() > 0 && p.habits.rest > 0 { if p.beats < now { p.beats = now + p.habits.rest / BEATS }; p.beats } else { 0 }
     if at == 0 || (p.armed != 0 && p.armed <= at) { return .Ok(.Continue) }
     p.armed = at
     if c.set_timer(TICK, std.time.Duration { ns: (at - now).to_i64() }) is .Err(.TooMany) { return .Err(.TooManyTimers) }

@@ -18,6 +18,10 @@ message Page {
   repeated Slot slots = 7;
   // The voter that was replaced last. It still has a say until the replacement is complete.
   repeated Seat before = 8;
+  // In which way the programs of the application write, and the nodes among themselves. 0 means 1. Neither
+  // ever falls.
+  uint64 level = 9;
+  uint64 inner = 10;
 }
 message Member {
   string name = 1;
@@ -31,6 +35,14 @@ message Member {
   bool can_vote = 5;
   bool owns = 6;
   bool leaves = 7;
+  // The levels of the application that its program understands. 0 means 1, because Kvasir 0.2.0 and older
+  // say nothing about it.
+  uint64 oldest = 9;
+  uint64 newest = 10;
+  // It can do more, but shall not yet. 0 if nothing is held.
+  uint64 hold = 11;
+  // The same as `newest` for what the nodes say to each other.
+  uint64 inner = 12;
 }
 // The place of a voter. It stays when the member is away.
 message Seat {
@@ -55,7 +67,15 @@ message Letter {
     Asking asking = 4;
     Answer answer = 5;
     Page page = 6;
+    Sealed sealed = 7;
   }
+}
+// A ballot that only those may read who understand the level of everything that its sender has written down.
+// Programs that know nothing of levels do not look here, so they cannot vote any more.
+message Sealed {
+  bytes ballot = 1;
+  uint64 level = 2;
+  uint64 inner = 3;
 }
 // A founder that knows of no cluster says this to all others.
 message Hello {
@@ -65,6 +85,8 @@ message Hello {
   fixed64 disk = 4;
   // The disks of all founders in their order, as far as it knows them.
   repeated fixed64 seen = 5;
+  // The level with which the cluster shall begin. 0 means 1.
+  uint64 level = 6;
 }
 // A node wants to become a member, or stay one.
 message Asking {
@@ -72,6 +94,7 @@ message Asking {
   uint64 count = 2;
   // The page that it has.
   uint64 page = 3;
+  // 0 if it only wants to see the page.
   uint64 slots = 4;
   // The slots that it has given up.
   repeated Held given = 5;
@@ -92,6 +115,8 @@ message Answer {
   string leader = 5;
   // Only if the asker has an older one.
   Page page = 6;
+  // Everybody is there, and nothing is about to move.
+  bool calm = 7;
 }
 enum Verdict {
   WAIT = 0;
@@ -112,6 +137,9 @@ message Note {
   // The last page of a node that does not vote. Whoever has one never founds another cluster, and knows
   // whom to ask.
   Page page = 4;
+  // The ballot, if a higher level than the first one is in it. Then `ballot` is a single 0, so that programs
+  // that know nothing of levels take it for damaged and do not vote.
+  bytes sealed = 5;
 }
 
 // What a voter must not forget, as the library for Raft writes it.

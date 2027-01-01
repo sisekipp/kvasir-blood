@@ -389,6 +389,22 @@ What is stored outlives your program, also its next version. The JSON of the old
 
 If something does not fit, the actor fails with `Unreadable` and the number of the record. Nothing is lost by that.
 
+**An older program loses what it does not know.** It reads a state with a new field without complaining, and stores it again without the field. That matters if you go back to the version before, and while
+several versions work [in one cluster](../cluster/README.md#updating).
+
+`Samples` finds out both in a test, without the old types. They are lines of JSON that the version before has stored, and belong into your repository:
+
+```rust
+    let paid = kvasir.persist.Samples.read(PAID_THEN)
+    let got = kvasir.persist.Samples.read(GOT_THEN)
+    assert paid.misfits<PurseEvent>() == [] && got.misfits<PaidIn>() == []
+    assert paid.loses(PurseEvent.Paid(Pay { cents: 7 })) == [] && paid.loses(PurseEvent.Paid(Pay { cents: 7, fee: 1 })) == ["Paid.0.fee"]
+```
+
+- `misfits` names every sample that the type of today cannot read, and every field that it forgets.
+- `loses` names what the earlier version would lose if it read this value. It knows only the samples, so they should have every field and every kind of event once. If one is missing, it complains too often, and never too rarely.
+- `Samples.add` collects them: it takes a value only if it has something new, and `Samples.text` is for the file.
+
 ## How fast
 
 Millions of events per second on 4 virtual Xeon cores at 2.1 GHz, every one safe on the disk before its answer. The disk of this

@@ -40,19 +40,23 @@ With that one release is enough. Without levels it takes two: the first one lear
 - Each `Member` gets `oldest` and `newest`, and the `Page` gets `level`. In both, 0 means 1. So programs of today count as level 1, and nobody has to do anything.
 - Only the leader changes the page, as before. Whenever it makes a new one, it also sets the level to the smallest `newest` among **all members and all voters**, if that is more than now.
 - It never falls. If nobody is there, it stays. It is on the page, and so in every notebook.
-- Whoever wants to join has to understand the level. Otherwise the verdict is `TOO_OLD` or `TOO_NEW`.
+- Whoever wants to join has to understand the level. Otherwise it is not taken in. There is no new verdict for it, because an old program would not know it. The asker gets the page and sees by itself that it does not fit: `TooOld` or `TooNew`. The leader says `Refuses`.
 
-**Why this is safe.** Who owns a slot and which level holds are on the same page, and pages have an order. An owner has written something in the way of level 2 because its page said so. The next owner becomes one by a later page, so that one says at least 2. Nobody has to wait for anybody, and no message is needed. We checked this with a model: three nodes that join, leave, crash and learn of pages late. All 699 states are fine, and five planted mistakes are found:
+**Why this is safe.** Who owns a slot and which level holds are on the same page, and pages have an order. An owner has written something in the way of level 2 because its page said so. The next owner becomes one by a later page, so that one says at least 2. Nobody has to wait for anybody, and no message is needed. We checked this with a model of up to three nodes that join, leave, crash, vote and learn of pages late: 2.2 million states ([`level_model_tests.blood`](../../../cluster/level_model_tests.blood)). Ten planted mistakes are found, among them:
 
-| Planted mistake | Found after |
-|---|---|
-| The level rises as soon as one node understands it | 6 steps |
-| Anybody can join | 9 steps |
-| New programs write in the new way at once | 9 steps |
-| A new owner does not look at the level | 13 steps |
-| The level is forgotten when everybody is gone | 14 steps |
+- The level rises as soon as one node understands it.
+- Anybody can join, or an old program can still vote.
+- New programs write in the new way at once.
+- A new owner does not look at the level.
+- The level is forgotten when everybody is gone.
 
-**Old voters.** A program with Kvasir 0.1.0 or 0.2.0 does not check levels. If it came back after the level had risen, it could be elected and let itself in. Two things prevent this. The level waits for voters that are away. And from level 2 on, ballots travel in a new field of the letter, together with the `newest` of their sender. Old programs do not see that field, and new ones ignore ballots from somebody who is too old. This is not in the model yet, and the first task is to put it there.
+Steps of the real code are compared with the model, and the random courses of the cluster now mix programs of several levels with those of Kvasir 0.2.0.
+
+**Old voters.** A program with Kvasir 0.1.0 or 0.2.0 does not check levels. If it came back after the level had risen, it could be elected and let itself in. So from level 2 on, ballots travel in a new field of the letter, together with the level of everything that the sender has written down, and the notebook has them in a new field as well. Old programs do not see these fields. They find a damaged notebook, leave it as it is, and do not vote.
+
+The level also waits for voters that are away. The model says that this is not needed for safety. But without it, a voter that crashed in the middle of an update could not come back with its old program, and the cluster might miss its vote.
+
+**While a voter is being replaced**, the level waits too. The old one still decides then, and may be no member any more.
 
 **If a voter is gone for good**, and no other node with a notebook can take its place, the level does not rise. The news says for whom it waits. That is right, because the update is not over.
 
@@ -63,7 +67,7 @@ With that one release is enough. Without levels it takes two: the first one lear
 
 If the mailbox is full, the message is sent again later, as with `rest`. Until then the actor writes in the old way, which everybody can read. So it does no harm if it comes late.
 
-`Town.level` answers for everybody else, and the news `Level` says it to the application.
+`Map.level` answers for everybody else, and the news `Level` says it to the application.
 
 Actors without a cluster have no level. In a program with a single node, the cluster of one does the same job.
 
@@ -83,7 +87,7 @@ The program counts as level 1 until `Town.release` is called. That can be a butt
 
 `Joined` only says that a node belongs to the cluster. Its slots may still be on their way, and its notebook may be behind. If the next founder is ended then, two of three are missing for a moment.
 
-So there is a news `Calm`. The node has a lease, all seats belong to members, the leader has heard from each of them within a third of a lease, and no slot has a `next` or no owner. The leader writes this into its answers, so every node knows it without more letters. An application uses it for a health check that Kubernetes calls [readiness](https://kubernetes.io/docs/concepts/configuration/liveness-readiness-startup-probes/).
+So there is a news `Calm`. The node has a lease, all seats belong to members, the leader has heard from each of them within half a lease, and no slot has a `next` or no owner. The leader writes this into its answers, so every node knows it without more letters. A leader with Kvasir 0.2.0 does not say it, and then only the page decides. An application uses it for a health check that Kubernetes calls [readiness](https://kubernetes.io/docs/concepts/configuration/liveness-readiness-startup-probes/).
 
 A node that wants to leave does **not** wait for calm. If all are told to end, each of them has to.
 
@@ -107,14 +111,14 @@ It saves a few moves and doubles the work of a node in the middle of an update. 
 The level helps only if the application follows it. So there is a check for tests:
 
 ```rust
-let old = kvasir.persist.Samples.read("samples/level1.json")?
+let old = kvasir.persist.Samples.read(std.sys.Fs.read_text("samples/level1.json")?)
 assert old.misfits<Event>().len() == 0            // today's types read all of it, and keep all of it
 assert old.loses(Event.Paid(5)).len() == 0        // the earlier version understands what we write at level 1
 ```
 
 The samples are lines of JSON that an earlier version has written. `Samples.add` collects them in a test, and the file belongs into the repository.
 
-It works without the old types. The check takes the new value as JSON, removes every field that occurs in no sample, and reads it back. If the result is a different value, or none, the earlier version would have lost something. In a trial it found a new field and a new kind of event, and did not complain about a new field with its default.
+It works without the old types. Both checks change something in the JSON, a field at a time, and look what the type makes of it. So they find out which fields it reads, and whether a text is the name of a variant or only data. In a trial it found a new field and a new kind of event, and did not complain about a new field with its default.
 
 Its limit: it knows only what occurs in the samples. A field that no sample has is reported although the old version knows it. So it errs on the safe side.
 
@@ -125,7 +129,7 @@ For messages, Blood has such a check already: `proto.gen.check_breaking`, and [a
 - **Greeting.** The number stays 1 for ever, because 0.1.0 and 0.2.0 compare it. A new field says which version a program speaks, and both use the smaller one. Nothing uses it yet. It has to be there before it is needed.
 - **Letters and the page.** New fields and new kinds of letters are possible at any time. A field whose meaning everybody has to know is used only when all members have said so. Kvasir has a level of its own for that, next to the one of the application, which works in the same way.
 - **Parcels, journals and notebooks** have no one to ask. There, a release learns to read before a later one writes.
-- **The test.** `checks/town.py` also builds the market of the last release from its tag, and replaces nodes in both directions while programs are killed. Our trial did that by hand.
+- **The test.** `checks/roll.py` builds the market of the last release from its tag, and replaces nodes in both directions while programs are killed. Our trial did that by hand.
 
 ## 10. Performance
 
@@ -163,3 +167,11 @@ Targets, each compared with the release before in alternating runs of `cluster_b
 - **Old samples are missing.** Whoever begins now has none of the version before. The guide says how to collect them with the old program.
 - **The level stays behind for long**, because a voter is gone. The news names it.
 - **Two steps at once.** A program that understands only 2 and 3 cannot join a cluster with level 1. It is refused, and nothing breaks.
+
+## 11. What building it has shown
+
+- **An old flaw.** A node that was started again and led at once asked others for its slots before itself, and needed up to 11 seconds to get them back. Random courses with the new check for calm found it.
+- **With real programs** (`checks/roll.py`): 12 replacements from 0.2.0 to today, back and forward again, with crashes. 4,800 payments arrived once, and of 1,369 fees none was lost. When shops paid the fee without waiting for the level, 262 of 3,239 were lost.
+- **The next node could go** after 2.9 s, and 4.4 s at most, with a lease of 3 s.
+- **Addresses.** The smaller name calls the greater one, at the address from the settings or from the page. So the address of a founder must stay the same. That matters with Kubernetes, and the guide says what to do.
+- **Performance**, against 0.2.0 in alternating runs of `cluster_bench`. Messages by name in one program: 7.5 to 7.6 million per second, both the same. A question to another program: 0.09 ms, the same. While a node joins, no question waited longer than 23 ms, and 20 ms before. Messages to another program were 4% slower at first, because the compiler did not put a small function into its caller any more. That is repaired, and what is left is 2%, within the spread of the runs.

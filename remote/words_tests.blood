@@ -107,6 +107,40 @@ test "greeting: a lane does not join another session, and another version is ref
     r.close()
 }
 
+test "greeting: both use the smaller version, and a program of Kvasir 0.2 says none" {
+    let r = stage(room())
+    provide { Numbers(1) } {
+        for (says, both) in [(0u32, 1u32), (1, 1), (2, 2), (9, 2)] {
+            // It calls.
+            let h = hall(r)
+            let (p, q) = (pipe_new(1, 0), pipe_new(2, 0))
+            p.say(kvasir.remote.greeting.Greeting { version: 1, nonce: nonce(), program: 5, count: 1, lanes: 2, to_program: 6, to_count: 1, speaks: says })
+            p.stage = .Greeted
+            q.hears(p.words())
+            assert h.town.listen(mut q, h.you) is .Nothing
+            assert q.speaks == both
+            p.hears(q.words())
+            assert h.shop.listen(mut p, h.me) is .Proved { .. }
+            q.hears(p.words())
+            assert h.town.listen(mut q, h.you) is .Proved { .. }
+            assert q.speaks == both
+            // It waits.
+            let (c, w) = (h.call(), pipe_new(2, 0))
+            w.hears(c.words())
+            let .Some(hello) = (try kvasir.remote.greeting.Greeting.decode(w.inn.data.view_range(w.inn.head + HEAD, w.inn.head + w.inn.len()), proto.Options.standard())).ok() else { assert false; continue }
+            assert hello.version == 1 && hello.speaks == 2
+            w.said.push(hello.encode())
+            let reply = kvasir.remote.greeting.Greeting { version: 1, nonce: nonce(), program: 6, count: 1, lanes: 2, speaks: says }
+            reply.proof = h.town.vouch(87, w, reply)
+            w.say(reply)
+            c.hears(w.words())
+            assert h.shop.listen(mut c, h.me) is .Proved { .. }
+            assert c.speaks == both
+        }
+    }
+    r.close()
+}
+
 /// Changes or adds some bytes.
 fn spoil(mut tape: std.Tape, b: Vec<u8>) -> Vec<u8> {
     let v = b.clone()

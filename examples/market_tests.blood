@@ -19,20 +19,23 @@ impl kvasir.actor.App<Actor, Msg, Wrong> for Square {
     fn discard(_q: Self, move _m: Msg) {}
 }
 const PLAN: Plan = Plan { shops: 4, payments: 60, pause: 250 }
-struct Fair { r: kvasir.actor.Rehearsal<Square, Actor, Msg, Wrong>, at: u64, hub: kvasir.actor.Ref<kvasir.remote.Word<Msg>>, nodes: Vec<Option<kvasir.actor.Ref<Msg>>> }
-fn fair() -> Fair {
+struct Fair { r: kvasir.actor.Rehearsal<Square, Actor, Msg, Wrong>, at: u64, hub: kvasir.actor.Ref<kvasir.remote.Word<Msg>>, nodes: Vec<Option<kvasir.actor.Ref<Msg>>>, plan: Plan }
+fn fair() -> Fair { fair_with(PLAN) }
+fn fair_with(plan: Plan) -> Fair {
     let at = std.hot.box_new<kvasir.persist.Shelf>(kvasir.persist.Shelf.new())
     let r = kvasir.actor.Rehearsal.open<Square, Actor, Msg, Wrong>(Square { at }, .{ max_actors: 400 })
     let hub: kvasir.actor.Ref<kvasir.remote.Word<Msg>> = r.start(Actor.Hub(kvasir.remote.Hub.new()))
-    let f = Fair { r: move r, at, hub, nodes: [.None, .None, .None] }
+    let f = Fair { r: move r, at, hub, nodes: [.None, .None, .None], plan }
     for i in 0..3u64 { f.start(i) }
     f
 }
-fn Fair.start(mut f: Fair, i: u64) {
+/// A program of the version before, which knows nothing of levels.
+fn Fair.start(mut f: Fair, i: u64) { f.start_as(i, kvasir.cluster.Levels {}) }
+fn Fair.start_as(mut f: Fair, i: u64, levels: kvasir.cluster.Levels) {
     let always: Vec<(str, str)> = []
     for k in 0..PLAN.shops { always.push(("shop", "$k")) }
-    let settings = kvasir.cluster.Settings { node: "n${i + 1}", key: kvasir.remote.Key.new("only for this test"), founders: [("n1", ""), ("n2", ""), ("n3", "")], slots: 8, always, note: .Some([]) }
-    f.nodes[i] = .Some(f.r.start(Actor.Node(Node { settings: move settings, way: .Hub { hub: f.hub }, plan: PLAN })))
+    let settings = kvasir.cluster.Settings { node: "n${i + 1}", key: kvasir.remote.Key.new("only for this test"), founders: [("n1", ""), ("n2", ""), ("n3", "")], slots: 8, always, note: .Some([]), levels }
+    f.nodes[i] = .Some(f.r.start(Actor.Node(Node { settings: move settings, way: .Hub { hub: f.hub }, plan: f.plan })))
 }
 /// The whole program is gone, with everything in it.
 fn Fair.kill(mut f: Fair, i: u64) { if f.nodes[i] is .Some(n) { let _ = f.r.me().stop(n.id()); f.nodes[i] = .None; f.r.settle() } }
@@ -49,6 +52,15 @@ fn Fair.cents(f: Fair) -> Vec<u64> {
         out.push(b.cents)
     }
     out
+}
+/// What the shops have paid in fees, and what the accounts have got.
+fn Fair.fees(f: Fair) -> (u64, u64) {
+    let (paid, got) = (0u64, 0u64)
+    for k in 0..PLAN.shops {
+        for r in (std.hot.with_box_mut<kvasir.persist.Shelf, Vec<kvasir.persist.Record>>(f.at) { mut s => s.read("shop/$k", 0, 99_999) }) { if (try std.json.decode<PurseEvent>(r.body)) is .Ok(.Paid(x)) { paid += x.fee } }
+        for r in (std.hot.with_box_mut<kvasir.persist.Shelf, Vec<kvasir.persist.Record>>(f.at) { mut s => s.read("account/$k", 0, 99_999) }) { if (try std.json.decode<PaidIn>(r.body)) is .Ok(x) { got += x.fee } }
+    }
+    (paid, got)
 }
 /// How many shops and accounts are alive.
 fn Fair.alive(f: Fair) -> u64 { let n: u64 = 0; for a in f.r.picture().states() { if a is .Shop(_) | .Account(_) { n += 1 } }; n }
@@ -81,4 +93,34 @@ test "market: nobody waits when a program ends in an orderly way" {
     for k in 0..PLAN.shops { assert after[k] > before[k] + 4 }
     assert f.alive() == 8
     f.close()
+}
+
+test "market: shops pay the fee when every program knows it, and not before" {
+    let f = fair_with(Plan { payments: 400, ..PLAN })
+    f.r.advance(std.time.seconds(6))
+    let two = kvasir.cluster.Levels { newest: 2 }
+    for i in 0..3u64 {
+        assert f.fees() == (0, 0)
+        f.kill(i)
+        f.r.advance(std.time.seconds(4))
+        f.start_as(i, two)
+        f.r.advance(std.time.seconds(20))
+    }
+    f.r.advance(std.time.seconds(90))
+    let (paid, got) = f.fees()
+    assert f.cents() == [400, 400, 400, 400] && paid > 0 && paid < 1600 && got == paid
+    f.close()
+}
+
+// What the market of Kvasir 0.2.0 has stored.
+const PAID_THEN: str = "{\"Paid\":{\"0\":{\"cents\":1}}}\n"
+const GOT_THEN: str = "{\"cents\":1,\"ticket\":{\"from\":\"shop/1\",\"term\":1798810646414665731,\"number\":200,\"settled\":199}}\n"
+test "market: the version before understands everything at level 1" {
+    let paid = kvasir.persist.Samples.read(PAID_THEN)
+    let got = kvasir.persist.Samples.read(GOT_THEN)
+    assert paid.misfits<PurseEvent>() == [] && got.misfits<PaidIn>() == []
+    assert paid.loses(PurseEvent.Paid(Pay { cents: 7 })) == [] && paid.loses(PurseEvent.Paid(Pay { cents: 7, fee: 1 })) == ["Paid.0.fee"]
+    let .Some(one) = (try std.json.decode<PaidIn>(GOT_THEN.trim())).ok() else { assert false; return }
+    let ticket = one.ticket
+    assert got.loses(PaidIn { cents: 3, ticket: ticket.clone() }) == [] && got.loses(PaidIn { cents: 3, fee: 1, ticket }) == ["fee"]
 }

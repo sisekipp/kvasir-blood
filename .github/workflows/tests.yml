@@ -51,13 +51,18 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - *blood
       - name: A database for each of them
-        run: for d in kill deliver town; do psql "$SERVER/postgres" -c "CREATE DATABASE $d"; done
+        run: for d in kill deliver town roll; do psql "$SERVER/postgres" -c "CREATE DATABASE $d"; done
       - run: KVASIR_POSTGRES="$SERVER/kill?sslmode=disable" python3 checks/kill.py
       - run: python3 checks/cut.py
         if: ${{ !cancelled() }}
       - run: KVASIR_POSTGRES="$SERVER/deliver?sslmode=disable" python3 checks/deliver.py
         if: ${{ !cancelled() }}
       - run: KVASIR_POSTGRES="$SERVER/town?sslmode=disable" python3 checks/town.py
+        if: ${{ !cancelled() }}
+      - name: The last release and this version in one cluster
+        run: |
+          git fetch --depth 1 origin tag "$(sed -n 's/^RELEASE = .*"\(v[0-9.]*\)".*/\1/p' checks/roll.py)"
+          KVASIR_POSTGRES="$SERVER/roll?sslmode=disable" python3 checks/roll.py
         if: ${{ !cancelled() }}
 
   guides:

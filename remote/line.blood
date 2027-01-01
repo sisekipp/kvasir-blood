@@ -34,6 +34,8 @@ struct Pipe {
     /// What was said before the proof.
     said: Vec<Vec<u8>> = [],
     theirs: Life = Life { program: 0, count: 0 },
+    /// The version that both sides speak.
+    speaks: u32 = 1,
     since: u64,
     pull: Option<kvasir.actor.AskId> = .None,
     broken: bool = false,
@@ -65,6 +67,10 @@ const GULP: u64 = 262_144
 const SIP: u64 = 8_192
 const GREET: u8 = 19
 const VERSION: u32 = 1
+/// The newest version of the language between links that this program speaks. To change the language, raise it
+/// and look at `Pipe.speaks`. 1 is Kvasir 0.1 and 0.2, which do not say it. 2 says it and is the same otherwise.
+/// `VERSION` stays as it is, because old programs refuse every other one.
+const SPEAKS: u32 = 2
 /// The timers of a link: something is due, there is something new on the network, and there was too
 /// little room somewhere.
 const TICK: u64 = 1
@@ -172,7 +178,7 @@ fn Line.plug_in<A: ?Discard + std.Portable + std.Storable, M: std.Portable + std
 fn Line.greet<M>(mut l: Line<M>, line: u64, me: Side, now: u64) needs { Cable } {
     let p = pipe_new(line, now)
     let to = me.to ?? Life { program: 0, count: 0 }
-    let hello = kvasir.remote.greeting.Greeting { version: VERSION, nonce: nonce(), program: me.mine.program, count: me.mine.count, lanes: me.lanes, to_program: to.program, to_count: to.count }
+    let hello = kvasir.remote.greeting.Greeting { version: VERSION, nonce: nonce(), program: me.mine.program, count: me.mine.count, lanes: me.lanes, to_program: to.program, to_count: to.count, speaks: SPEAKS }
     p.say(hello)
     p.stage = .Greeted
     l.now = .Some(move p)
@@ -205,6 +211,7 @@ fn Line.listen<M>(mut l: Line<M>, mut p: Pipe, me: Side) -> Seen needs { Cable }
         if g.version != VERSION { return .Refused(.Version) }
         if me.to is .Some(t) { if t != life || (!l.calls && Life { program: g.to_program, count: g.to_count } != me.mine) { p.broken = true; return .Nothing } }
     }
+    if p.stage == Stage.Silent || l.calls { p.speaks = std.num.max(1, std.num.min(g.speaks, SPEAKS)) }
     let core = kvasir.remote.greeting.Greeting { proof: [], ..g.clone() }
     if l.calls {
         if !std.crypto.ct_eq(l.vouch(87, p, core).view_of(), g.proof.view_of()) {
@@ -223,7 +230,7 @@ fn Line.listen<M>(mut l: Line<M>, mut p: Pipe, me: Side) -> Seen needs { Cable }
     if p.stage == Stage.Silent {
         p.said.push(g.encode())
         p.theirs = life
-        let reply = kvasir.remote.greeting.Greeting { version: VERSION, nonce: nonce(), program: me.mine.program, count: me.mine.count, lanes: me.lanes }
+        let reply = kvasir.remote.greeting.Greeting { version: VERSION, nonce: nonce(), program: me.mine.program, count: me.mine.count, lanes: me.lanes, speaks: SPEAKS }
         reply.proof = l.vouch(87, p, reply)
         p.say(reply)
         p.stage = .Greeted

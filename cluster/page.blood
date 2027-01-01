@@ -5,6 +5,41 @@ impl std.Hash for Page { fn hash(p: Self) -> u64 { p.encode().hash() } }
 impl std.Hash for Asking { fn hash(p: Self) -> u64 { p.encode().hash() } }
 impl std.Hash for Held { fn hash(p: Self) -> u64 { p.slot.wrapping_mul(0x9E3779B97F4A7C15) ^ p.term } }
 
+/// Programs from before there were levels say nothing, and understand the first one.
+fn at_least_one(level: u64) -> u64 { std.num.max(level, 1) }
+/// The level that holds.
+pub fn Page.stage(p: Page) -> u64 { at_least_one(p.level) }
+/// Whether this program reads everything that was written so far, and everybody else what it writes.
+fn Member.fits(m: Member, p: Page) -> bool { at_least_one(m.oldest) <= p.stage() && p.stage() <= at_least_one(m.newest) && at_least_one(p.inner) <= at_least_one(m.inner) }
+/// The level that it is ready for, and that of the nodes among themselves.
+fn Member.ready(m: Member, p: Page) -> (u64, u64) { if m.hold == 0 { (at_least_one(m.newest), at_least_one(m.inner)) } else { (std.num.max(p.stage(), std.num.min(m.hold, at_least_one(m.newest))), at_least_one(p.inner)) } }
+/// Whether the program of this voter is a member now.
+fn Page.is_there(p: Page, s: Seat) -> bool { for m in p.members { if m.name == s.name && m.disk == s.disk { return true } }; false }
+/// The level can rise as soon as everybody is ready for it. Voters that are away count as well: one that has
+/// crashed in the middle of an update must be able to come back with the program that it had.
+fn Page.rise(mut p: Page) {
+    for s in p.seats { if !p.is_there(s) { return } }
+    if p.members.len() == 0 { return }
+    let (level, inner) = (std.u64.MAX, std.u64.MAX)
+    for m in p.members { let (a, b) = m.ready(p); level = std.num.min(level, a); inner = std.num.min(inner, b) }
+    if level > p.stage() { p.level = level }
+    if inner > at_least_one(p.inner) { p.inner = inner }
+}
+/// Whether every voter is there and wants to stay, every slot has its owner, and none is about to move.
+fn Page.is_settled(p: Page) -> bool {
+    for s in p.seats { let ok = false; for m in p.members { if m.name == s.name && m.disk == s.disk && !m.leaves { ok = true } }; if !ok { return false } }
+    for s in p.slots { if s.owner == 0 || s.next != 0 { return false } }
+    p.number > 0
+}
+/// Who keeps the level from rising, although this program can do more.
+fn Page.behind(p: Page, newest: u64) -> Vec<str> {
+    let all: Vec<str> = []
+    if newest <= p.stage() { return all }
+    for m in p.members { let (a, _) = m.ready(p); if a <= p.stage() { all.push(m.name.clone()) } }
+    for s in p.seats { if !p.is_there(s) && !all.contains(s.name) { all.push(s.name.clone()) } }
+    all
+}
+
 /// Nobody has a cluster with more, because every two nodes have a link.
 const MOST_MEMBERS: u64 = 256
 
