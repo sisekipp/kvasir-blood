@@ -106,6 +106,7 @@ fn Land.not_calm(l: Land, c: Council) -> Option<str> {
     if !p.is_settled() { return .Some("${c.rules.me} says that it is calm, but not everything is in its place") }
     // Kvasir 0.2.0 does not say whether everybody is there.
     if p.named(c.leader()) is .Some(m) && m.newest == 0 { return .None }
+    for d in l.dens { if d.council is .Some(x) { if x.page().number == p.number && x.ballot is .Some(b) { if b.leads() && b.is_between() { return .Some("${c.rules.me} says that it is calm while a voter is being replaced") } } } }
     for s in p.seats { if l.place(s.name) is .Some(i) {
         let d = l.dens[i]
         if d.council is .None && l.now > d.died + c.length() / 2 + 5 * SEC { return .Some("${c.rules.me} says that it is calm without ${d.name}") }

@@ -2,23 +2,23 @@
 
 ## 1. The level
 
-- [ ] 1.1 Model with `verify`: members, voters that are away, old voters that come back, pages that are learned late, the hold. Verify safety and that the level rises in the end, with at least eight planted mistakes
-- [ ] 1.2 Levels of a member and of the page, agreed on by the leader. Verify with the council alone, and with pages that an old leader has written
-- [ ] 1.3 Refuse programs that are too old or too new. Verify the scenarios, also with a letter as Kvasir 0.2.0 writes it
-- [ ] 1.4 Ballots with the level of their sender from level 2 on. Verify that an old voter cannot lead after that
-- [ ] 1.5 Hold and release. Verify the way back, and that the level rises after the last release
-- [ ] 1.6 Run the real council against the model, and random courses with programs of two levels
+- [x] 1.1 Model with `verify`: members, voters that are away, old voters that come back, pages that are learned late, the hold. Verify safety and that the level rises in the end, with at least eight planted mistakes
+- [x] 1.2 Levels of a member and of the page, agreed on by the leader. Verify with the council alone, and with pages that an old leader has written
+- [x] 1.3 Refuse programs that are too old or too new. Verify the scenarios, also with a letter as Kvasir 0.2.0 writes it
+- [x] 1.4 Ballots with the level of their sender from level 2 on. Verify that an old voter cannot lead after that
+- [x] 1.5 Hold and release. Verify the way back, and that the level rises after the last release
+- [x] 1.6 Run the real council against the model, and random courses with programs of two levels
 
 ## 2. Actors
 
-- [ ] 2.1 Tell an actor the level at its start and when it rises. Verify with a full mailbox, a restart, a move and a crash at the same moment
-- [ ] 2.2 A scene in every order: no actor finds something stored that is above its level
-- [ ] 2.3 The level for the application: a function, the news, and for whom it waits
+- [x] 2.1 Tell an actor the level at its start and when it rises. Verify with a full mailbox, a restart, a move and a crash at the same moment
+- [x] 2.2 A scene in every order: no actor finds something stored that is above its level
+- [x] 2.3 The level for the application: a function, the news, and for whom it waits
 
 ## 3. One after the other
 
-- [ ] 3.1 The news that the cluster is calm. Verify that it does not come while a voter is missing, a slot is on its way, or a notebook is behind
-- [ ] 3.2 Replace all founders in a simulation, each when the one before is calm. Verify that there is a majority all the time
+- [x] 3.1 The news that the cluster is calm. Verify that it does not come while a voter is missing, a slot is on its way, or a notebook is behind
+- [x] 3.2 Replace all founders in a simulation, each when the one before is calm. Verify that there is a majority all the time
 
 ## 4. What was stored
 

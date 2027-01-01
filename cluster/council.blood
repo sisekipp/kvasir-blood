@@ -624,7 +624,8 @@ fn Council.draft(c: Council, h: Chair, now: u64, can_replace: bool) -> (Page, Op
         change = .Some((old, p.seats_given))
         for i in 0..p.seats.len() { if p.seats[i].number == old { p.before = [p.seats[i].clone()]; p.seats[i] = Seat { number: p.seats_given, name: m.name.clone(), disk: m.disk } } }
     } }
-    p.rise()
+    // While somebody is being replaced, the old voter still decides, and it may be no member any more.
+    if can_replace && change is .None { p.rise() }
     (p, change)
 }
 /// A place among the voters whose owner is away, and somebody who can take it. If that is the same node with
