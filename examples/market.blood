@@ -14,6 +14,11 @@
 ///
 ///     blood run kvasir.examples.market.main -- look
 ///
+/// To put a new version in place, end one program with Ctrl-C, start it with the new version, and go on with the
+/// next one when it has said `Calm`. The fee is such a new thing: the version before did not know it, so shops pay
+/// it only when the level of the cluster is 2, and then all programs understand it. With `MARKET_HOLD=1` the level
+/// stays at 1, and the version before can come back. Start the programs without it when that is over.
+///
 /// Without a database there is only one program:
 ///
 ///     blood run kvasir.examples.market.main -- alone
@@ -21,7 +26,7 @@
 /// `market.proto` has made `market_proto.blood`, see `town.blood`.
 namespace kvasir.examples.market
 
-@derive(Copy, Eq, Hash, Show, std.Json) struct Pay { cents: u64 }
+@derive(Copy, Eq, Hash, Show, std.Json) struct Pay { cents: u64, fee: u64 = 0 }
 
 /// A shop pays all the time, until it has paid often enough.
 @derive(Eq, Hash, Show, std.Json) struct Purse { made: u64 = 0, out: kvasir.delivery.Outbox<Pay> }
@@ -29,25 +34,25 @@ namespace kvasir.examples.market
 impl kvasir.persist.Remembers<PurseEvent> for Purse {
     fn apply(mut p: Self, move e: PurseEvent) { match move e { .Paid(pay) => { p.made += 1; p.out.put(pay) }, .Post(step) => p.out.note(move step) } }
 }
-@derive(Eq, Hash, Show, std.Json) struct Book { cents: u64 = 0, seen: kvasir.delivery.Inbox }
-@derive(Eq, Hash, Show, std.Json) struct PaidIn { cents: u64, ticket: kvasir.delivery.Ticket }
+@derive(Eq, Hash, Show, std.Json) struct Book { cents: u64 = 0, fees: u64 = 0, seen: kvasir.delivery.Inbox }
+@derive(Eq, Hash, Show, std.Json) struct PaidIn { cents: u64, fee: u64 = 0, ticket: kvasir.delivery.Ticket }
 impl kvasir.persist.Remembers<PaidIn> for Book {
-    fn apply(mut b: Self, move e: PaidIn) { b.cents += e.cents; b.seen.took(e.ticket) }
+    fn apply(mut b: Self, move e: PaidIn) { b.cents += e.cents; b.fees += e.fee; b.seen.took(e.ticket) }
 }
 
 /// What an account is told, and what it answers.
 enum ToBook { Parcel(kvasir.delivery.Parcel<Pay>), HowMuch }
-enum FromBook { Receipt(kvasir.delivery.Receipt), Cents(u64) }
+enum FromBook { Receipt(kvasir.delivery.Receipt), Has { cents: u64, fees: u64 } }
 impl kvasir.remote.Wire for ToBook {
     fn write(t: Self, mut out: std.bytes.Bytes) {
         let body = std.bytes.Bytes.new()
-        if t is .Parcel(p) { p.write(mut body, { (x: Pay, mut o: std.bytes.Bytes) -> () => o.push_bytes(Payment { cents: x.cents }.encode().view_of()) }) }
+        if t is .Parcel(p) { p.write(mut body, { (x: Pay, mut o: std.bytes.Bytes) -> () => o.push_bytes(Payment { cents: x.cents, fee: x.fee }.encode().view_of()) }) }
         out.push_bytes(ToAccount { parcel: body.into_vec(), how_much: t is .HowMuch }.encode().view_of())
     }
     fn read(b: [u8]) -> Option<Self> {
         let m = (try ToAccount.decode(b, proto.Options.standard())).ok()?
         if m.how_much { return .Some(.HowMuch) }
-        let p = kvasir.delivery.Parcel.read<Pay>(m.parcel.view_of(), { x: [u8] => match try Payment.decode(x, proto.Options.standard()) { .Ok(y) => .Some(Pay { cents: y.cents }), .Err(_) => .None } })?
+        let p = kvasir.delivery.Parcel.read<Pay>(m.parcel.view_of(), { x: [u8] => match try Payment.decode(x, proto.Options.standard()) { .Ok(y) => .Some(Pay { cents: y.cents, fee: y.fee }), .Err(_) => .None } })?
         .Some(.Parcel(move p))
     }
 }
@@ -55,11 +60,12 @@ impl kvasir.remote.Wire for FromBook {
     fn write(f: Self, mut out: std.bytes.Bytes) {
         let body = std.bytes.Bytes.new()
         if f is .Receipt(r) { r.write(mut body) }
-        out.push_bytes(FromAccount { receipt: body.into_vec(), cents: if f is .Cents(n) { n } else { 0 } }.encode().view_of())
+        let (cents, fees) = if f is .Has { cents, fees } { (cents, fees) } else { (0u64, 0u64) }
+        out.push_bytes(FromAccount { receipt: body.into_vec(), cents, fees }.encode().view_of())
     }
     fn read(b: [u8]) -> Option<Self> {
         let m = (try FromAccount.decode(b, proto.Options.standard())).ok()?
-        if m.receipt.len() == 0 { return .Some(.Cents(m.cents)) }
+        if m.receipt.len() == 0 { return .Some(.Has { cents: m.cents, fees: m.fees }) }
         .Some(.Receipt(kvasir.delivery.Receipt.read(m.receipt.view_of())?))
     }
 }
@@ -69,6 +75,8 @@ enum Msg {
     Told(kvasir.remote.Mail<ToBook, FromBook>), Heard(FromBook),
     /// For shops and accounts: nobody needs you, or you have to move.
     Rest,
+    /// The cluster has a higher level now.
+    Level(u64),
     /// For the first actor.
     News(kvasir.cluster.News), Leave,
     Town(kvasir.cluster.Say<Msg>), Link(kvasir.remote.Word<Msg>),
@@ -95,6 +103,7 @@ impl kvasir.cluster.Settles for Msg {
     fn settle(move s: kvasir.cluster.Say<Self>) -> Self { .Town(move s) }
     fn unsettle(move m: Self) -> Option<kvasir.cluster.Say<Self>> { match move m { .Town(s) => .Some(move s), _ => .None } }
     fn rest() -> Self { .Rest }
+    fn level(level: u64) -> Option<Self> { .Some(.Level(level)) }
     fn mail(m: Self, mut docket: kvasir.remote.Docket) { if m is .Told(x) { x.fill(mut docket) } }
 }
 impl kvasir.cluster.Takes<ToBook, FromBook> for Msg { fn take(move m: kvasir.remote.Mail<ToBook, FromBook>) -> Self { .Told(move m) } }
@@ -106,13 +115,14 @@ const NEXT: u64 = 3
 
 struct Shop {
     saved: kvasir.persist.Saved<Purse, PurseEvent, kvasir.delivery.Mark, Msg>, post: kvasir.delivery.Post<Pay>, account: kvasir.cluster.Someone<ToBook, FromBook, Msg>,
-    plan: Plan, due: bool = false, rests: bool = false,
+    plan: Plan, level: u64, due: bool = false, rests: bool = false,
 }
 fn Shop.handle(mut s: Shop, move e: kvasir.actor.Event<Msg, Wrong>, c: kvasir.actor.Context<Actor, Msg, Wrong>) -> Result<kvasir.actor.Next, Wrong> needs { std.sys.Clock } {
     match move e {
         .Started => { let _ = c.set_ticks(NEXT, std.time.millis(s.plan.pause)).is_ok() }
         .Timer { key } => if key == NEXT { s.due = true }
         .Message(.Rest) => s.rests = true
+        .Message(.Level(level)) => s.level = level
         .Answered { ask, msg: .Link(w) } => { let a: Option<FromBook> = w.answer(); if move a is .Some(.Receipt(r)) { let _ = s.post.heard(ask, r) } else { let _ = s.post.missed(ask) } }
         .Answered { ask, msg: .Stored(t) } => { let _ = s.saved.heard(ask, move t) }
         .Unanswered { ask } => if !s.post.missed(ask) { let _ = s.saved.missed(ask) }
@@ -120,7 +130,7 @@ fn Shop.handle(mut s: Shop, move e: kvasir.actor.Event<Msg, Wrong>, c: kvasir.ac
     }
     if s.saved.is_ready() {
         while move s.post.step(s.saved.state().out) is .Some(step) { s.saved.save(.Post(move step)) }
-        if s.due && !s.rests && s.saved.state().made < s.plan.payments && s.saved.state().out.has_room() { s.saved.save(.Paid(Pay { cents: 1 })) }
+        if s.due && !s.rests && s.saved.state().made < s.plan.payments && s.saved.state().out.has_room() { s.saved.save(.Paid(Pay { cents: 1, fee: if s.level >= 2 { 1 } else { 0 } })) }
         s.due = false
         s.saved.when_saved(s.saved.state().out.mark())
     }
@@ -150,13 +160,13 @@ fn Account.handle(mut b: Account, move e: kvasir.actor.Event<Msg, Wrong>, c: kva
         _ => {}
     }
     if b.saved.is_ready() {
-        while move b.desk.next(b.saved.state().seen) is .Some(letter) { b.saved.save(PaidIn { cents: letter.msg.cents, ticket: letter.ticket }) }
+        while move b.desk.next(b.saved.state().seen) is .Some(letter) { b.saved.save(PaidIn { cents: letter.msg.cents, fee: letter.msg.fee, ticket: letter.ticket }) }
         match b.desk.mark(b.saved.state().seen) { .Ok(.Some(done)) => b.saved.when_saved(done), .Ok(.None) => {}, .Err(x) => { return .Err(.NotTaken(x.number)) } }
     }
     let next = match b.saved.flow(c) { .Ok(n) => n, .Err(f) => { return .Err(.Save(f)) } }
     while b.saved.next_saved() is .Some(done) { b.desk.finished(done) }
     while move b.desk.next_receipt() is .Some(r) { let _ = r.to.give(c, FromBook.Receipt(r.receipt)) }
-    if b.saved.is_ready() && !b.saved.is_busy() { for x in move std.mem.take(mut b.curious) { let _ = x.give(c, FromBook.Cents(b.saved.state().cents)) } }
+    if b.saved.is_ready() && !b.saved.is_busy() { for x in move std.mem.take(mut b.curious) { let _ = x.give(c, FromBook.Has { cents: b.saved.state().cents, fees: b.saved.state().fees }) } }
     .Ok(if b.rests && !b.saved.is_busy() { .Stop } else { next })
 }
 
@@ -180,7 +190,7 @@ fn part_of(move part: kvasir.cluster.Part<Msg>, crew: Crew) -> Actor { .Part { p
 fn hire(who: kvasir.cluster.Called<Msg>, crew: Crew) -> Option<Actor> {
     let name = "${who.kind}/${who.name}"
     match who.kind {
-        "shop" => .Some(.Shop(Shop { saved: kvasir.persist.Saved.new(STORE, name, crew.journal.narrow(), Purse { out: kvasir.delivery.Outbox.new() }, kvasir.persist.Saving {}, .Some(who.title.clone())), post: kvasir.delivery.Post.new(POST, name), account: who.town.find("account", who.name), plan: crew.plan }))
+        "shop" => .Some(.Shop(Shop { saved: kvasir.persist.Saved.new(STORE, name, crew.journal.narrow(), Purse { out: kvasir.delivery.Outbox.new() }, kvasir.persist.Saving {}, .Some(who.title.clone())), post: kvasir.delivery.Post.new(POST, name), account: who.town.find("account", who.name), plan: crew.plan, level: who.level }))
         "account" => .Some(.Account(Account { saved: kvasir.persist.Saved.new(STORE, name, crew.journal.narrow(), Book { seen: kvasir.delivery.Inbox.new() }, kvasir.persist.Saving {}, .Some(who.title.clone())), desk: kvasir.delivery.Desk.new() }))
         _ => .None
     }
@@ -200,7 +210,7 @@ fn Node.handle(mut n: Node, move e: kvasir.actor.Event<Msg, Wrong>, c: kvasir.ac
             if x is .Joined && n.looks { for i in 0..n.plan.shops { n.look(i, c) } }
         }
         .Message(.Leave) => if n.town is .Some(t) { let _ = t.leave(c) }
-        .Answered { ask, msg: .Link(w) } => { let a: Option<FromBook> = w.answer(); n.saw(ask, if a is .Some(.Cents(x)) { .Some(x) } else { .None }, c) }
+        .Answered { ask, msg: .Link(w) } => { let a: Option<FromBook> = w.answer(); n.saw(ask, if a is .Some(.Has { cents, fees }) { .Some((cents, fees)) } else { .None }, c) }
         .Unanswered { ask } => n.saw(ask, .None, c)
         .ChildEnded { exit: .Failed(w), .. } => return .Err(w)
         _ => {}
@@ -215,12 +225,12 @@ fn Node.look(mut n: Node, i: u64, c: kvasir.actor.Context<Actor, Msg, Wrong>) ne
     }
 }
 /// Another time, if nobody has answered.
-fn Node.saw(mut n: Node, ask: kvasir.actor.AskId, cents: Option<u64>, c: kvasir.actor.Context<Actor, Msg, Wrong>) needs { std.sys.Clock, std.sys.Stdio } {
+fn Node.saw(mut n: Node, ask: kvasir.actor.AskId, has: Option<(u64, u64)>, c: kvasir.actor.Context<Actor, Msg, Wrong>) needs { std.sys.Clock, std.sys.Stdio } {
     for (id, i) in n.asked.clone() { if id == ask {
-        let .Some(x) = cents else { n.look(i, c); continue }
-        std.sys.Stdio.eprintln("account $i has $x cents")
+        let .Some((cents, fees)) = has else { n.look(i, c); continue }
+        std.sys.Stdio.eprintln("account $i has $cents cents and $fees in fees")
         n.found += 1
-        n.sum += x
+        n.sum += cents
     } }
     n.asked.retain { x => x.0 != ask }
     if n.found == n.plan.shops && n.looks { n.looks = false; std.sys.Stdio.eprintln("all together ${n.sum} cents"); if n.town is .Some(t) { let _ = t.leave(c) } }
@@ -310,9 +320,11 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.D
     let lease = std.time.millis(number("MARKET_LEASE", 15_000).to_i64())
     let always: Vec<(str, str)> = []
     for i in 0..plan.shops { always.push(("shop", "$i")) }
+    // Level 2 has the fee.
+    let levels = kvasir.cluster.Levels { oldest: 1, newest: 2, hold: number("MARKET_HOLD", 0) }
     // A real program reads the key from a file or a variable.
-    let settings = if name == "alone" { kvasir.cluster.Settings { always, ..kvasir.cluster.Settings.alone("alone") } } else {
-        kvasir.cluster.Settings { node: name.clone(), at: if name == "look" { "" } else { "127.0.0.1:$mine" }, key: kvasir.remote.Key.new("only for this example"), founders, owns: name != "look", lease, always }
+    let settings = if name == "alone" { kvasir.cluster.Settings { always, levels, ..kvasir.cluster.Settings.alone("alone") } } else {
+        kvasir.cluster.Settings { node: name.clone(), at: if name == "look" { "" } else { "127.0.0.1:$mine" }, key: kvasir.remote.Key.new("only for this example"), founders, owns: name != "look", lease, always, levels }
     }
     let way: kvasir.cluster.Way<Msg> = if name == "alone" || name == "look" { .Alone } else { .Net { listen: std.sys.SocketAddr.localhost(door.to_u16()) } }
     let first = Node { settings: move settings, way: move way, plan, looks: name == "look" }
