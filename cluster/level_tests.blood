@@ -11,6 +11,24 @@ fn unlevelled(body: Vec<u8>, wrote: bool) -> Vec<u8> {
         _ => body.clone()
     }
 }
+/// A field with the number 900 that nobody knows yet.
+fn extra() -> proto.UnknownFields { let u = proto.UnknownFields.empty(); u.push_raw([0xa2, 0x38, 3, 110, 101, 119]); u }
+/// What a later version of Kvasir would have written: new fields that this one does not know, everywhere.
+fn with_extras(body: Vec<u8>, from: str) -> Vec<u8> {
+    let .Some(l) = (try Letter.decode(body.view_of(), proto.Options.standard())).ok() else { return [] }
+    let what: Option<Letter_What> = match l.what {
+        .Some(.Hello(h)) => .Some(.Hello(Hello { unknown: extra(), ..h.clone() }))
+        .Some(.Asking(a)) => .Some(.Asking(Asking { unknown: extra(), who: if a.who is .Some(m) { .Some(if m.name == from { Member { unknown: extra(), ..m.clone() } } else { m.clone() }) } else { .None }, ..a.clone() }))
+        .Some(.Answer(a)) => .Some(.Answer(Answer { unknown: extra(), ..a.clone() }))
+        .Some(.Sealed(x)) => .Some(.Sealed(Sealed { unknown: extra(), ..x.clone() }))
+        x => x.clone()
+    }
+    Letter { cluster: l.cluster, what: move what, unknown: extra() }.encode()
+}
+/// Whether the page still has what the later versions have said about themselves. Whoever leads does not write a
+/// letter to itself.
+fn Land.keeps_extras(l: Land, p: Page) -> bool { for m in p.members { if l.place(m.name) is .Some(i) { if l.dens[i].later && l.lead() != i && m.unknown != extra() { return false } } }; true }
+
 /// The notebook as Kvasir 0.2.0 reads it.
 fn unsealed(note: Option<Vec<u8>>) -> Option<Vec<u8>> {
     let .Some(bytes) = note else { return .None }

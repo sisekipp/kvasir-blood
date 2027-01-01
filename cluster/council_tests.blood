@@ -13,6 +13,8 @@ struct Den {
     open: Vec<(u64, u64, u64)> = [], news: Vec<News> = [], writes: u64 = 0, holds: bool = false, left: bool = false, until: u64 = 0,
     /// It talks and reads like Kvasir 0.2.0, which knows nothing of levels.
     deaf: bool = false,
+    /// It writes fields that nobody knows yet.
+    later: bool = false,
     died: u64 = 0,
 }
 struct Flying { from: u64, to: u64, at: u64, body: Vec<u8> }
@@ -75,7 +77,7 @@ fn Land.settle(mut l: Land, i: u64) {
             // Links keep the order between two.
             let at = l.now + l.tape.pick(l.slow + 1)
             for f in l.sky { if f.from == i && f.to == k { at = std.num.max(at, f.at) } }
-            l.sky.push(Flying { from: i, to: k, at, body: if l.dens[i].deaf || l.dens[k].deaf { unlevelled(body, l.dens[i].deaf) } else { body.clone() } })
+            l.sky.push(Flying { from: i, to: k, at, body: if l.dens[i].later { with_extras(body, l.dens[i].name) } else if l.dens[i].deaf || l.dens[k].deaf { unlevelled(body, l.dens[i].deaf) } else { body.clone() } })
         }
     }
     let was = l.dens[i].holds
@@ -451,7 +453,7 @@ fn weather(seed: u64, mut sum: Sum, mixed: bool = false) -> Option<str> {
     for k in 0..nodes {
         l.dens[k].side = 0
         if l.dens[k].frozen { l.dens[k].frozen = false; l.dens[k].open = [] }
-        if mixed { l.kill(k); l.dens[k].deaf = false; l.dens[k].rules = Rules { levels: Levels { newest: 3 }, ..l.dens[k].rules.clone() } }
+        if mixed { l.kill(k); l.dens[k].deaf = false; l.dens[k].later = t.pick(2) == 0; l.dens[k].rules = Rules { levels: Levels { newest: 3 }, ..l.dens[k].rules.clone() } }
         if l.dens[k].council is .None || l.dens[k].left { l.kill(k); l.start(k) }
     }
     l.loses = 0
@@ -462,7 +464,7 @@ fn weather(seed: u64, mut sum: Sum, mixed: bool = false) -> Option<str> {
     if l.calms(60 * SEC) is .None { return .Some("${l.wrong ?? "never calm"} ${l.show()}") }
     if mixed {
         l.pass(3 * SEC)
-        for d in l.dens { if d.council is .Some(c) { if c.level() != 3 { return .Some("the level does not rise ${l.show()}") } } }
+        for d in l.dens { if d.council is .Some(c) { if c.level() != 3 { return .Some("the level does not rise ${l.show()}") }; if !l.keeps_extras(c.page()) { return .Some("a field of a later version is lost ${l.show()}") } } }
         for d in l.dens { for n in d.news { match n { .TooOld(_) => sum.old += 1, .TooNew(_) => sum.new += 1, .Level(2) => sum.rises += 1, _ => {} } } }
     }
     sum.calms += l.count.calms; sum.opened += l.count.opened; sum.lost += l.count.lost; sum.killed += l.count.killed; sum.disks += l.count.disks; sum.frozen += l.count.frozen; sum.left += l.count.left; sum.cut += l.count.cut

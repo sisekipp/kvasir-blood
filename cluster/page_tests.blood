@@ -51,25 +51,30 @@ test "page: the plan is even, stable, and moves no more than necessary" { verify
     }
 } }
 
+fn some_extra(mut t: std.Tape) -> proto.UnknownFields { if t.pick(4) == 0 { extra() } else { proto.UnknownFields.empty() } }
 /// A letter that is nearly right.
 fn some_letter(mut t: std.Tape, p: Page) -> Letter {
-    let who: Option<Member> = if t.pick(8) == 0 { .None } else { .Some(Member { name: ["n0", "n1", "n2", "x", ""][t.pick(5)].clone(), run: t.pick(4), start: t.pick(4), disk: t.pick(4), can_vote: t.pick(2) == 0, owns: t.pick(2) == 0, leaves: t.pick(4) == 0 }) }
+    let who: Option<Member> = if t.pick(8) == 0 { .None } else { .Some(Member { name: ["n0", "n1", "n2", "x", ""][t.pick(5)].clone(), run: t.pick(4), start: t.pick(4), disk: t.pick(4), can_vote: t.pick(2) == 0, owns: t.pick(2) == 0, leaves: t.pick(4) == 0, oldest: t.pick(4), newest: t.pick(4), hold: t.pick(3), inner: t.pick(3), unknown: some_extra(mut t) }) }
     let held: Vec<Held> = []
     for _ in 0..t.pick(4) { held.push(Held { slot: t.pick(40), term: t.pick(5) }) }
     let q = p.clone()
     q.number = t.pick(60)
+    q.unknown = some_extra(mut t)
+    if t.pick(4) == 0 { q.level = t.pick(4); q.inner = t.pick(4) }
     if t.pick(3) == 0 { q.cluster = t.pick(3) }
     if t.pick(4) == 0 && q.slots.len() > 0 { let _ = try q.slots.pop() }
     if t.pick(4) == 0 { q.members.push(Member { name: "n1", run: t.pick(3) }) }
     if t.pick(4) == 0 && q.seats.len() > 0 { q.seats[0] = Seat { number: t.pick(9), name: "n1", disk: t.pick(5) } }
-    let what: Letter_What = match t.pick(5) {
-        0 => .Hello(Hello { founders: ["n0", "n1", "n2"], slots: 16, lease: 15000, disk: t.pick(4), seen: [t.pick(3), t.pick(3), t.pick(3)] }),
+    let what: Letter_What = match t.pick(6) {
+        0 => .Hello(Hello { founders: ["n0", "n1", "n2"], slots: 16, lease: 15000, disk: t.pick(4), seen: [t.pick(3), t.pick(3), t.pick(3)], level: t.pick(4), unknown: some_extra(mut t) }),
         1 => .Ballot([t.pick(256).to_u8(), t.pick(256).to_u8(), t.pick(256).to_u8()]),
-        2 => .Asking(Asking { who, count: t.pick(5), page: t.pick(50), slots: [16u64, 17][t.pick(2)], given: held.clone(), higher: held.clone(), via: ["", "n1", "x"][t.pick(3)].clone() }),
-        3 => .Answer(Answer { to: ["n0", "n1", "x"][t.pick(3)].clone(), run: t.pick(4), count: t.pick(5), verdict: Verdict.from_i32(t.pick(6).to_i32()), leader: ["", "n1", "x"][t.pick(3)].clone(), page: .Some(q) }),
+        2 => .Asking(Asking { who, count: t.pick(5), page: t.pick(50), slots: [16u64, 17, 0][t.pick(3)], given: held.clone(), higher: held.clone(), via: ["", "n1", "x"][t.pick(3)].clone() }),
+        3 => .Answer(Answer { to: ["n0", "n1", "x"][t.pick(3)].clone(), run: t.pick(4), count: t.pick(5), verdict: Verdict.from_i32(t.pick(6).to_i32()), leader: ["", "n1", "x"][t.pick(3)].clone(), page: .Some(q), calm: t.pick(2) == 0, unknown: some_extra(mut t) }),
+        4 => .Sealed(Sealed { ballot: [t.pick(256).to_u8(), t.pick(256).to_u8()], level: t.pick(4), inner: t.pick(3), unknown: some_extra(mut t) }),
         _ => .Page(q),
     }
-    Letter { cluster: [0u64, p.cluster, 5][t.pick(3)], what: .Some(move what) }
+    // A kind of letter that nobody knows yet has only a field that nobody knows.
+    Letter { cluster: [0u64, p.cluster, 5][t.pick(3)], what: if t.pick(10) == 0 { .None } else { .Some(move what) }, unknown: some_extra(mut t) }
 }
 fn chatter(mut t: std.Tape) {
     let l = land(["n0", "n1", "n2"], 3, 16, t.pick(1000))
