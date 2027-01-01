@@ -52,8 +52,8 @@ It is part of Kvasir from version 0.2.0 on.
 Package {
     name: "my.app"
     deps: [
-        Dep { name: "kvasir.actor", source: .Git { url: "https://github.com/sisekipp/kvasir-blood.git", tag: "v0.3.0", path: "actor" }, caps: [.Clock, .Scheduler] },
-        Dep { name: "kvasir.insight", source: .Git { url: "https://github.com/sisekipp/kvasir-blood.git", tag: "v0.3.0", path: "insight" }, caps: [.Clock, .Scheduler] },
+        Dep { name: "kvasir.actor", source: .Git { url: "https://github.com/sisekipp/kvasir-blood.git", tag: "v0.4.0", path: "actor" }, caps: [.Clock, .Scheduler] },
+        Dep { name: "kvasir.insight", source: .Git { url: "https://github.com/sisekipp/kvasir-blood.git", tag: "v0.4.0", path: "insight" }, caps: [.Clock, .Scheduler] },
     ]
     caps: [.Scheduler, .Clock, .Stdio]
 }

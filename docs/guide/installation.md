@@ -41,7 +41,7 @@ Each part of Kvasir is a package of its own. For your first program you need the
 ```sh
 blood new office && cd office
 blood toolchain use 0.0.28
-blood pkg add github:sisekipp/kvasir-blood@v0.3.0 --path actor --name kvasir.actor --caps .Clock,.Scheduler
+blood pkg add github:sisekipp/kvasir-blood@v0.4.0 --path actor --name kvasir.actor --caps .Clock,.Scheduler
 ```
 
 The second line makes sure that this project keeps its version of Blood. `--caps` is what the package may use at most. Actors need the time (`.Clock`) and threads (`.Scheduler`). They cannot open a file or a connection, and the
@@ -50,7 +50,7 @@ compiler checks that.
 For your tests, add the part that [plays them in every order](testing-actors.md#every-order):
 
 ```sh
-blood pkg add github:sisekipp/kvasir-blood@v0.3.0 --path testkit --name kvasir.testkit --caps .Clock,.Scheduler --test
+blood pkg add github:sisekipp/kvasir-blood@v0.4.0 --path testkit --name kvasir.testkit --caps .Clock,.Scheduler --test
 ```
 
 Copy [`examples/seats.blood`](../../examples/seats.blood) to `main.blood`, and change its line `namespace kvasir.examples.seats` to `namespace office`. Then:

@@ -41,8 +41,8 @@ other is enough, ask. Take this package if messages must not get lost, their ord
 Package {
     name: "my.app"
     deps: [
-        Dep { name: "kvasir.actor", source: .Git { url: "https://github.com/sisekipp/kvasir-blood.git", tag: "v0.3.0", path: "actor" }, caps: [.Clock, .Scheduler] },
-        Dep { name: "kvasir.delivery", source: .Git { url: "https://github.com/sisekipp/kvasir-blood.git", tag: "v0.3.0", path: "delivery" }, caps: [.Clock, .Scheduler] },
+        Dep { name: "kvasir.actor", source: .Git { url: "https://github.com/sisekipp/kvasir-blood.git", tag: "v0.4.0", path: "actor" }, caps: [.Clock, .Scheduler] },
+        Dep { name: "kvasir.delivery", source: .Git { url: "https://github.com/sisekipp/kvasir-blood.git", tag: "v0.4.0", path: "delivery" }, caps: [.Clock, .Scheduler] },
     ]
     caps: [.Scheduler, .Clock, .Stdio]
 }

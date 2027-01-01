@@ -81,7 +81,7 @@ details, and [`examples`](examples) has whole programs.
 You need Blood 0.0.28. In a new project:
 
 ```sh
-blood pkg add github:sisekipp/kvasir-blood@v0.3.0 --path actor --name kvasir.actor --caps .Clock,.Scheduler
+blood pkg add github:sisekipp/kvasir-blood@v0.4.0 --path actor --name kvasir.actor --caps .Clock,.Scheduler
 ```
 
 The other packages are added in the same way. Each guide says under "Add it" what its package needs:
