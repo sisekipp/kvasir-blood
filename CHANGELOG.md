@@ -3,6 +3,15 @@
 While the first number is 0, a new second number can change the API. Blood itself is early pre-alpha, so each version works with the one
 version of Blood that is named here.
 
+## Not released yet
+
+- New: links and clusters [encrypt](remote/README.md#which-networks-are-safe-enough) everything that they send. There is nothing to switch on. A program with 0.3 still connects, without
+  encryption, so you can replace one after the other
+- New: an address can be a name, such as `market-0.market:7700`, in `at` and `founders` of a cluster and with `kvasir.remote.call_at`. Use names only when no program has 0.3 any more, which does not know them
+- New: the market runs [in Kubernetes](docs/guide/running.md#with-kubernetes), with an image and a manifest that are tried for each change
+- `kvasir.remote.serve` needs `std.sys.Dns` and `std.tasks.Tasks` as well. If a function of yours calls it and names its `needs`, add them there
+- `Cable.call` and `Exchange` have changed, for those who have written their own
+
 ## 0.3.0
 
 - New: programs of a cluster can be replaced [one after the other](cluster/README.md#updating), also if the new ones store or send something that the old ones do not know. The cluster has a

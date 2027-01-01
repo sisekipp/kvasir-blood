@@ -1,0 +1,51 @@
+/// Where another program can be called.
+namespace kvasir.remote
+
+/// The address of another program. A name is looked up again for each new connection, so whoever has it can move.
+@derive(Eq, Hash, Show)
+pub enum Address { Number(std.sys.SocketAddr), Name { host: str, port: u16 } }
+
+/// Reads `10.0.0.7:7700`, `[::1]:7700` or `bank.example:7700`. `None` if it is none of them.
+pub fn Address.parse(text: str) -> Option<Address> {
+    if (try std.sys.SocketAddr.parse(text)) is .Ok(a) { return if a.port() == 0 { .None } else { .Some(.Number(a)) } }
+    let parts = text.split(":")
+    if parts.len() != 2 { return .None }
+    let port: u16 = try { std.num.parse_u16(parts[1])? } catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+    let host = parts[0].clone()
+    if port == 0 || host.len() == 0 || (try std.sys.dns_validate_host(host)).is_err() { return .None }
+    // What ends in a number wants to be one, and is wrong, such as 10.0.0.300.
+    let labels = host.split(".")
+    let last = if labels[labels.len() - 1].len() == 0 && labels.len() > 1 { labels[labels.len() - 2] } else { labels[labels.len() - 1] }
+    if last.len() > 0 && std.bytes.of_str(last).all({ d => d >= 48 && d <= 57 }) { return .None }
+    .Some(.Name { host, port })
+}
+
+/// A name that has to be looked up for a line.
+@derive(Eq, Hash, Show)
+pub struct Seek { pub line: u64, pub host: str, pub port: u16, pub label: str }
+
+/// Looks up what it gets until the channel is closed. It can wait long for an answer, so it has a task of its own.
+fn seek_names(seeks: std.sync.Channel<Vec<Seek>>) needs { Exchange, std.sys.Dns } {
+    while (try seeks.recv()) is .Ok(first) {
+        let all = first
+        while seeks.try_recv() is .Ok(more) { for s in more { all.push(s.clone()) } }
+        let _ = look_up(all)
+    }
+}
+/// Lines that want the same name share one answer. Nobody looks for a line that was given up.
+/// Answers how many names it has looked up.
+fn look_up(all: Vec<Seek>) -> u64 needs { Exchange, std.sys.Dns } {
+    let done: Vec<str> = []
+    for s in all {
+        if done.contains(s.host) || Exchange.socket(s.line).is_err() { continue }
+        let found = (try std.sys.Dns.resolve(s.host)).ok() ?? []
+        for t in all { if t.host == s.host { Exchange.found(t.line, t.label, numbers_of(found, t.port)) } }
+        done.push(s.host.clone())
+    }
+    done.len()
+}
+fn numbers_of(found: Vec<str>, port: u16) -> Vec<std.sys.SocketAddr> {
+    let out: Vec<std.sys.SocketAddr> = []
+    for f in found { if (try std.sys.SocketAddr.parse_ip(f, port)) is .Ok(a) { if !out.contains(a) { out.push(a) } } }
+    out
+}

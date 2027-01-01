@@ -170,7 +170,7 @@ fn step(mut a: Actor, move e: kvasir.actor.Event<Msg, Wrong>, c: kvasir.actor.Co
     }
 }
 
-fn play(p: Plan) needs { std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.tasks.Tasks, kvasir.remote.Exchange, kvasir.remote.Cable } {
+fn play(p: Plan) needs { std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.tasks.Tasks, kvasir.remote.Exchange, kvasir.remote.Cable } {
     let workers = kvasir.actor.Workers(p.workers)
     let out = kvasir.actor.run_supervised<Actor, Msg, Wrong>(Actor.Root(Root { plan: p.clone() }), .{ workers, max_actors: 2_000, mailbox: 8192 },
         { (mut a: Actor, move e: kvasir.actor.Event<Msg, Wrong>, c: kvasir.actor.Context<Actor, Msg, Wrong>) -> Result<kvasir.actor.Next, Wrong> => step(mut a, move e, c) },
@@ -183,7 +183,7 @@ fn play(p: Plan) needs { std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll
 }
 
 fn number(args: Vec<str>, i: u64, other: u64) -> u64 { (try std.num.parse_u64(args.get(i) ?? "")).ok() ?? other }
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Env } {
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.Env } {
     let args = std.os.args()
     let p = Plan { hears: (args.get(0) ?? "") == "hear", port: number(args, 1, 7070).to_u16(), lanes: number(args, 2, 2), workers: number(args, 3, 2), job: args.get(4) ?? "", n: number(args, 5, 1_000), each: number(args, 6, 1_000) }
     provide { std.tasks.PoolTasks, kvasir.remote.Switch, kvasir.remote.Sockets } { play(p) }

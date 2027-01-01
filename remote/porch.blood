@@ -8,7 +8,7 @@ pub struct Porch<M> { priv me: str, priv road: Road<M>, priv key: u64, priv door
 
 /// At an address of this machine. Links can wait at the same one. The actor must not use the timer `key`
 /// for anything else.
-pub fn Porch.at<M>(me: str, at: std.sys.SocketAddr, key: u64) -> Porch<M> { Porch<M> { me: me.clone(), road: .Cable { at }, key } }
+pub fn Porch.at<M>(me: str, at: std.sys.SocketAddr, key: u64) -> Porch<M> { Porch<M> { me: me.clone(), road: .Cable { at: .Number(at) }, key } }
 /// At a `Hub`, for tests.
 pub fn Porch.beside<M>(me: str, hub: kvasir.actor.Ref<Word<M>>, key: u64) -> Porch<M> { Porch<M> { me: me.clone(), road: .Hub { to: hub }, key } }
 
@@ -18,7 +18,8 @@ pub fn Porch.look<A: ?Discard + std.Portable + std.Storable, M: std.Portable + s
 ) -> Result<Vec<str>, Trouble> needs { Cable } {
     let names: Vec<str> = []
     if p.road is .Cable { at } {
-        if p.door is .None { p.door = Cable.wait(at, "", c.bell(p.key)) }
+        let .Number(here) = at else { return .Err(.CannotListen) }
+        if p.door is .None { p.door = Cable.wait(here, "", c.bell(p.key)) }
         let .Some(d) = p.door else { return .Err(.CannotListen) }
         for label in Cable.strangers(d) { if caller_of(label, p.me) is .Some(n) { if !names.contains(n) { names.push(n) } } }
     }

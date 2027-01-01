@@ -11,7 +11,7 @@ layer Common(at: u64): kvasir.persist.Store {
 @derive(Copy) struct Square { at: u64 }
 impl kvasir.actor.App<Actor, Msg, Wrong> for Square {
     fn handle(q: Self, now: u64, mut a: Actor, move e: kvasir.actor.Event<Msg, Wrong>, c: kvasir.actor.Context<Actor, Msg, Wrong>) -> Result<kvasir.actor.Next, Wrong> {
-        provide { kvasir.actor.RehearsalClock(now), kvasir.remote.NoCable, kvasir.cluster.NoNotebook, Common(q.at), std.sys.Stdio.Null } { step(mut a, move e, c) }
+        provide { kvasir.actor.RehearsalClock(now), kvasir.remote.NoCable, kvasir.cluster.NoNotebook, Common(q.at), std.sys.Stdio.Null, NoSign } { step(mut a, move e, c) }
     }
     fn decide(_q: Self, a: Actor, f: Wrong, past: kvasir.actor.Past) -> kvasir.actor.Directive { decide(a, f, past) }
     fn renew(_q: Self, move a: Actor) -> Actor { renew(move a) }

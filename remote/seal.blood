@@ -1,0 +1,105 @@
+/// Everything after the greeting goes sealed over the network, so that nobody on the way can read or change
+/// it. Each connection has keys of its own. `design.md` of the change `safe-links-and-names` says why it is done this way.
+namespace kvasir.remote
+
+/// The secret half of a key that is made for one connection. It does not show itself.
+@derive(Copy, Eq, Hash) struct Secret { bytes: [u8; 32] }
+impl std.Show for Secret { fn show(_s: Self, mut out: str) { out.push("a secret") } }
+
+/// The keys of a connection, and how many records have gone each way. They do not show themselves.
+@derive(Copy, Eq, Hash) struct Seal { mine: [u8; 32], theirs: [u8; 32], sent: u64 = 0, got: u64 = 0 }
+impl std.Show for Seal { fn show(s: Self, mut out: str) { out.push("a seal after ${s.sent} and ${s.got}") } }
+
+/// So much is sealed together at most. Whoever reads has to wait for the whole record.
+const RECORD: u64 = 16_384
+const TAG: u64 = 16
+
+fn secret_new() -> Secret needs { Cable } {
+    let b = std.bytes.Bytes.with_capacity(32)
+    for _ in 0..4 { b.push_u64_le(Cable.number()) }
+    Secret { bytes: array_of(b.view_of()) }
+}
+/// What the other side gets to see of it.
+fn Secret.share(s: Secret) -> Vec<u8> { let v: Vec<u8> = []; for b in std.crypto.x25519_public(s.bytes) { v.push(b) }; v }
+fn array_of(b: [u8]) -> [u8; 32]
+requires b.len == 32
+{
+    let a: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { a[i] = b[i] }
+    a
+}
+
+/// The keys follow from the key of the link, from a secret that only these two have for this connection, and
+/// from everything that both have said. `None` if the other side has sent no proper share.
+fn seal_of(key: Key, label: str, said: [u8], secret: Secret, share: [u8], calls: bool) -> Option<Seal> {
+    if share.len != 32 { return .None }
+    let .Ok(shared) = try std.crypto.x25519_shared(secret.bytes, array_of(share)) else { return .None }
+    let root = std.crypto.hkdf_sha256_extract(key.bytes.view_of(), shared)
+    let info: Vec<u8> = []
+    info.push_bytes(std.bytes.of_str("kvasir.remote.seal"))
+    info.push_bytes(prove(key, 83, label, said, []).view_of())
+    let .Ok(both) = try std.crypto.hkdf_sha256_expand(root, info.view_of(), 64) else { return .None }
+    let (first, second) = (array_of(both.view_of()[0..32]), array_of(both.view_of()[32..64]))
+    .Some(if calls { Seal { mine: first, theirs: second } } else { Seal { mine: second, theirs: first } })
+}
+/// Each record has its number as a nonce, so that none is used twice and none can be moved.
+fn nonce_of(number: u64) -> [u8; 12] {
+    let n: [u8; 12] = [0u8; 12]
+    for i in 0..8u64 { n[4 + i] = ((number >> (8 * i).to_u32()) & 255).to_u8() }
+    n
+}
+/// Adds `b` to `out`, in records.
+fn Seal.close(mut s: Seal, b: [u8], mut out: std.bytes.Bytes) {
+    let at: u64 = 0
+    while at < b.len {
+        let n = std.num.min(RECORD, b.len - at)
+        out.push_u32_le((n + TAG).to_u32())
+        // It can only fail for more than 256 gigabytes.
+        let _ = try std.crypto.chacha20_poly1305_seal(s.mine, nonce_of(s.sent), [], b[at..at + n], mut out)
+        s.sent += 1
+        at += n
+    }
+}
+/// Adds what the records in `b` contain to `out`, and answers how many bytes that were. `None` if one of them is
+/// not what the other side has sent, and then nothing of it is in `out`.
+fn Seal.open(mut s: Seal, b: [u8], mut out: std.bytes.Bytes) -> Option<u64> {
+    let at: u64 = 0
+    while b.len - at >= 4 {
+        let n = std.bytes.load_u32_le(b, at).to_u64()
+        if n <= TAG || n > RECORD + TAG { return .None }
+        if b.len - at - 4 < n { break }
+        if (try std.crypto.chacha20_poly1305_open(s.theirs, nonce_of(s.got), [], b[at + 4..at + 4 + n], mut out)).is_err() { return .None }
+        s.got += 1
+        at += 4 + n
+    }
+    .Some(at)
+}
+
+/// From now on everything is sealed. What has come already behind the greeting is so, too.
+fn Pipe.seal_with(mut p: Pipe, s: Seal) {
+    p.seal = .Some(s)
+    std.mem.swap(mut p.inn, mut p.raw)
+    p.unseal()
+}
+/// Opens what has arrived as a whole.
+fn Pipe.unseal(mut p: Pipe) {
+    if p.seal is .Some(one) {
+        let s = one
+        match s.open(p.raw.view(), mut p.inn.data) { .Some(n) => p.raw.drop(n), .None => p.broken = true }
+        p.seal = .Some(s)
+    }
+}
+/// Writes what this side has for the other one.
+fn Pipe.fill(mut p: Pipe, mut t: Track) {
+    if p.seal is .Some(one) { let s = one; t.fill(mut p.plain.data); p.shut(s) } else { t.fill(mut p.w.data) }
+}
+/// Writes a frame that is not a part of the stream.
+fn Pipe.loose(mut p: Pipe, kind: u8, number: u64) {
+    if p.seal is .Some(one) { let s = one; loose(mut p.plain.data, kind, number); p.shut(s) } else { loose(mut p.w.data, kind, number) }
+}
+fn Pipe.shut(mut p: Pipe, s: Seal) {
+    let t = s
+    t.close(p.plain.view(), mut p.w.data)
+    p.plain.drop(p.plain.len())
+    p.seal = .Some(t)
+}

@@ -63,5 +63,5 @@ its actors.
 
 - Compatibility. A program for Pekko does not run here, and the two cannot talk to each other.
 - An event bus, distributed data, or Pekko HTTP. For HTTP there is [Blood's own package](recipes.md#answer-web-requests).
-- Encryption between programs. Use a [private network or a tunnel](../../remote/README.md#which-networks-are-safe-enough).
+- Certificates. Programs [encrypt by themselves](../../remote/README.md#which-networks-are-safe-enough), and one shared key says who belongs there.
 - Metrics and tracing. See [what you can see](running.md#what-you-can-see).

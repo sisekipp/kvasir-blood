@@ -185,6 +185,10 @@ One thread waits for the network, for all links of the program. It belongs into 
 
 Several links can wait at the same address, because everybody who connects says first where they want to go.
 
+**The other program can have a name.** `kvasir.remote.call_at` takes an `Address`, and `Address.parse("bank.example:7700")` makes one. The
+name is looked up again for each new connection, so the program behind it can move. If there are several addresses, they are tried one after
+the other. Nobody waits for a slow name server, except the end of the program: it can take the 5 to 10 seconds that your system allows it.
+
 ## Telling and asking
 
 `peer.far("bank")` is the address of an actor over there. It can be copied and sent to others in the same program. `tell`
@@ -279,16 +283,24 @@ If the address is taken, the link fails with `CannotListen`. Trying again later 
 
 ## Which networks are safe enough
 
-Both sides prove that they know the same key, without sending it. That keeps out programs that do not belong there, for example a
-test system that connects to the wrong place. Somebody who has not proved it can send 256 bytes, has 5 seconds, and never
-reaches an actor.
+**Everything behind the greeting is encrypted**, and you need not switch anything on. Nobody on the way can read a message or change
+one without being noticed. Each connection has keys of its own, so somebody who records the traffic and learns your key later can
+still not read it. This is [X25519](https://www.rfc-editor.org/rfc/rfc7748) and
+[ChaCha20-Poly1305](https://www.rfc-editor.org/rfc/rfc8439), as in TLS 1.3. The
+[design](../openspec/changes/archive/2027-01-01-safe-links-and-names/design.md) has the details.
+
+There are no certificates. Both sides prove that they know the same key, without sending it, and whoever knows it belongs there.
+Somebody who has not proved it can send 256 bytes, has 5 seconds, and never reaches an actor.
+
+- **Take a long random key**, for example from `openssl rand -hex 32`, and read it from a file or a variable. Somebody who
+  listens can try out a short one.
+- **Still to be seen** are the names of the two programs, how much they send, and when.
+- **Kvasir 0.3 and before does not encrypt.** With such a program a link goes on without encryption, so that you can replace one after
+  the other. Nobody without the key can bring two newer programs to do that.
 
 > [!WARNING]
-> **Nothing is encrypted.** Whoever can read the traffic sees every message, and whoever can change it can change them. Use a link
-> on one machine, in a private network that you trust, or through a tunnel such as [WireGuard](https://www.wireguard.com).
-
-Blood calls its own cryptography [unaudited](https://github.com/anomalyco/blood/blob/v0.0.28/pkg/README.md), and the proof uses it
-as well. Take a long random key, and read it from a file or a variable.
+> Blood calls its own cryptography [unaudited](https://github.com/anomalyco/blood/blob/v0.0.28/pkg/README.md). So do not lead a link
+> straight through the internet. Use a private network, or a tunnel such as [WireGuard](https://www.wireguard.com).
 
 ## How fast
 

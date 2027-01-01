@@ -29,12 +29,17 @@ pub fn offer<P: ?Discard + kvasir.actor.Protocol<M>, M>(name: str, to: kvasir.ac
 /// that calls this, and `state` puts each of them into the state type of the application.
 pub fn call<A: ?Discard + std.Portable + std.Storable, M: std.Portable + std.Storable + Carries, F: std.Portable + std.Storable>(
     c: kvasir.actor.Context<A, M, F>, setup: Setup, at: std.sys.SocketAddr, offers: Vec<Offer<M>>, state: (move Link<M>) -> A,
-) -> Result<Peer<M>, kvasir.actor.SpawnRefused<A>> { open(c, setup, Road<M>.Cable { at }, true, offers, state) }
+) -> Result<Peer<M>, kvasir.actor.SpawnRefused<A>> { open(c, setup, Road<M>.Cable { at: .Number(at) }, true, offers, state) }
+
+/// The same, for an `Address`, which can be a name.
+pub fn call_at<A: ?Discard + std.Portable + std.Storable, M: std.Portable + std.Storable + Carries, F: std.Portable + std.Storable>(
+    c: kvasir.actor.Context<A, M, F>, setup: Setup, at: Address, offers: Vec<Offer<M>>, state: (move Link<M>) -> A,
+) -> Result<Peer<M>, kvasir.actor.SpawnRefused<A>> { open(c, setup, Road<M>.Cable { at: at.clone() }, true, offers, state) }
 
 /// Waits for the other program at this address of this machine. Several links can share it.
 pub fn wait<A: ?Discard + std.Portable + std.Storable, M: std.Portable + std.Storable + Carries, F: std.Portable + std.Storable>(
     c: kvasir.actor.Context<A, M, F>, setup: Setup, at: std.sys.SocketAddr, offers: Vec<Offer<M>>, state: (move Link<M>) -> A,
-) -> Result<Peer<M>, kvasir.actor.SpawnRefused<A>> { open(c, setup, Road<M>.Cable { at }, false, offers, state) }
+) -> Result<Peer<M>, kvasir.actor.SpawnRefused<A>> { open(c, setup, Road<M>.Cable { at: .Number(at) }, false, offers, state) }
 
 /// Connects through a `Hub`, for tests in one system. One of the two sides calls.
 pub fn plug<A: ?Discard + std.Portable + std.Storable, M: std.Portable + std.Storable + Carries, F: std.Portable + std.Storable>(

@@ -1,0 +1,68 @@
+# The market of examples/market.blood in Kubernetes: three founders that find each other by name, and a place for
+# more. `checks/kube.py` starts exactly this, kills pods, and replaces all of them while payments go on.
+#
+#     kubectl create secret generic market --from-literal=key="$(openssl rand -hex 32)" --from-literal=store='postgres://...'
+#     kubectl apply -f examples/kubernetes/market.yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: market
+spec:
+  # No address of its own, but a name for each pod: market-0.market, market-1.market and so on.
+  clusterIP: None
+  # The founders have to find each other before they are ready.
+  publishNotReadyAddresses: true
+  selector: { app: market }
+  ports: [{ name: cluster, port: 7700 }]
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: market
+spec:
+  serviceName: market
+  # Any number from three on. The founders stay the first three.
+  replicas: 3
+  # All at once at the beginning, because no founder is ready without the others. Updates still go one by one.
+  podManagementPolicy: Parallel
+  selector: { matchLabels: { app: market } }
+  template:
+    metadata: { labels: { app: market } }
+    spec:
+      # Longer than it takes to hand over all actors.
+      terminationGracePeriodSeconds: 60
+      securityContext: { fsGroup: 1000 }
+      containers:
+        - name: market
+          image: kvasir-market:1
+          args: ["$(NAME)"]
+          ports: [{ containerPort: 7700 }]
+          env:
+            - { name: NAME, valueFrom: { fieldRef: { fieldPath: metadata.name } } }
+            - { name: MARKET_AT, value: "$(NAME).market:7700" }
+            - { name: MARKET_FOUNDERS, value: "market-0=market-0.market:7700,market-1=market-1.market:7700,market-2=market-2.market:7700" }
+            - { name: MARKET_KEY, valueFrom: { secretKeyRef: { name: market, key: key } } }
+            - { name: MARKET_STORE, valueFrom: { secretKeyRef: { name: market, key: store } } }
+            - { name: MARKET_NOTES, value: /notes/market }
+            - { name: MARKET_READY, value: /run/market/ready }
+          # How many shops there are, and how much they pay.
+          envFrom: [{ configMapRef: { name: market, optional: true } }]
+          # Ready from the first `Calm` on, and it stays so. Then Kubernetes replaces the next one.
+          readinessProbe: { exec: { command: [test, -f, /run/market/ready] }, periodSeconds: 1 }
+          volumeMounts:
+            - { name: notes, mountPath: /notes }
+            - { name: ready, mountPath: /run/market }
+      volumes: [{ name: ready, emptyDir: {} }]
+  # A voter must not forget for whom it has voted.
+  volumeClaimTemplates:
+    - metadata: { name: notes }
+      spec: { accessModes: [ReadWriteOnce], resources: { requests: { storage: 16Mi } } }
+---
+# Nobody may empty two machines at the same time.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: market
+spec:
+  maxUnavailable: 1
+  selector: { matchLabels: { app: market } }

@@ -7,7 +7,7 @@ struct Net { porter: Porter, plays: Vec<Play>, near: Peer<Tm>, back: Peer<Tm>, b
 
 /// What `open` does, with actors that the test plays.
 fn side_of(r: kvasir.actor.Rehearsal<Labs, Ta, Tm, Tf>, mut who: Vec<kvasir.actor.Context<Ta, Tm, Tf>>, mut plays: Vec<Play>, s: Setup, calls: bool, offers: Vec<Offer<Tm>>) -> Peer<Tm> {
-    let road = Road<Tm>.Cable { at: std.sys.SocketAddr.localhost(7000) }
+    let road = Road<Tm>.Cable { at: .Number(std.sys.SocketAddr.localhost(7000)) }
     let n: u64 = s.lanes + 1
     let all: Vec<Attendant<Tm>> = []
     for _ in 0..n { all.push(Attendant<Tm> {}) }

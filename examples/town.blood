@@ -166,7 +166,7 @@ fn shop_new(way: Way, payments: u64) -> Actor {
     .Shop(Shop { way, unpaid, total: payments * 25 })
 }
 
-fn play(move first: Actor) -> kvasir.actor.Exit<Wrong> needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, kvasir.remote.Cable, kvasir.remote.Exchange } {
+fn play(move first: Actor) -> kvasir.actor.Exit<Wrong> needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, kvasir.remote.Cable, kvasir.remote.Exchange } {
     kvasir.actor.run_supervised<Actor, Msg, Wrong>(move first, .{ workers: 2, max_actors: 16 },
         { (mut a: Actor, move e: kvasir.actor.Event<Msg, Wrong>, c: kvasir.actor.Context<Actor, Msg, Wrong>) -> Result<kvasir.actor.Next, Wrong> => step(mut a, move e, c) },
         { (a: Actor, _f: Wrong, past: kvasir.actor.Past) -> kvasir.actor.Directive => decide(a, past) },
@@ -185,7 +185,7 @@ fn play(move first: Actor) -> kvasir.actor.Exit<Wrong> needs { std.tasks.Tasks, 
         { sys: kvasir.actor.System<Actor, Msg, Wrong> => let _ = try kvasir.remote.serve(sys) }).exit
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Env } {
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.Env } {
     let args = std.os.args()
     let way = Way.Net { at: std.sys.SocketAddr.localhost(7700) }
     let first: Actor = if (args.get(0) ?? "") == "bank" { .Office { way } } else { shop_new(way, 5) }

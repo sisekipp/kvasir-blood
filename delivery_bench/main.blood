@@ -270,7 +270,7 @@ fn decide(f: Wrong, past: kvasir.actor.Past) -> kvasir.actor.Directive {
     match f { .Bad(_) => .Restart { after: std.time.Duration { ns: 0 } }, .Link(_) | .Save(_) => if past.failures < 5 { .Restart { after: std.time.millis(100) } } else { .Stop }, _ => .Stop }
 }
 
-fn play(p: Plan) -> u8 needs { std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.tasks.Tasks, kvasir.remote.Exchange, kvasir.remote.Cable, kvasir.persist.Store } {
+fn play(p: Plan) -> u8 needs { std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.tasks.Tasks, kvasir.remote.Exchange, kvasir.remote.Cable, kvasir.persist.Store } {
     let linked = p.job == "shop" || p.job == "bank"
     let out = kvasir.actor.run_supervised<Actor, Msg, Wrong>(Actor.Root(Root { plan: p.clone() }), .{ workers: kvasir.actor.Workers(p.workers), max_actors: kvasir.actor.MaxActors(2 * p.pairs + 20), mailbox: 4096 },
         { (mut a: Actor, move e: kvasir.actor.Event<Msg, Wrong>, c: kvasir.actor.Context<Actor, Msg, Wrong>) -> Result<kvasir.actor.Next, Wrong> => step(mut a, move e, c) },

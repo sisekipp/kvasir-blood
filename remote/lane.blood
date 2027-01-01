@@ -236,7 +236,7 @@ fn Lane.flush<A: ?Discard + std.Portable + std.Storable, M: std.Portable + std.S
     std.mem.swap(mut l.line.now, mut one)
     if move one is .Some(q) {
         let p = move q
-        if p.w.len() == 0 { l.track.fill(mut p.w.data) }
+        if p.w.len() == 0 { p.fill(mut l.track) }
         l.line.write(mut p, c)
         l.line.now = .Some(move p)
     }
