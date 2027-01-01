@@ -1,0 +1,250 @@
+/// The level of the cluster as a model: three voters, whose programs are ended and started again in any order,
+/// with the old version or with the new one. It is checked completely, without a limit for the number of
+/// changes. An old program knows nothing about levels, and nobody can teach it any more. So the new ones must
+/// not let it vote once it would be wrong, and what they have written down must not tempt it either.
+namespace kvasir.cluster
+
+/// A page, in the log of a voter or as it holds. `at` says which one is later.
+@derive(Copy, Eq, Hash, Show) struct Sheaf {
+    at: u8 = 1, level: u8 = 1,
+    /// For each node: 0 if it is no member, otherwise for which level it is ready, and 4 more if it is the program that runs now.
+    has: [u8; 3] = [0, 0, 0],
+    /// Who has the only slot, counted from 1.
+    owner: u8 = 0,
+}
+@derive(Copy, Eq, Hash, Show) struct Voting {
+    /// 0 if it does not run, 1 is the old version, 2 the new one.
+    program: u8 = 1, holds: bool = false,
+    log: Sheaf = Sheaf {},
+    /// It was written down in such a way that old programs take it for damaged.
+    sealed: bool = false,
+    /// Whether its actor lives, and the level that it knows.
+    open: bool = false, knows: u8 = 1,
+}
+@derive(Copy, Eq, Hash, Show) struct Reign {
+    all: [Voting; 3] = [Voting {}, Voting {}, Voting {}],
+    /// What the majority has agreed on, who leads, and the level of what the actor has stored.
+    page: Sheaf = Sheaf {}, leads: u8 = 0, data: u8 = 1, fault: u8 = 0, stops: u8 = 0,
+}
+@derive(Copy, Eq, Hash, Show) enum ReignDeed { Stop(u8), Start { node: u8, program: u8, holds: bool }, Release(u8), Elect(u8), StepDown, Reach(u8), Admit(u8), Evict(u8), Raise, Give(u8), Learn(u8), Write(u8) }
+@derive(Copy, Eq) enum ReignSin { None, OneIsEnough, ForgetsAway, AdmitsAll, WritesAtOnce, NoLook, Falls, OldHear, Unsealed, OnlyAgreed, NoHold }
+/// `stops` limits how often programs end. It is only needed to ask what happens in the end.
+@derive(Copy) struct ReignRules { stops: Option<u8> = .None, slots: bool = true, folds: bool = true, sin: ReignSin = ReignSin.None }
+
+fn Reign.at(r: Reign, k: u8) -> Voting { r.all[k.to_u64()] }
+fn Reign.with(r: Reign, k: u8, v: Voting) -> Reign { let s = r; s.all[k.to_u64()] = v; s }
+fn ready_of(s: Sheaf, k: u8) -> u8 { s.has[k.to_u64()] % 4 }
+fn is_now(s: Sheaf, k: u8) -> bool { s.has[k.to_u64()] >= 4 }
+fn past_of(s: Sheaf, k: u8) -> Sheaf { let t = s; t.has[k.to_u64()] = ready_of(s, k); t }
+/// Everything that is written down counts, also what the others have not agreed on yet.
+fn level_in(m: ReignRules, r: Reign, v: Voting) -> u8 { if m.sin == .OnlyAgreed && v.log.at > r.page.at { 1 } else { v.log.level } }
+fn is_mute(v: Voting) -> bool { v.program == 0 || (v.program == 1 && v.sealed) }
+/// Whether `b` listens to a ballot of `a`.
+fn hears(m: ReignRules, r: Reign, a: Voting, b: Voting) -> bool {
+    if is_mute(a) || is_mute(b) { return false }
+    // From level 2 on, ballots are in a place of the letter where no old program looks. The other way round nothing
+    // has to be done, because a vote is worth nothing to somebody who does not hear of it.
+    !(a.program == 2 && b.program == 1 && level_in(m, r, a) == 2) || m.sin == .OldHear
+}
+fn talk(m: ReignRules, r: Reign, a: u8, b: u8) -> bool { a != b && hears(m, r, r.at(a), r.at(b)) && hears(m, r, r.at(b), r.at(a)) }
+fn write_log(m: ReignRules, v: Voting, s: Sheaf) -> Voting { Voting { log: s, sealed: v.program == 2 && s.level == 2 && m.sin != .Unsealed, ..v } }
+/// Only the order of the pages counts, so they get the smallest numbers that have it. Nobody is elected with
+/// a page from before the one that holds, because two of three have that. So nothing counts there but the level.
+/// And if the level has risen, nobody can hold it any more.
+fn in_order(w: Reign) -> Reign {
+    let r = w
+    for i: u64 in 0..3 {
+        if r.all[i].log.at < r.page.at { r.all[i].log = Sheaf { at: 1, level: r.all[i].log.level }; if r.page.at == 1 { r.page.at = 2 } }
+        if r.page.level == 2 { r.all[i].holds = false }
+    }
+    let all = [r.all[0].log.at, r.all[1].log.at, r.all[2].log.at, r.page.at]
+    let new: [u8; 4] = [1, 1, 1, 1]
+    for i: u64 in 0..4 { for n: u8 in 1..16 { if n < all[i] && (all[0] == n || all[1] == n || all[2] == n || all[3] == n) { new[i] += 1 } } }
+    let s = r
+    for i: u64 in 0..3 { s.all[i].log.at = new[i] }
+    s.page.at = new[3]
+    s
+}
+fn latest(r: Reign) -> u8 { std.num.max(std.num.max(r.all[0].log.at, r.all[1].log.at), std.num.max(r.all[2].log.at, r.page.at)) }
+/// What the leader has written holds as soon as two have it.
+fn agreed(r: Reign) -> Reign {
+    if r.leads == 0 { return in_order(r) }
+    let s = r.at(r.leads - 1).log
+    let n: u8 = 0
+    for k: u8 in 0..3 { if r.at(k).log == s { n += 1 } }
+    if n < 2 || s == r.page { return in_order(r) }
+    let t = Reign { page: s, ..r }
+    // The end of a lease: whoever does not own it any more has stopped.
+    for k: u8 in 0..3 { if s.owner != k + 1 || !is_now(s, k) { t = t.with(k, Voting { open: false, knows: 1, ..t.at(k) }) } }
+    in_order(t)
+}
+/// The leader has a new page.
+fn propose(m: ReignRules, r: Reign, s: Sheaf) -> Option<Reign> {
+    let i = r.leads - 1
+    if s == r.at(i).log { return .None }
+    .Some(agreed(r.with(i, write_log(m, r.at(i), Sheaf { at: latest(r) + 1, ..s }))))
+}
+
+impl verify.Named<ReignDeed> for ReignRules { fn action_name(_m: Self, a: ReignDeed) -> str { "$a" } }
+impl verify.Model<Reign, ReignDeed> for ReignRules {
+    fn init(m: Self, mut out: Vec<Reign>) {
+        out.push(Reign {})
+        if m.stops is .Some(_) { out.push(Reign { all: [Voting {}, Voting { program: 2 }, Voting { program: 2, holds: true }] }) }
+    }
+    fn actions(m: Self, r: Reign, mut out: Vec<ReignDeed>) {
+        for k: u8 in 0..3 { for a in [ReignDeed.Stop(k), .Start { node: k, program: 1, holds: false }, .Start { node: k, program: 2, holds: false }, .Start { node: k, program: 2, holds: true }, .Release(k), .Elect(k), .Reach(k), .Admit(k), .Evict(k), .Give(k), .Learn(k), .Write(k)] { if verify.Model.step(m, r, a) is .Some(_) { out.push(a) } } }
+        for a in [ReignDeed.StepDown, .Raise] { if verify.Model.step(m, r, a) is .Some(_) { out.push(a) } }
+    }
+    fn step(m: Self, r: Reign, a: ReignDeed) -> Option<Reign> { let s = in_order(reign_step(m, r, a)?); .Some(if m.folds { plain(s) } else { s }) }
+    fn check(_m: Self, r: Reign, mut broken: Vec<verify.FailureId>) {
+        if r.fault == 1 { broken.push(verify.FailureId.invariant("level", .Custom("an_old_program_finds_something_new"))) }
+        if r.fault == 2 { broken.push(verify.FailureId.invariant("level", .Custom("more_is_stored_than_the_level_says"))) }
+        if r.fault == 3 { broken.push(verify.FailureId.invariant("level", .Custom("it_rises_although_a_voter_is_away"))) }
+        if r.fault == 4 { broken.push(verify.FailureId.invariant("level", .Custom("it_rises_although_somebody_holds_it"))) }
+        for k: u8 in 0..3 { if r.page.level == 2 && ready_of(r.page, k) == 1 { broken.push(verify.FailureId.invariant("level", .Custom("it_rises_although_somebody_is_not_ready"))); break } }
+    }
+}
+fn reign_step(m: ReignRules, r: Reign, a: ReignDeed) -> Option<Reign> {
+    match a {
+        .Stop(k) => {
+            let v = r.at(k)
+            if v.program == 0 || (m.stops is .Some(n) && r.stops == n) { return .None }
+            let s = r.with(k, Voting { program: 0, holds: false, open: false, knows: 1, ..v })
+            for i: u64 in 0..3 { s.all[i].log = past_of(s.all[i].log, k) }
+            .Some(Reign { page: past_of(s.page, k), leads: if r.leads == k + 1 { 0 } else { r.leads }, stops: if m.stops is .Some(_) { r.stops + 1 } else { 0 }, ..s })
+        }
+        .Start { node, program, holds } => { let v = r.at(node); if v.program != 0 { return .None }; .Some(r.with(node, Voting { program, holds, ..v })) }
+        .Release(k) => { let v = r.at(k); if !v.holds { return .None }; .Some(r.with(k, Voting { holds: false, ..v })) }
+        // Two of three have to want it, and nobody votes for somebody who has less.
+        .Elect(k) => {
+            if r.leads != 0 || is_mute(r.at(k)) { return .None }
+            let n: u8 = 1
+            for j: u8 in 0..3 { if talk(m, r, k, j) && r.at(k).log.at >= r.at(j).log.at { n += 1 } }
+            if n < 2 { return .None }
+            let log = Sheaf { at: latest(r) + 1, ..r.at(k).log }
+            if m.sin == .Falls && log.has == [0, 0, 0] { log.level = 1 }
+            .Some(agreed(Reign { leads: k + 1, ..r.with(k, write_log(m, r.at(k), log)) }))
+        }
+        // Nobody answers the leader any more, or it was only slow.
+        .StepDown => { if r.leads == 0 || (!m.slots && (talk(m, r, r.leads - 1, 0) || talk(m, r, r.leads - 1, 1) || talk(m, r, r.leads - 1, 2))) { return .None }; .Some(Reign { leads: 0, ..r }) }
+        .Reach(k) => {
+            if r.leads == 0 || !talk(m, r, r.leads - 1, k) { return .None }
+            let s = r.at(r.leads - 1).log
+            if r.at(k).log == s { return .None }
+            .Some(agreed(r.with(k, write_log(m, r.at(k), s))))
+        }
+        // A program wants to be a member, or has something new to say about itself.
+        .Admit(k) => {
+            let v = r.at(k)
+            if r.leads == 0 || v.program == 0 || r.at(r.leads - 1).log != r.page { return .None }
+            let s = r.page
+            if r.at(r.leads - 1).program == 2 && v.program < s.level && m.sin != .AdmitsAll { return .None }
+            if !is_now(s, k) && s.owner == k + 1 { s.owner = 0 }
+            s.has[k.to_u64()] = 4 + if v.holds && s.level == 1 && m.sin != .NoHold { 1 } else { v.program }
+            propose(m, r, s)
+        }
+        .Evict(k) => {
+            if r.leads == 0 || r.at(r.leads - 1).log != r.page || ready_of(r.page, k) == 0 || is_now(r.page, k) { return .None }
+            let s = r.page
+            if s.owner == k + 1 { s.owner = 0 }
+            s.has[k.to_u64()] = 0
+            propose(m, r, s)
+        }
+        .Raise => {
+            if r.leads == 0 || r.at(r.leads - 1).log != r.page || r.at(r.leads - 1).program != 2 || r.page.level == 2 { return .None }
+            let (most, least) = (0u8, 2u8)
+            for k: u8 in 0..3 { let n = ready_of(r.page, k); most = std.num.max(most, n); if n != 0 || m.sin != .ForgetsAway { least = std.num.min(least, n) } }
+            if (if m.sin == .OneIsEnough { most } else { least }) < 2 { return .None }
+            // No old program does harm that comes back later. But a node that has crashed in the middle of an update would find itself locked out.
+        let is_away = ready_of(r.page, 0) == 0 || ready_of(r.page, 1) == 0 || ready_of(r.page, 2) == 0
+        let is_held = (r.all[0].holds && is_now(r.page, 0)) || (r.all[1].holds && is_now(r.page, 1)) || (r.all[2].holds && is_now(r.page, 2))
+        propose(m, if is_away { Reign { fault: 3, ..r } } else if is_held { Reign { fault: 4, ..r } } else { r }, Sheaf { level: 2, ..r.page })
+        }
+        .Give(k) => {
+            if !m.slots || r.leads == 0 || r.at(r.leads - 1).log != r.page || r.page.owner != 0 || ready_of(r.page, k) == 0 { return .None }
+            propose(m, r, Sheaf { owner: k + 1, ..r.page })
+        }
+        // The owner reads the page that holds. It may have missed some, and begins when it owns the slot.
+        .Learn(k) => {
+            let v = r.at(k)
+            if v.program == 0 || !is_now(r.page, k) || r.page.owner != k + 1 { return .None }
+            let w = Voting { open: true, knows: if m.sin == .NoLook && !v.open { 1 } else { r.page.level }, ..v }
+            if w == v { return .None }
+            let s = r.with(k, w)
+            .Some(if !v.open && r.data > v.program { Reign { fault: 1, ..s } } else if !v.open && r.data > w.knows { Reign { fault: 2, ..s } } else { s })
+        }
+        .Write(k) => {
+            let v = r.at(k)
+            let n = if v.program == 2 && m.sin != .WritesAtOnce { v.knows } else { v.program }
+            if !v.open || n <= r.data { return .None }
+            .Some(Reign { data: n, ..r })
+        }
+    }
+    }
+/// It makes no difference which node is which. So of six states that say the same, one is enough. `verify`
+/// can do that as well and proves it, but not for so many states, see `a small one`.
+fn plain(r: Reign) -> Reign {
+    let best = r
+    for p in [[0u8, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] { let s = turned(r, p); let (a, b) = (weight(s), weight(best)); if a[0] < b[0] || (a[0] == b[0] && a[1] < b[1]) { best = s } }
+    best
+}
+impl verify.Symmetric<Reign> for ReignRules { fn canonical(_m: Self, r: Reign) -> Reign { plain(r) } }
+/// The nodes in another order: `p` says who stands at each place now.
+fn turned(r: Reign, p: [u8; 3]) -> Reign {
+    let s = r
+    for i: u64 in 0..3 { let v = r.at(p[i]); s.all[i] = Voting { log: leafed(v.log, p), ..v } }
+    Reign { page: leafed(r.page, p), leads: seated(r.leads, p), ..s }
+}
+fn leafed(s: Sheaf, p: [u8; 3]) -> Sheaf { Sheaf { has: [s.has[p[0].to_u64()], s.has[p[1].to_u64()], s.has[p[2].to_u64()]], owner: seated(s.owner, p), ..s } }
+fn seated(n: u8, p: [u8; 3]) -> u8 { for i: u8 in 0..3 { if n == p[i.to_u64()] + 1 { return i + 1 } }; n }
+fn weight(r: Reign) -> [u64; 2] { [weigh(r.all[0]) * 0x1000_0000 + weigh(r.all[1]), (weigh(r.all[2]) * 0x8_0000 + heft(r.page)) * 4 + r.leads.to_u64()] }
+fn weigh(v: Voting) -> u64 { ((v.program * 4 + v.knows).to_u64() * 8 + (if v.holds { 4 } else { 0 }) + (if v.open { 2 } else { 0 }) + if v.sealed { 1 } else { 0 }) * 0x8_0000 + heft(v.log) }
+fn heft(s: Sheaf) -> u64 { ((((s.at.to_u64() * 4 + s.level.to_u64()) * 8 + s.has[0].to_u64()) * 8 + s.has[1].to_u64()) * 8 + s.has[2].to_u64()) * 4 + s.owner.to_u64() }
+
+@derive(Copy, Eq, Hash) enum ReignHope { AllNew, Risen }
+@derive(Copy, Eq) struct ReignTurn { bit: u8 }
+impl verify.Temporal<Reign, ReignDeed, ReignHope, ReignTurn> for ReignRules {
+    fn holds(m: Self, h: ReignHope, r: Reign) -> bool {
+        match h {
+            .AllNew => { for v in r.all { if v.program != 2 || v.holds { return false } }; m.stops == .Some(r.stops) }
+            .Risen => r.page.level == 2
+        }
+    }
+    fn law(_m: Self, a: ReignDeed) -> Option<ReignTurn> { match a { .Elect(k) => .Some(ReignTurn { bit: k }), .Reach(k) => .Some(ReignTurn { bit: 3 + k }), .Admit(k) => .Some(ReignTurn { bit: 6 + k }), .Raise => .Some(ReignTurn { bit: 9 }), .StepDown => .Some(ReignTurn { bit: 10 }), _ => .None } }
+    fn law_bit(_m: Self, l: ReignTurn) -> u8 { l.bit }
+    fn properties(_m: Self, mut props: Vec<verify.Property<ReignHope>>, mut fair: Vec<verify.Fairness<ReignTurn>>) {
+        props.push(.LeadsTo { trigger: .AllNew, response: .Risen })
+        for i: u8 in 0..11 { fair.push(.Weak(ReignTurn { bit: i })) }
+    }
+}
+fn reign_spec(m: ReignRules) -> verify.Spec<ReignRules, Reign, ReignDeed, verify.Exact<ReignRules, Reign>> { verify.spec<ReignRules, Reign, ReignDeed>(m) }
+
+@timeout(ms: 110000) test "level model: nobody finds something that it does not understand" {
+    let space = reign_spec(ReignRules {}).explore(.{ name: "level", max_states: .Some(3_000_000) })
+    if space.states_len() < 1_000_000 { std.test.fail_msg("${space.states_len()} states") }
+}
+@timeout(ms: 110000) test "level model: a small one, where verify itself decides which states are the same" {
+    let space = reign_spec(ReignRules { stops: .Some(0), folds: false }).fold().explore(.{ name: "small", max_states: .Some(1_000_000) })
+    if space.states_len() < 1000 { std.test.fail_msg("${space.states_len()} states") }
+}
+fn reign_slip(name: str, m: ReignRules) -> verify.BreakVerdict { verify.breaks(name, reign_spec(m).try_explore(.{ name: "slip", max_states: .Some(3_000_000) }).verdict, .{}) }
+@timeout(ms: 110000) test "level model: it rises when all programs are new" {
+    let s = reign_spec(ReignRules { stops: .Some(1), slots: false, folds: false })
+    let space = s.explore(.{ name: "rise", max_states: .Some(3_000_000) })
+    s.liveness(space, .{ name: "rise" })
+    if space.states_len() < 10_000 { std.test.fail_msg("${space.states_len()} states") }
+}
+@timeout(ms: 110000) test "level model: planted mistakes" { verify.assert_all_break([
+    reign_slip("one new program is enough", ReignRules { sin: .OneIsEnough }),
+    reign_slip("voters that are away do not count", ReignRules { sin: .ForgetsAway }),
+    reign_slip("anybody can join", ReignRules { sin: .AdmitsAll }),
+    reign_slip("new programs write in the new way at once", ReignRules { sin: .WritesAtOnce }),
+    reign_slip("an owner does not look at the level", ReignRules { sin: .NoLook }),
+]) }
+@timeout(ms: 110000) test "level model: planted mistakes of voters" { verify.assert_all_break([
+    reign_slip("the level is forgotten when nobody is there", ReignRules { sin: .Falls }),
+    reign_slip("old programs can read the ballots", ReignRules { sin: .OldHear }),
+    reign_slip("old programs can read what a voter has written down", ReignRules { sin: .Unsealed }),
+    reign_slip("only what was agreed on counts for ballots", ReignRules { sin: .OnlyAgreed }),
+    reign_slip("nobody cares who holds", ReignRules { sin: .NoHold }),
+]) }
