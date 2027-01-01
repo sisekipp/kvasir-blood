@@ -167,6 +167,38 @@ fn measure(name: str, job: Job, workers: u64, actors: u64, units: u64) needs { s
     std.sys.Stdio.eprintln("$name workers=$workers ns/unit=${ns / units} million/s=${units.to_f64() * 1000.0 / ns.to_f64()} discarded=${out.discarded}")
 }
 
+/// Like `measure`, with an observer that glances and looks this often, in milliseconds. Says how long a look took.
+fn measure_watched(name: str, job: Job, workers: u64, actors: u64, units: u64, glance: i64, look: i64) needs { std.sys.Stdio, std.tasks.Tasks, std.sys.Clock } {
+    let t0 = std.perf.now_ns()
+    let looks = std.sync.Atomic.new(0u64)
+    let spent = std.sync.Atomic.new(0u64)
+    let peek = std.sync.Atomic.new(0u64)
+    let _: kvasir.actor.Outcome<u64> = kvasir.actor.run_beside<Actor, Msg, u64>(Actor.Root(Box.new(Root { job, open: 0, seen: 0 })), kvasir.actor.Config { workers: kvasir.actor.Workers(workers), max_actors: kvasir.actor.MaxActors(actors + 1), mailbox: 100000000 },
+        { (mut a: Actor, move e: kvasir.actor.Event<Msg, u64>, c: kvasir.actor.Context<Actor, Msg, u64>) -> Result<kvasir.actor.Next, u64> => step(mut a, move e, c) },
+        { (move _a: Actor, _x: kvasir.actor.Exit<u64>) -> Result<(), u64> => .Ok(()) },
+        { move _m: Msg => () },
+        { sys: kvasir.actor.System<Actor, Msg, u64> =>
+            let w: kvasir.insight.Watch<u8> = kvasir.insight.Watch.new()
+            let next = std.perf.now_ns()
+            while sys.is_running() {
+                let t = std.perf.now_ns()
+                let _ = w.glance(sys, t, sort_of)
+                let u = std.perf.now_ns()
+                peek.store(u - t, .Relaxed)
+                if u >= next && look > 0 {
+                    let r = w.look(sys, u, sort_of)
+                    if r.actors() * 10 >= actors * 9 { let _ = looks.fetch_add(1, .Relaxed); let _ = spent.fetch_add(std.perf.now_ns() - u, .Relaxed) }
+                    next = u + look.to_u64() * 1_000_000
+                }
+                std.sys.Clock.sleep(std.time.millis(glance))
+            }
+        })
+    let ns = std.perf.now_ns() - t0
+    let n = looks.load(.Relaxed)
+    std.sys.Stdio.eprintln("$name workers=$workers ns/unit=${ns / units} million/s=${units.to_f64() * 1000.0 / ns.to_f64()} looks=$n us/look=${if n == 0 { 0 } else { spent.load(.Relaxed) / n / 1000 }} ns/glance=${peek.load(.Relaxed)}")
+}
+fn sort_of(a: Actor) -> u8 { match a { .Root(_) => 0, .Player { .. } => 1, .Waiter { .. } => 2, .Ticker { .. } => 3, .Back => 4 } }
+
 /// Runs all workloads, or only the one whose name is the first argument, with 1, 2 and 4 workers.
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock } {
     let args = std.os.args()
@@ -182,6 +214,11 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock } {
         for w in [1u64, 2, 4] {
             if only == "" || only == "pair" { measure("one pair", .PingPong { pairs: 1, balls: 3000000 }, w, 2, 3000000) }
             if only == "" || only == "pairs" { measure("1,000 pairs", .PingPong { pairs: 1000, balls: 10000 }, w, 2000, 10000000) }
+            if only == "" || only == "watched" {
+                measure_watched("1,000 pairs, watched as usual", .PingPong { pairs: 1000, balls: 20000 }, w, 2000, 20000000, 10, 10000)
+                measure_watched("1,000 pairs, a look every 10 ms", .PingPong { pairs: 1000, balls: 20000 }, w, 2000, 20000000, 10, 10)
+            }
+            if only == "" || only == "crowd" { measure_watched("500,000 pairs, a look every second", .PingPong { pairs: 500000, balls: 40 }, w, 1000000, 20000000, 10, 1000) }
             if only == "" || only == "supervised" { measure_supervised("1,000 pairs, supervised", .PingPong { pairs: 1000, balls: 10000 }, w, 2000, 10000000) }
             if only == "" || only == "questions" { measure_questions(Market { pairs: 1000, each: 5000 }, w) }
             if only == "" || only == "patient" { measure("1,000 pairs that set a timer", .Patient { pairs: 1000, balls: 10000 }, w, 2000, 10000000) }

@@ -5,7 +5,7 @@
   <img src="docs/assets/banner-light.svg" alt="Kvasir. Actors for the Blood language. One blood, many vessels." width="860">
 </picture>
 
-[**Website**](https://sisekipp.github.io/kvasir-blood/) · [**Start here**](docs/guide/index.md) · [Actors](actor/README.md) · [Streams](stream/README.md) · [Persistence](persist/README.md) · [Views](persist/README.md#the-events-of-all-actors) · [Remoting](remote/README.md) · [Reliable delivery](delivery/README.md) · [Cluster](cluster/README.md) · [Plan](#the-plan) · [Add it](#add-it) · [How fast](#how-fast) · [Design](openspec/changes/archive/2026-12-29-actor-core/design.md) · [Working on it](#working-on-it)
+[**Website**](https://sisekipp.github.io/kvasir-blood/) · [**Start here**](docs/guide/index.md) · [Actors](actor/README.md) · [Streams](stream/README.md) · [Persistence](persist/README.md) · [Views](persist/README.md#the-events-of-all-actors) · [Remoting](remote/README.md) · [Reliable delivery](delivery/README.md) · [Cluster](cluster/README.md) · [Insight](insight/README.md) · [Plan](#the-plan) · [Add it](#add-it) · [How fast](#how-fast) · [Design](openspec/changes/archive/2026-12-29-actor-core/design.md) · [Working on it](#working-on-it)
 
 </div>
 
@@ -113,14 +113,14 @@ blood run kvasir.examples.account.main
 | [`remoting`](openspec/changes/archive/2026-12-30-remoting/proposal.md) | [Tell, ask and watch actors in another program](remote/README.md) or on another machine | Works |
 | [`reliable-delivery`](openspec/changes/archive/2026-12-30-reliable-delivery/proposal.md) | [Messages that are kept until they are processed or stored](delivery/README.md) | Works |
 | [`cluster`](openspec/changes/archive/2026-12-31-cluster/proposal.md) | [Several machines share the actors](cluster/README.md), and take over for each other | Works |
-| **Next** | | |
-| [`insight`](openspec/changes/insight/proposal.md) | See full mailboxes, slow actors and constant restarts while the program runs | Planned |
+| **All three** | | |
+| [`insight`](openspec/changes/insight/proposal.md) | [See full mailboxes, stuck actors and constant restarts](insight/README.md) while the program runs, also in Prometheus | Works |
 
 ## How fast
 
-<img src="docs/assets/bench.svg" alt="23 million messages per second with four workers, 12 million with two, 6 million with one. An idle actor takes 160 bytes, 742 in Pekko and 750 in Akka" width="760">
+<img src="docs/assets/bench.svg" alt="23 million messages per second with four workers, 12 million with two, 6 million with one. An idle actor takes 170 bytes, 742 in Pekko and 750 in Akka" width="760">
 
-Measured on 4 virtual Xeon cores at 2.1 GHz with Blood 0.0.26 and Java 21. Throughput is 1,000 pairs of actors playing
+Measured on 4 virtual Xeon cores at 2.1 GHz with Blood 0.0.26 and Java 21, and the memory of Kvasir with 0.0.28. Throughput is 1,000 pairs of actors playing
 ping-pong. Memory is for a million idle actors with 16 bytes of state each.
 
 **What the chart leaves out.** After its first message an actor takes about 300 bytes, against 844 in Pekko. When a hundred
@@ -150,6 +150,9 @@ thousand questions at the same time, 0.5 million per second are answered. A sing
 **Reliable delivery.** Its messages travel in parcels, so 6.6 million per second go from 16 senders through a link, and 11 million from one actor
 to another one in the same program. If both sides store in files, a pair manages 150,000 per second, and a hundred pairs 400,000.
 
+**Being watched.** A look at 2,000 busy actors takes 0.15 ms and one at a million 61 ms, by default every ten seconds. The actors do not get
+measurably slower.
+
 **In a cluster.** A message by name costs about three times as much as one with an address: 7.4 million per second in one program, and 2.3 to 3
 million to another one, if many are on their way. Starting an actor with its first message takes 1.4 µs. If a program joins and takes half of 1,000 actors, no question waits
 longer than 37 ms. After a crash it takes about 17 seconds until others go on, and you can choose that.
@@ -162,14 +165,15 @@ The designs of [the core](openspec/changes/archive/2026-12-29-actor-core/design.
 [persistence](openspec/changes/archive/2026-12-30-persistence/design.md#10-performance), of
 [views](openspec/changes/archive/2026-12-30-projections/design.md#9-performance), of
 [remoting](openspec/changes/archive/2026-12-30-remoting/design.md#13-what-came-out), of
-[reliable delivery](openspec/changes/archive/2026-12-30-reliable-delivery/design.md#11-what-came-out) and of the
-[cluster](openspec/changes/archive/2026-12-31-cluster/design.md#13-what-came-out) have all numbers. [`bench`](bench/main.blood),
+[reliable delivery](openspec/changes/archive/2026-12-30-reliable-delivery/design.md#11-what-came-out), of the
+[cluster](openspec/changes/archive/2026-12-31-cluster/design.md#13-what-came-out) and of
+[watching a program](openspec/changes/insight/design.md#12-what-came-out) have all numbers. [`bench`](bench/main.blood),
 [`persist_bench`](persist_bench/main.blood), [`remote_bench`](remote_bench/main.blood), [`delivery_bench`](delivery_bench/main.blood) and
 [`cluster_bench`](cluster_bench/main.blood) are the programs.
 
 ## How it is tested
 
-Blood's [`verify`](https://github.com/anomalyco/blood/tree/HEAD/pkg/verify) explores every reachable state of fifteen models,
+Blood's [`verify`](https://github.com/anomalyco/blood/tree/HEAD/pkg/verify) explores every reachable state of sixteen models,
 up to 819,592 of them: the life cycle, the scheduler, watching, asking, timers, streams, the journal and its log, a session between two
 programs, and reliable delivery. It checks the code against the first one in 82,085 steps, and also against those of asking, timers,
 streams, the journal, its log, the session, reliable delivery, moving in a cluster, and two programs with one store.

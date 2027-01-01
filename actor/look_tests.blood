@@ -1,0 +1,130 @@
+namespace kvasir.actor
+
+/// Looks at actors that write down what they are told (`picture_tests.blood`).
+fn who(d: Diary) -> u8 { d.who }
+fn look_at(r: Rehearsal<Diaries, Diary, Line, u8>, id: Id) -> Look<u8> {
+    let sys = r.system()
+    for i in 0..sys.places() { if sys.look(i, r.now(), who) is .Some(l) { if l.id == id { return l } } }
+    stuck(false)
+    Look<u8> { id, parent: .None, kind: .None, condition: .Running, mail: 0, done: 0, refused: 0, restarts: 0, failures: 0 }
+}
+
+test "look: messages that wait, events and refusals" {
+    let r: Rehearsal<Diaries, Diary, Line, u8> = Rehearsal.open(Diaries {}, .{ max_actors: 4, mailbox: 3 })
+    let a: Ref<Line> = r.start(diary(7))
+    for i in 0..5u8 { assert r.me().tell(a, Line.Note(i)).is_ok() == (i < 3) }
+    let l = look_at(r, a.id())
+    assert l == Look<u8> { id: a.id(), parent: .Some(0), kind: .Some(7), condition: .Running, mail: 3, done: 0, refused: 2, restarts: 0, failures: 0 }
+    r.settle()
+    let m = look_at(r, a.id())
+    // `Started` is an event as well.
+    assert m.mail == 0 && m.done == 4 && m.refused == 2
+    r.close()
+}
+
+test "look: failures, restarts and the wait in between" {
+    let r: Rehearsal<Diaries, Diary, Line, u8> = Rehearsal.open(Diaries {}, .{ max_actors: 4 })
+    let a: Ref<Line> = r.start(diary(1))
+    let _ = r.me().tell(a, Line.Fail(10))
+    r.settle()
+    let l = look_at(r, a.id())
+    assert l.restarts == 1 && l.failures == 1 && l.condition == Condition.Running
+    let _ = r.me().tell(a, Line.Fail(20))
+    r.settle()
+    let m = look_at(r, a.id())
+    assert m.restarts == 1 && m.failures == 2 && m.condition == Condition.Waiting { due: 5_000_000 }
+    r.advance(std.time.millis(5))
+    let n = look_at(r, a.id())
+    assert n.restarts == 2 && n.failures == 2 && n.condition == Condition.Running
+    assert r.system().restarts() == 2
+    // Nothing has gone wrong for ten seconds.
+    r.advance(std.time.seconds(10))
+    assert look_at(r, a.id()).failures == 0 && look_at(r, a.id()).restarts == 2
+    r.close()
+}
+
+test "look: a new actor in the same place begins at zero" {
+    let r: Rehearsal<Diaries, Diary, Line, u8> = Rehearsal.open(Diaries {}, .{ max_actors: 2, mailbox: 1 })
+    let a: Ref<Line> = r.start(diary(1))
+    let _ = r.me().tell(a, Line.Fail(10))
+    let _ = r.me().tell(a, Line.Fail(11))
+    r.settle()
+    assert look_at(r, a.id()).refused == 1 && look_at(r, a.id()).restarts == 1
+    let _ = r.me().tell(a, Line.Halt)
+    r.settle()
+    assert r.system().look(1, r.now(), who) is .None
+    let b: Ref<Line> = r.start(diary(2))
+    assert look_at(r, b.id()) == Look<u8> { id: b.id(), parent: .Some(0), kind: .Some(2), condition: .Running, mail: 0, done: 0, refused: 0, restarts: 0, failures: 0 }
+    r.close()
+}
+
+test "look: parents, and an actor that waits for the end of its child" {
+    let r: Rehearsal<Diaries, Diary, Line, u8> = Rehearsal.open(Diaries {}, .{ max_actors: 4 })
+    let a: Ref<Line> = r.start(diary(1))
+    let _ = r.me().tell(a, Line.Hire { who: 2, then: [] })
+    let _ = r.me().tell(a, Line.Halt)
+    while r.turn(a.id()) {}
+    let sys = r.system()
+    assert look_at(r, a.id()).condition == Condition.Stopping
+    let child = 0u64
+    for i in 0..sys.places() { if sys.look(i, r.now(), who) is .Some(l) { if l.parent == .Some(a.id().slot.to_u64()) { child += 1; assert l.kind == .Some(2) } } }
+    assert child == 1
+    assert sys.look(99, 0, who) is .None
+    r.close()
+}
+
+/// The same steps with and without looks in between lead to the same picture.
+test "look: does not change the course" {
+    verify.property(.{ name: "quiet", trials: 200 }) { mut t =>
+        let a: Rehearsal<Diaries, Diary, Line, u8> = Rehearsal.open(Diaries {}, .{ max_actors: 5, mailbox: 3 })
+        let b: Rehearsal<Diaries, Diary, Line, u8> = Rehearsal.open(Diaries {}, .{ max_actors: 5, mailbox: 3 })
+        let x: Ref<Line> = a.start(diary(1))
+        let y: Ref<Line> = b.start(diary(1))
+        for _ in 0..t.pick(25) {
+            let what: Line = match t.pick(6) { 0 => .Note(1), 1 => .Hire { who: 3, then: [.Note(4), .Fail(20)] }, 2 => .Fail(10), 3 => .Fail(21), 4 => .Ticks { key: 9, ms: 3 }, _ => .Dismiss }
+            assert a.me().tell(x, what.clone()).is_ok() == b.me().tell(y, what).is_ok()
+            for i in 0..5u64 { let _ = b.system().look(i, b.now(), who) }
+            let _ = b.system().workers()
+            if t.pick(2) == 0 { let n = t.pick(4); assert a.settle_within(n) == b.settle_within(n) }
+            if t.pick(4) == 0 { let _ = a.tick(); let _ = b.tick() }
+            assert a.picture() == b.picture()
+        }
+        a.close()
+        b.close()
+        true
+    }
+}
+
+/// Random courses, counted once more from outside. A turn is one event here, or an actor's end.
+test "look: the same as plain counts" {
+    verify.property(.{ name: "counts", trials: 300 }) { mut t =>
+        let r: Rehearsal<Diaries, Diary, Line, u8> = Rehearsal.open(Diaries {}, .{ max_actors: 5, mailbox: 3, budget: 1 })
+        let all: Vec<Ref<Line>> = [r.start(diary(1)), r.start(diary(2)), r.start(diary(3))]
+        let turns = [0u32, 0, 0]
+        let refused = [0u32, 0, 0]
+        let over = [false, false, false]
+        let ok = true
+        for _ in 0..t.pick(60) {
+            let i = t.pick(3)
+            if t.pick(2) == 0 {
+                let what: Line = match t.pick(8) { 0 => .Halt, 1 => .Fail(10), 2 => .Fail(21), _ => .Note(1) }
+                if r.me().tell(all[i], what) is .Err(.Full { .. }) { refused[i] += 1 }
+            } else {
+                let next = if r.picture().of(all[i].id()) is .Some(seat) { seat.upcoming() } else { "nothing" }
+                let ran = r.turn(all[i].id()) && next != "nothing" && next != "its end"
+                // A restart that has to wait ends the turn before the new state is told anything.
+                let waits = if r.picture().of(all[i].id()) is .Some(seat) { next == "its restart" && seat.upcoming() == "Started" } else { false }
+                if ran && !waits { turns[i] += 1 }
+            }
+            if t.pick(6) == 0 { let _ = r.tick() }
+            for k in 0..3u64 {
+                let seen = false
+                for p in 0..5u64 { if r.system().look(p, r.now(), who) is .Some(l) { if l.id == all[k].id() { seen = true; ok = ok && l.done == turns[k] && l.refused == refused[k] } } }
+                ok = ok && !(seen && over[k])
+                over[k] = !seen
+            }
+        }
+        r.close()
+        ok
+    }
+}

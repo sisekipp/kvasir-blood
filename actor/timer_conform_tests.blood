@@ -11,9 +11,9 @@ fn bedroom() -> Bedroom { Bedroom { sys: Mutex.new(office_system()), nap: Mutex.
 @derive(Copy, Eq) enum Nudged { Nothing, Start, Rang(u8), Mail }
 fn nap_turn(sys: System<u64, u64, u64>, ends: bool) -> Nudged {
     let slots = sys.slots.view_linear()
-    slots[1].with { mut s => s.scheduled = true; if ends { slot_stop(mut s, false) } }
+    slots[1].slot.with { mut s => s.scheduled = true; if ends { slot_stop(mut s, false) } }
     let heard: Mutex<Nudged> = Mutex.new(Nudged.Nothing)
-    take_turn(sys, 0, 1,
+    take_turn(sys, 0, 1, 1,
         { (mut _a: u64, move e: Event<u64, u64>, _c: Context<u64, u64, u64>) -> Result<Next, u64> =>
             let w: Nudged = match e { .Started => .Start, .Timer { key } => .Rang(key.to_u8()), .Message(_) => .Mail, _ => .Nothing }
             heard.with { mut h => h = w }
@@ -22,7 +22,7 @@ fn nap_turn(sys: System<u64, u64, u64>, ends: bool) -> Nudged {
         { (move a: u64) -> u64 => a },
         { (move _a: u64, _x: Exit<u64>) -> Result<(), u64> => .Ok(()) },
         { move _m: u64 => () }, { () -> u64 => 1 })
-    slots[1].with { mut s => s.scheduled = false }
+    slots[1].slot.with { mut s => s.scheduled = false }
     heard.into_inner()
 }
 /// Enters a deadline. Throws out what is there more than twice, as `drop_late_alarms` does later.
@@ -36,7 +36,7 @@ fn nap_alarm(sys: System<u64, u64, u64>, due: u8) {
 fn nap_set(sys: System<u64, u64, u64>, mut n: Nap, k: u8, after: u8, every: u8) -> bool {
     let slots = sys.slots.view_linear()
     let due = n.time + after
-    let r = slots[1].with { mut s => slot_set(mut s, k.to_u64(), due.to_u64(), every.to_u64(), 4) }
+    let r = slots[1].slot.with { mut s => slot_set(mut s, k.to_u64(), due.to_u64(), every.to_u64(), 4) }
     let .Ok(arm) = r else { return false }
     n = with_bell_of(Nap { acts: n.acts - 1, arm: if arm { due } else { 0 }, ..n }, k, Chime { from: due })
     true
@@ -48,14 +48,14 @@ fn nap_step(sys: System<u64, u64, u64>, mut n: Nap, a: Nudge) -> bool {
         .Repeat => { return nap_set(sys, mut n, 1, 1, 1) }
         .Cancel(k) => {
             n = with_bell_of(Nap { acts: n.acts - 1, ..n }, k, Chime {})
-            return slots[1].with { mut s => slot_unset(mut s, k.to_u64()) }
+            return slots[1].slot.with { mut s => slot_unset(mut s, k.to_u64()) }
         }
         .Arm => { nap_alarm(sys, n.arm); n.arm = 0 }
         .Ring(due) => {
             if !remove_alarm(sys, due.to_u64()) { return false }
             // `ring_actor` without the last step, which is `Rearm`.
             let before = nap_look(sys, n)
-            let r = slots[1].with { mut s => slot_ring(mut s, ASKER.gen, due.to_u64(), n.time.to_u64(), false) }
+            let r = slots[1].slot.with { mut s => slot_ring(mut s, ASKER.gen, due.to_u64(), n.time.to_u64(), false) }
             if r is .Limit { next, .. } { if next != NEVER { n.rearm = next.to_u8() } }
             let after = nap_look(sys, n)
             for k: u8 in 0..2 {
@@ -65,10 +65,10 @@ fn nap_step(sys: System<u64, u64, u64>, mut n: Nap, a: Nudge) -> bool {
         }
         .Rearm => { nap_alarm(sys, n.rearm); n.rearm = 0 }
         .Purge(due) => {
-            if slots[1].with({ mut s => s.gen == ASKER.gen && slot_waits(s, due.to_u64()) }) { return false }
+            if slots[1].slot.with({ mut s => s.gen == ASKER.gen && slot_waits(s, due.to_u64()) }) { return false }
             return remove_alarm(sys, due.to_u64())
         }
-        .Send => { slots[1].with { mut s => mail_push(mut s.mail, 5u64) }; n.sent += 1 }
+        .Send => { slots[1].slot.with { mut s => mail_push(mut s.mail, 5u64) }; n.sent += 1 }
         .Tell => {
             let old = nap_look(sys, n)
             match nap_turn(sys, false) {
@@ -100,7 +100,7 @@ fn nap_look(sys: System<u64, u64, u64>, known: Nap) -> Nap {
     let n = Nap { b0: Chime { last: known.b0.last, told: known.b0.told, from: known.b0.from }, b1: Chime { last: known.b1.last, told: known.b1.told, from: known.b1.from },
         first: 0, yields: false, mail: 0, armed: 0, bells: 0, ..known }
     let slots = sys.slots.view_linear()
-    slots[1].with { mut s => if s.gen == ASKER.gen && s.phase == Phase.Running {
+    slots[1].slot.with { mut s => if s.gen == ASKER.gen && s.phase == Phase.Running {
         n.mail = s.mail.len.to_u8()
         if has_asks(s) { with_asks(mut s) { mut k =>
             for key: u8 in 0..2 { if k.timers.set.lookup(key.to_u64()) is .Some(t) {

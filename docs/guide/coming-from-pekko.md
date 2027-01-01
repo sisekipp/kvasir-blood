@@ -34,6 +34,7 @@ is a different one, because Blood is a different language: there is no inheritan
 | [Artery](https://pekko.apache.org/docs/pekko/current/remoting-artery.html) | [`kvasir.remote`](../../remote/README.md) |
 | [Reliable delivery](https://pekko.apache.org/docs/pekko/current/typed/reliable-delivery.html) | [`kvasir.delivery`](../../delivery/README.md) |
 | [Cluster sharding](https://pekko.apache.org/docs/pekko/current/typed/cluster-sharding.html), `EntityRef` | [`kvasir.cluster`](../../cluster/README.md), `Someone` |
+| [micrometer-pekko](https://github.com/pjfanning/micrometer-pekko) and others | [`kvasir.insight`](../../insight/README.md), without an agent |
 | Cluster singleton | [`Settings.always`](../../cluster/README.md#always-there) |
 
 ## What is different

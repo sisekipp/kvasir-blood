@@ -173,7 +173,7 @@ test "timers: an actor that is stopping gets none" {
         assert c.set_timer(1, std.time.millis(1)).is_ok()
         c.shutdown()
         let slots = sys.slots.view_linear()
-        slots[0].with { mut s => slot_stop(mut s, false) }
+        slots[0].slot.with { mut s => slot_stop(mut s, false) }
         assert c.set_timer(2, std.time.millis(1)) is .Err(.Stopping)
         assert c.set_ticks(1, std.time.millis(1)) is .Err(.Stopping)
     }
@@ -230,7 +230,7 @@ test "timers: setting one a million times leaves nothing behind" {
         for _ in 0..1_000_000 { let _ = c.set_timer(1, std.time.seconds(60)) }
     }
     assert sys.ready.alarms.with({ mut h => h.len() }) <= 2
-    assert slots[0].with({ mut s => with_asks(mut s) { mut k => k.limits.len() } }) <= 40
+    assert slots[0].slot.with({ mut s => with_asks(mut s) { mut k => k.limits.len() } }) <= 40
     scrap(move sys)
 }
 

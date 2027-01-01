@@ -1,0 +1,217 @@
+namespace kvasir.insight
+
+/// Looks at the actors of a system from outside, and remembers enough to see what changes. It has no thread and no
+/// clock of its own: `observe` runs it, and a test calls it by hand.
+///
+/// `K` is what the application calls the kinds of its actors, usually an enum with few values.
+pub struct Watch<K> {
+    priv rules: Rules,
+    /// Kinds with rules of their own.
+    priv own: Vec<(K, Rules)>,
+    priv limits: Limits,
+    /// What is known about the actor in each place.
+    priv memos: Vec<Memo<K>>,
+    /// All kinds so far, and how many glances have found one of them with a worker. The first one is `None`.
+    priv kinds: Vec<Option<K>>,
+    priv found: Vec<u64>,
+    /// How many times a glance has looked at a worker since the last look.
+    priv glances: u64,
+    priv holds: Vec<Hold>,
+    priv open: Vec<Open<K>>,
+    /// Places of actors that were running at every look so far. Each glance tries to catch some of them between two
+    /// turns, or the busiest actors would stay without a kind.
+    priv strangers: Vec<u64>,
+    priv last: Option<u64>,
+}
+
+@derive(Copy) priv struct Memo<K> {
+    id: Option<kvasir.actor.Id> = .None,
+    /// Where its kind stands in `kinds`.
+    kind: u32 = 0,
+    done: u32 = 0,
+    refused: u32 = 0,
+    restarts: u64 = 0,
+    parent: Option<u64> = .None,
+    /// Whether messages waited at the last look.
+    waited: bool = false,
+    /// Since when messages wait and nothing is done.
+    still: u64 = 0,
+}
+/// The turn that a worker was in at the last glance, and when it was seen first.
+@derive(Copy) priv struct Hold { turn: u64 = 0, since: u64 = 0 }
+/// `fresh` says that there was a reason for it since the last look.
+@derive(Copy) priv struct Open<K> { finding: Finding<K>, place: u64, fresh: bool }
+
+/// More kinds than this are not told apart, so that a report stays short.
+priv const KINDS: u64 = 64
+/// So many strangers are looked for at the same time.
+priv const STRANGERS: u64 = 16
+
+/// How much a report names one by one.
+@derive(Copy, Eq, Show)
+pub struct Limits {
+    /// The actors in `Report.longest`.
+    pub longest: u64 = 5,
+    /// The findings that can be open at the same time. `Report.more` counts the others.
+    pub findings: u64 = 100,
+}
+
+pub fn Watch.new<K: std.Copy + std.Eq + std.Storable + std.Clone>(rules: Rules = Rules {}, limits: Limits = Limits {}) -> Watch<K> {
+    Watch<K> { rules, own: [], limits, memos: [], kinds: [.None], found: [0], glances: 0, holds: [], open: [], strangers: [], last: .None }
+}
+
+/// Gives a kind rules of its own, for example if its actors wait for a slow machine on purpose.
+pub fn Watch.rules_for<K: std.Copy + std.Eq + std.Storable + std.Clone>(mut w: Watch<K>, kind: K, rules: Rules) {
+    for i in 0..w.own.len() { if w.own[i].0 == kind { w.own[i] = (kind, rules); return } }
+    w.own.push((kind, rules))
+}
+priv fn rules_of<K: std.Copy + std.Eq + std.Storable + std.Clone>(w: Watch<K>, at: u32) -> Rules {
+    if w.own.len() > 0 && w.kinds[at.to_u64()] is .Some(k) { for r in w.own { if r.0 == k { return r.1 } } }
+    w.rules
+}
+priv fn kind_at<K: std.Copy + std.Eq + std.Storable + std.Clone>(mut w: Watch<K>, k: K) -> u32 {
+    for i in 1..w.kinds.len() { if w.kinds[i] is .Some(x) { if x == k { return i.to_u32() } } }
+    if w.kinds.len() > KINDS { return 0 }
+    w.kinds.push(.Some(k))
+    w.found.push(0)
+    (w.kinds.len() - 1).to_u32()
+}
+
+priv fn again<K: std.Clone>(k: Option<K>) -> Option<K> { match k { .Some(x) => .Some(x.clone()), .None => .None } }
+/// The kind that stands there in `kinds`.
+priv fn kind_no<K: std.Clone>(w: Watch<K>, n: u64) -> Option<K> { again(w.kinds[n]) }
+
+priv fn since(now: u64, then: u64) -> std.time.Duration { std.time.Duration { ns: std.num.min<u64>(now.saturating_sub(then), std.i64.MAX.to_u64()).to_i64() } }
+
+/// Sees what the workers are running right now. This takes less than a microsecond for each of them. Call it often:
+/// it finds the actors that are stuck, and shows where the time goes.
+///
+/// `now` is the time of `std.sys.Clock`, and the same goes for `look`.
+pub fn Watch.glance<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable, K: std.Copy + std.Eq + std.Storable + std.Clone>(
+    mut w: Watch<K>, sys: kvasir.actor.System<A, M, F>, now: u64, kind: (A) -> K,
+) -> Vec<News<K>> {
+    let news: Vec<News<K>> = []
+    let left: Vec<u64> = []
+    for place in w.strangers.clone() {
+        let .Some(l) = sys.look(place, now, kind) else { continue }
+        if w.memos[place].id != .Some(l.id) { continue }
+        if l.kind is .Some(k) { let n = kind_at(mut w, k); w.memos[place].kind = n } else { left.push(place) }
+    }
+    w.strangers = left
+    let all = sys.workers()
+    while w.holds.len() < all.len() { w.holds.push(Hold {}) }
+    w.glances += all.len()
+    for i in 0..all.len() {
+        let .Some(b) = all[i] else { w.holds[i] = Hold {}; continue }
+        let known = b.place < w.memos.len() && w.memos[b.place].id == .Some(b.id)
+        let known_as: u32 = if known { w.memos[b.place].kind } else { 0 }
+        w.found[known_as.to_u64()] += 1
+        if w.holds[i].turn != b.turn { w.holds[i] = Hold { turn: b.turn, since: now }; continue }
+        let lasts = since(now, w.holds[i].since)
+        if lasts.ns >= rules_of(w, known_as).slow.ns {
+            let parent: Option<u64> = if known { w.memos[b.place].parent } else if sys.look(b.place, now, kind) is .Some(l) { l.parent } else { .None }
+            raise(mut w, b.id, b.place, known_as, parent, .Slow { lasts }, now, mut news)
+        }
+    }
+    news
+}
+
+/// Looks at all actors. This takes about 0.1 µs for each place of the system, so a few times per minute are enough.
+///
+/// `kind` runs while the actor is held up. It should do no more than look at a field.
+pub fn Watch.look<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable, F: std.Portable + std.Storable, K: std.Copy + std.Eq + std.Storable + std.Clone>(
+    mut w: Watch<K>, sys: kvasir.actor.System<A, M, F>, now: u64, kind: (A) -> K,
+) -> Report<K> {
+    let news: Vec<News<K>> = []
+    let lines: Vec<Line<K>> = []
+    for i in 0..w.kinds.len() { lines.push(Line<K> { kind: kind_no(w, i) }) }
+    let longest: Vec<kvasir.actor.Look<K>> = []
+    let more: Vec<u64> = [0, 0, 0, 0]
+    let limit: u64 = sys.config().mailbox
+    let span = if w.last is .Some(t) { since(now, t) } else { std.time.Duration { ns: 0 } }
+    w.strangers = []
+    while w.memos.len() < sys.places() { w.memos.push(Memo<K> {}) }
+    for place in 0..sys.places() {
+        let .Some(l) = sys.look(place, now, kind) else { if w.memos[place].id is .Some(_) { w.memos[place] = Memo<K> {} }; continue }
+        let old = w.memos[place]
+        let same = old.id == .Some(l.id)
+        let at: u32 = if l.kind is .Some(k) { kind_at(mut w, k) } else if same { old.kind } else { 0 }
+        while lines.len() < w.kinds.len() { let n = lines.len(); lines.push(Line<K> { kind: kind_no(w, n) }) }
+        // One that is new has done everything since the last look.
+        let done = if same { l.done.wrapping_sub(old.done) } else { l.done }.to_u64()
+        let refused = if same { l.refused.wrapping_sub(old.refused) } else { l.refused }.to_u64()
+        let n = at.to_u64()
+        if n == 0 && l.kind is .None && w.strangers.len() < STRANGERS { w.strangers.push(place) }
+        lines[n].actors += 1
+        lines[n].mail += l.mail
+        lines[n].longest = std.num.max(lines[n].longest, l.mail)
+        lines[n].done += done
+        lines[n].refused += refused
+        lines[n].restarts += if same { l.restarts - old.restarts } else { l.restarts }
+        // Its pace says something only if there was work all the time.
+        let still = if same && old.waited && l.mail > 0 && done == 0 { old.still } else { now }
+        w.memos[place] = Memo<K> { id: .Some(l.id), kind: at, done: l.done, refused: l.refused, restarts: l.restarts, parent: l.parent, waited: l.mail > 0, still }
+        if l.mail > 0 { place_in(mut longest, kvasir.actor.Look<K> { kind: kind_no(w, n), ..l.clone() }, w.limits.longest) }
+        let rules = rules_of(w, at)
+        let full: u64 = rules.full
+        let failing: u64 = rules.failing
+        if refused > 0 || l.mail.saturating_mul(100) >= limit.saturating_mul(full) { note(mut w, l.id, place, at, l.parent, .Full { mail: l.mail, limit, refused }, now, mut news, mut more) }
+        if l.mail > 0 && old.waited && same {
+            if done == 0 {
+                // Who was behind and has done nothing since cannot have caught up.
+                if since(now, still).ns >= rules.behind.ns || is_open(w, l.id, 1) { note(mut w, l.id, place, at, l.parent, .Behind { mail: l.mail, wait: .None }, now, mut news, mut more) }
+            } else {
+                let wait = l.mail.to_f64() * span.ns.to_f64() / done.to_f64()
+                if wait >= rules.behind.ns.to_f64() { note(mut w, l.id, place, at, l.parent, .Behind { mail: l.mail, wait: .Some(std.time.Duration { ns: std.num.min(wait, 9e18).to_i64() }) }, now, mut news, mut more) }
+            }
+        }
+        if l.failures >= failing {
+            let again: Option<std.time.Duration> = if l.condition is .Waiting { due } { .Some(since(due, now)) } else { .None }
+            note(mut w, l.id, place, at, l.parent, .Failing { failures: l.failures, again }, now, mut news, mut more)
+        }
+    }
+    // What had no reason since the last look is over, and so is everything about those who have ended.
+    let left: Vec<Open<K>> = []
+    for o in w.open {
+        let lives = w.memos[o.place].id == .Some(o.finding.id)
+        // The kind may have become known in the meantime.
+        let f = if lives && o.finding.kind is .None { Finding<K> { kind: kind_no(w, w.memos[o.place].kind.to_u64()), ..o.finding.clone() } } else { o.finding.clone() }
+        if lives && o.fresh { left.push(Open<K> { finding: f, place: o.place, fresh: false }) } else { news.push(.Ends { finding: f, lasted: since(now, f.since) }) }
+    }
+    w.open = left
+    for i in 0..lines.len() { if w.glances > 0 { lines[i].share = w.found[i] * 1000 / w.glances }; w.found[i] = 0 }
+    w.glances = 0
+    w.last = .Some(now)
+    let open: Vec<Finding<K>> = []
+    for o in w.open { open.push(o.finding.clone()) }
+    Report<K> { at: now, span, lines, longest, news, open, more, discarded: sys.discarded(), restarts: sys.restarts() }
+}
+
+priv fn is_open<K>(w: Watch<K>, id: kvasir.actor.Id, sort: u64) -> bool { for o in w.open { if o.finding.id == id && o.finding.trouble.sort() == sort { return true } }; false }
+
+/// Raises a finding, and counts it if there is no room for it.
+priv fn note<K: std.Copy + std.Eq + std.Storable + std.Clone>(mut w: Watch<K>, id: kvasir.actor.Id, place: u64, kind: u32, parent: Option<u64>, t: Trouble, now: u64, mut news: Vec<News<K>>, mut more: Vec<u64>) {
+    if !raise(mut w, id, place, kind, parent, t, now, mut news) { more[t.sort()] += 1 }
+}
+
+/// There is a reason for this finding. False if there is no room for it.
+priv fn raise<K: std.Copy + std.Eq + std.Storable + std.Clone>(mut w: Watch<K>, id: kvasir.actor.Id, place: u64, kind: u32, parent: Option<u64>, t: Trouble, now: u64, mut news: Vec<News<K>>) -> bool {
+    for i in 0..w.open.len() {
+        if w.open[i].finding.id == id && w.open[i].finding.trouble.sort() == t.sort() { w.open[i].finding.trouble = t; w.open[i].fresh = true; return true }
+    }
+    if w.open.len() >= w.limits.findings { return false }
+    let above: Option<K> = if parent is .Some(p) { if p < w.memos.len() { kind_no(w, w.memos[p].kind.to_u64()) } else { .None } } else { .None }
+    let f = Finding<K> { id, kind: kind_no(w, kind.to_u64()), parent: above, trouble: t, since: now }
+    w.open.push(Open<K> { finding: f.clone(), place, fresh: true })
+    news.push(.Begins(f))
+    true
+}
+
+/// Keeps the `most` longest mailboxes, the longest first. Of two equal ones the earlier place wins.
+priv fn place_in<K: std.Copy>(mut all: Vec<kvasir.actor.Look<K>>, l: kvasir.actor.Look<K>, most: u64) {
+    if all.len() >= most && (most == 0 || all[most - 1].mail >= l.mail) { return }
+    all.push(l)
+    let i = all.len() - 1
+    while i > 0 && all[i - 1].mail < l.mail { all.swap(i - 1, i); i -= 1 }
+    if all.len() > most { let _ = try all.pop() }
+}

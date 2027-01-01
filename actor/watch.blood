@@ -93,13 +93,13 @@ pub fn Context.watch<A: ?Discard + std.Portable + std.Storable, M: ?Discard + st
     let v = sys.slots.view_linear()
     let mine = c.me.slot.to_u64()
     // First expect the news, then ask for it, so that it cannot arrive too early.
-    if !v[mine].with({ mut s => slot_expect(mut s, id) }) { return }
-    let there = if id.slot.to_u64() < sys.config.max_actors { v[id.slot.to_u64()].with { mut s => slot_enlist(mut s, id, c.me) } } else { Listed.Ended }
+    if !v[mine].slot.with({ mut s => slot_expect(mut s, id) }) { return }
+    let there = if id.slot.to_u64() < sys.config.max_actors { v[id.slot.to_u64()].slot.with { mut s => slot_enlist(mut s, id, c.me) } } else { Listed.Ended }
     match there {
         .Yes => {}
         // This actor is running, so it does not have to be put into a queue.
-        .Ended => { let _ = v[mine].with { mut s => slot_hear(mut s, c.me, id) } }
-        .OwnChild => { let _ = v[mine].with { mut s => slot_ignore(mut s, id) } }
+        .Ended => { let _ = v[mine].slot.with { mut s => slot_hear(mut s, c.me, id) } }
+        .OwnChild => { let _ = v[mine].slot.with { mut s => slot_ignore(mut s, id) } }
     }
 }
 
@@ -108,7 +108,7 @@ pub fn Context.unwatch<A: ?Discard + std.Portable + std.Storable, M: ?Discard + 
     c: Context<A, M, F>, id: Id,
 ) {
     let v = c.sys.slots.view_linear()
-    if v[c.me.slot.to_u64()].with({ mut s => slot_ignore(mut s, id) }) { delist(c.sys, [id], c.me) }
+    if v[c.me.slot.to_u64()].slot.with({ mut s => slot_ignore(mut s, id) }) { delist(c.sys, [id], c.me) }
 }
 
 /// Takes `watcher` off the lists of the actors it was watching.
@@ -116,7 +116,7 @@ priv fn delist<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Port
     sys: System<A, M, F>, ids: [Id], watcher: Id,
 ) {
     let v = sys.slots.view_linear()
-    for id in ids { if id.slot.to_u64() < sys.config.max_actors { v[id.slot.to_u64()].with { mut s => slot_delist(mut s, id, watcher) } } }
+    for id in ids { if id.slot.to_u64() < sys.config.max_actors { v[id.slot.to_u64()].slot.with { mut s => slot_delist(mut s, id, watcher) } } }
 }
 
 /// Tells `watchers` that `id` has ended.
@@ -125,6 +125,6 @@ priv fn spread<A: ?Discard + std.Portable + std.Storable, M: ?Discard + std.Port
 ) {
     let v = sys.slots.view_linear()
     for w in watchers {
-        if v[w.slot.to_u64()].with({ mut s => slot_hear(mut s, w, id) }) { push_actor(sys.ready, at, w.slot) }
+        if v[w.slot.to_u64()].slot.with({ mut s => slot_hear(mut s, w, id) }) { push_actor(sys.ready, at, w.slot) }
     }
 }

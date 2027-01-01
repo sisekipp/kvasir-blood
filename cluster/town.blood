@@ -53,6 +53,22 @@ pub enum Trouble {
 pub struct Part<M> { priv one: One<M> }
 enum One<M> { Hall(Box<Hall<M>>), Gate(Box<Gate<M>>), Place(Box<Place<M>>), Link(Box<Cord<M>>), Gone }
 
+/// What a `Part` does. For `kvasir.insight`, or a log.
+@derive(Copy, Eq, Hash, Show)
+pub enum Role {
+    /// Knows the members, and who owns which part of the names. There is one in each program.
+    Hall,
+    /// Keeps the links to the other programs.
+    Gate,
+    /// Has a part of the names and starts their actors.
+    Place,
+    /// One of the actors of a connection to another program.
+    Link,
+    /// Is ending.
+    Gone,
+}
+pub fn Part.role<M>(p: Part<M>) -> Role { match p.one { .Hall(_) => .Hall, .Gate(_) => .Gate, .Place(_) => .Place, .Link(_) => .Link, .Gone => .Gone } }
+
 // Written by hand, because this is too much for `@derive`.
 impl<M: std.Eq> std.Eq for Part<M> {
     fn eq(a: Self, b: Self) -> bool {

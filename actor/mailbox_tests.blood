@@ -39,7 +39,7 @@ test "mailbox: the same as a plain list" (seed: u64) {
 fn send_and_take(sys: System<u64, u64, u64>, r: Ref<u64>, k: u64) -> bool {
     let ok = sys.tell(r, k).is_ok()
     let slots = sys.slots.view_linear()
-    let got = slots[0].with { mut s => mail_pop(mut s.mail) }
+    let got = slots[0].slot.with { mut s => mail_pop(mut s.mail) }
     ok && got is .Some(x) && x == k
 }
 impl Protocol<u64> for u64 { fn wrap(move p: Self) -> u64 { p } }
@@ -49,7 +49,7 @@ test "mailbox: a send does not allocate while there is room" {
     let r: Ref<u64> = sys.root()
     let _ = sys.tell(r, 0u64)
     let slots = sys.slots.view_linear()
-    let _ = slots[0].with { mut s => mail_pop(mut s.mail) }
+    let _ = slots[0].slot.with { mut s => mail_pop(mut s.mail) }
     for k in 0u64..20 { assert send_and_take(sys, r, k) }
     scrap(move sys)
 }
@@ -57,7 +57,7 @@ test "mailbox: a send does not allocate while there is room" {
 /// Takes a system apart that may still have actors. Only for tests, and only without `linear` data.
 fn scrap<A: std.Portable + std.Storable, M: std.Portable + std.Storable, F: std.Portable + std.Storable>(move sys: System<A, M, F>) {
     let System { slots, callers, free, rank, ready, result, .. } = move sys
-    slots.drain_with() { move m => { let Slot { mail, .. } = move m.into_inner(); let _ = mail_drain(move mail) { move _x => () } } }
+    slots.drain_with() { move m => { let Slot { mail, .. } = nook_close(move m); let _ = mail_drain(move mail) { move _x => () } } }
     let Callers { waiting, .. } = move callers.into_inner()
     waiting.drain_with() { move c => stuck(move c) }
     let _ = free.into_inner()
@@ -69,7 +69,7 @@ fn scrap<A: std.Portable + std.Storable, M: std.Portable + std.Storable, F: std.
 /// One whole turn, with supervision: the message is taken, handled, and the actor rests again.
 @budget(max_heap_allocs: 0)
 fn whole_turn(sys: System<u64, u64, u64>) {
-    take_turn(sys, 0, 0,
+    take_turn(sys, 0, 1, 0,
         { (mut a: u64, move e: Event<u64, u64>, _c: Context<u64, u64, u64>) -> Result<Next, u64> => if e is .Message(k) { a += k }; .Ok(.Continue) },
         { (_a: u64, _f: u64, _p: Past) -> Directive => .Restart { after: std.time.millis(1) } },
         { (move a: u64) -> u64 => a },
@@ -88,6 +88,6 @@ test "mailbox: a message that does not fail allocates nothing, also with supervi
         all += k
         whole_turn(sys)
     }
-    assert slots[0].with({ mut s => s.state is .Some(a) && a == all && s.trouble is .None })
+    assert slots[0].slot.with({ mut s => s.state is .Some(a) && a == all && s.trouble is .None })
     scrap(move sys)
 }

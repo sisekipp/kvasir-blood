@@ -1,0 +1,119 @@
+/// A shop in which everything goes wrong, and somebody who notices.
+///
+///     blood run kvasir.examples.insight.main
+///     curl localhost:9095
+///     curl localhost:9095/metrics
+namespace kvasir.examples.insight
+
+@derive(Copy, Eq, Show) enum Kind { Shop, Orders, Mailer, Printer }
+enum State {
+    /// Sends work to the three others, each of which has its own trouble.
+    Shop { orders: Option<kvasir.actor.Ref<Msg>>, mailer: Option<kvasir.actor.Ref<Msg>>, printer: Option<kvasir.actor.Ref<Msg>> },
+    /// Needs longer for an order than it takes until the next one comes.
+    Orders,
+    /// Its mail server does not answer.
+    Mailer,
+    /// Waits for a slow machine, and keeps its worker all the time.
+    Printer,
+}
+@derive(Copy) enum Msg { Order, Mail, Print }
+impl kvasir.actor.Protocol<Msg> for Msg { fn wrap(move m: Self) -> Msg { m } }
+
+fn kind_of(s: State) -> Kind { match s { .Shop { .. } => .Shop, .Orders => .Orders, .Mailer => .Mailer, .Printer => .Printer } }
+
+fn hire(c: kvasir.actor.Context<State, Msg, str>, move s: State) -> Option<kvasir.actor.Ref<Msg>> {
+    let r: Result<kvasir.actor.Ref<Msg>, kvasir.actor.SpawnRefused<State>> = c.spawn(move s)
+    r.ok()
+}
+fn send(c: kvasir.actor.Context<State, Msg, str>, to: Option<kvasir.actor.Ref<Msg>>, m: Msg) { if to is .Some(r) { let _ = c.tell(r, m) } }
+
+fn handle(mut s: State, e: kvasir.actor.Event<Msg, str>, c: kvasir.actor.Context<State, Msg, str>) -> Result<kvasir.actor.Next, str> needs { std.sys.Clock } {
+    match e {
+        .Started => if s is .Shop { .. } {
+            s = .Shop { orders: hire(c, .Orders), mailer: hire(c, .Mailer), printer: hire(c, .Printer) }
+            for x in [(1u64, 5i64), (2, 100), (3, 2000)] { let _ = c.set_ticks(x.0, std.time.millis(x.1)) }
+        }
+        .Timer { key } => if s is .Shop { orders, mailer, printer } { if key == 1 { send(c, orders, .Order) } else if key == 2 { send(c, mailer, .Mail) } else { send(c, printer, .Print) } }
+        .Message(.Order) => std.sys.Clock.sleep(std.time.millis(8))
+        .Message(.Mail) => { return .Err("no mail server") }
+        .Message(.Print) => std.sys.Clock.sleep(std.time.millis(1500))
+        _ => {}
+    }
+    .Ok(.Continue)
+}
+
+/// What the web server shows. The observer writes it after each look.
+struct Pages { report: str, metrics: str }
+
+/// Runs the shop, and watches it from a thread beside it. `tell` gets each line for the log.
+fn open_shop(pages: std.sync.Mutex<Pages>, tell: (str) -> (), lasts: Option<std.time.Duration>) needs { std.tasks.Tasks, std.sys.Clock } {
+    let backoff = kvasir.actor.Backoff.new(std.time.millis(100), std.time.seconds(5), 1_000_000)
+    let _ = kvasir.actor.run_supervised<State, Msg, str>(State.Shop { orders: .None, mailer: .None, printer: .None }, .{ workers: 3, max_actors: 8, mailbox: 200, budget: 4 },
+        { (mut s: State, move e: kvasir.actor.Event<Msg, str>, c: kvasir.actor.Context<State, Msg, str>) -> Result<kvasir.actor.Next, str> => handle(mut s, e, c) },
+        { (_s: State, _why: str, past: kvasir.actor.Past) -> kvasir.actor.Directive => backoff.next(past) },
+        { (move s: State) -> State => move s },
+        { (move _s: State, _why: kvasir.actor.Exit<str>) -> Result<(), str> => .Ok(()) },
+        { move _m: Msg => () },
+        { sys: kvasir.actor.System<State, Msg, str> => watch(sys, pages, tell, lasts) })
+}
+
+fn watch(sys: kvasir.actor.System<State, Msg, str>, pages: std.sync.Mutex<Pages>, tell: (str) -> (), lasts: Option<std.time.Duration>) needs { std.sys.Clock } {
+    let registry = metrics.Registry.new()
+    match move try kvasir.insight.metrics.Numbers.new(registry) {
+        .Ok(numbers) => {
+            let end = if lasts is .Some(d) { std.sys.Clock.now() + d.ns.to_u64() } else { std.u64.MAX }
+            // A printer is allowed to need a second.
+            let eye: kvasir.insight.Watch<Kind> = kvasir.insight.Watch.new()
+            eye.rules_for(.Printer, .{ slow: std.time.seconds(1) })
+            kvasir.insight.observe(sys, mut eye, .{ look: std.time.seconds(2) }, kind_of,
+                { r: kvasir.insight.Report<Kind> =>
+                    let _ = try numbers.take(r)
+                    pages.with { mut p => p = Pages { report: r.text(), metrics: registry.export_prometheus() } }
+                    if r.at >= end { sys.shutdown() }
+                },
+                { n: kvasir.insight.News<Kind> => tell(n.text()) })
+            numbers.close()
+        }
+        .Err(e) => tell("no numbers: $e")
+    }
+    registry.close()
+}
+
+fn respond(pages: std.sync.Mutex<Pages>, path: str) -> http.Response {
+    match path {
+        "/" => http.Response.text(200, pages.with { mut p => p.report.clone() })
+        "/metrics" => http.Response.text(200, pages.with { mut p => p.metrics.clone() })
+        _ => http.Response.status(404)
+    }
+}
+struct Door { pages: view std.sync.Mutex<Pages> }
+impl http.Handler for Door {
+    fn check_head(mut _d: Self, _head: http.RequestHead, _rx: [u8], _date: [u8], mut _tx: std.bytes.Bytes) -> bool { true }
+    fn handle(mut d: Self, req: http.WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) { http.write_response(mut tx, respond(d.pages, http.path(rx, req.head)), date, close, .Full) }
+}
+
+fn serve(pages: std.sync.Mutex<Pages>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let listener = http.listen(9095)?
+    defer { std.sys.Net.close(move listener) ?? () }
+    let door = Door { pages }
+    http.serve_handler(listener, mut door, http.Config {}, 256)?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // Before anything else, because a thread that is there already would be ended by the signal.
+        let signals = match try std.sys.Signals.open([.Int, .Term]) { .Ok(w) => move w, .Err(e) => { std.sys.Stdio.eprintln("cannot wait for signals: $e"); return 1 } }
+        std.sys.Stdio.eprintln("http://localhost:9095 and http://localhost:9095/metrics")
+        let pages = std.sync.Mutex.new(Pages { report: "", metrics: "" })
+        scope {
+            let shop = fork { open_shop(pages, { line => std.sys.Stdio.eprintln(line) }, .None) }
+            let web = fork { try { serve(pages)? } catch { e => std.sys.Stdio.eprintln("the server has failed: $e") } }
+            while !shop.is_finished() { if (try std.sys.Signals.wait(signals, .Some(200_000_000))) is .Ok(.Some(_)) { break } }
+            web.cancel()
+            shop.cancel()
+        }
+        let _ = pages.into_inner()
+        let _ = try std.sys.Signals.close(move signals)
+        0
+    }
+}

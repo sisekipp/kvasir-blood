@@ -76,6 +76,7 @@ That is [your first actor](first-actor.md).
 | `kvasir.remote` | `remote` | [Two programs](../../remote/README.md#add-it) |
 | `kvasir.delivery` | `delivery` | [Messages that are kept](../../delivery/README.md#add-it) |
 | `kvasir.cluster` | `cluster` | [Several programs as one](../../cluster/README.md#add-it) |
+| `kvasir.insight` | `insight` | [See what the actors do](../../insight/README.md#add-it), from version 0.2.0 on |
 
 The links lead to what you have to write into `package.blood` for each of them. Three rules:
 

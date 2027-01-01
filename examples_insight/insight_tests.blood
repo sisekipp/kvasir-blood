@@ -1,0 +1,17 @@
+namespace kvasir.examples.insight
+
+fn has(all: Vec<str>, start: str) -> bool { for l in all { if l.starts_with(start) { return true } }; false }
+
+test "the shop: all troubles are found, and the numbers are there for Prometheus" {
+    let pages = std.sync.Mutex.new(Pages { report: "", metrics: "" })
+    let log = std.sync.Mutex.new(Vec.new<str>())
+    // Four seconds are what the machine for pretended time can take of this.
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } { open_shop(pages, { line => log.with { mut l => l.push(line.clone()) } }, .Some(std.time.seconds(4))) }
+    let all = log.into_inner()
+    assert has(all, "behind: actor 2 (Mailer)") && has(all, "full: actor 1 (Orders)") && has(all, "failing: actor 2 (Mailer)")
+    // It needs 1.5 seconds, and its own rule allows one.
+    assert has(all, "slow: actor 3 (Printer)") && !has(all, "slow: actor 1")
+    assert respond(pages, "/").status == 200 && respond(pages, "/other").status == 404
+    let p = pages.into_inner()
+    assert p.report.contains("Printer  ") && p.metrics.contains("kvasir_findings{kind=\"Mailer\",finding=\"failing\"} 1")
+}

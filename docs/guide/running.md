@@ -58,13 +58,16 @@ If a handler takes long, so does the end. Give your service manager enough patie
 | `max_actors` | The most that can live at the same time. The places are reserved at the start, and one actor too many is refused |
 | `mailbox` | How long a queue may get before senders are told. It also limits open questions and timers |
 
-An idle actor takes [about 160 bytes](../../README.md#how-fast) and one that has worked about 300, in addition to your own state. What a mailbox holds comes on top.
+An idle actor takes [about 170 bytes](../../README.md#how-fast) and one that has worked about 300, in addition to your own state. What a mailbox holds comes on top.
 
 Measure with your own work. The numbers in the guides come from a certain machine and from actors that do nearly nothing.
 
 ## What you can see
 
-Kvasir writes no log and has no metrics. It gives you the places where you can do that yourself:
+[`kvasir.insight`](../../insight/README.md) looks at the actors from outside. It tells you when a mailbox is full, or when an actor is behind, stuck or keeps failing, and has numbers for Prometheus.
+To stay on the safe side, let it run in every program that is on a server.
+
+Kvasir writes no log by itself. These are the places where you can do that:
 
 - **`decide`** is called for each failure, with the state, the reason and how often it has happened.
 - **`finish`** gets the last state of each actor, and why it has ended.

@@ -40,7 +40,7 @@ fn speak(sys: System<u64, u64, u64>, w: u64, i: u64, round: u64, places: [std.sy
     }
     if w == 2 {
         let hit = false
-        for a in take_alarms(sys.ready) { if slots[0].with({ mut s => slot_ring(mut s, a.gen, a.due, NEVER - 1, false) }) is .Limit { .. } { hit = true } }
+        for a in take_alarms(sys.ready) { if slots[0].slot.with({ mut s => slot_ring(mut s, a.gen, a.due, NEVER - 1, false) }) is .Limit { .. } { hit = true } }
         return if hit { .Expire } else { .Other }
     }
     let c: Context<u64, u64, u64> = Context { sys, worker: 0, me: ROOT }
@@ -50,7 +50,7 @@ fn speak(sys: System<u64, u64, u64>, w: u64, i: u64, round: u64, places: [std.sy
         let _ = c.ask(to, std.time.seconds(1), { move r: Reply<u64> => places[q].store(r.place.to_u64() + 1, .Release); 100 + q })
         return .Ask(q.to_u8())
     }
-    slots[0].with { mut s =>
+    slots[0].slot.with { mut s =>
         if slot_missed(mut s) is .Some(n) { Word.Read(n.to_u8()) } else {
             // The questions themselves are in the same mailbox.
             let got: Word = .Nothing

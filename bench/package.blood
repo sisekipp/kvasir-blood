@@ -1,6 +1,6 @@
 Package {
     name: "kvasir.bench"
     entry: "kvasir.bench.main"
-    deps: [Dep { name: "kvasir.actor", caps: [.Clock, .Scheduler] }, Dep { name: "kvasir.stream", caps: [.Clock, .Scheduler] }]
+    deps: [Dep { name: "kvasir.actor", caps: [.Clock, .Scheduler] }, Dep { name: "kvasir.insight", caps: [.Clock, .Scheduler] }, Dep { name: "kvasir.stream", caps: [.Clock, .Scheduler] }]
     caps: [.Scheduler, .Stdio, .Env, .Clock]
 }

@@ -1,0 +1,81 @@
+namespace kvasir.insight.metrics
+
+/// The numbers of the reports, in a registry of Blood's package `metrics`, from which Prometheus and others can read
+/// them. The labels are the kind and the sort of a finding, never an actor.
+pub struct Numbers {
+    priv actors: metrics.GaugeVec,
+    priv waiting: metrics.GaugeVec,
+    priv longest: metrics.GaugeVec,
+    priv events: metrics.CounterVec,
+    priv refused: metrics.CounterVec,
+    priv restarts: metrics.CounterVec,
+    priv busy: metrics.FloatGaugeVec,
+    priv findings: metrics.GaugeVec,
+    priv discarded: metrics.Counter,
+    /// The pairs of labels that `findings` has had, so that they go back to zero.
+    priv sorts: Vec<(str, str)>,
+}
+
+/// Enters the names into the registry. Fails if one of them is there already.
+pub fn Numbers.new(registry: metrics.Registry) -> Numbers fails { metrics.Error } {
+    Numbers {
+        actors: registry.gauge_vec("kvasir_actors", "Living actors", ["kind"])?,
+        waiting: registry.gauge_vec("kvasir_mailbox_messages", "Messages that wait in mailboxes", ["kind"])?,
+        longest: registry.gauge_vec("kvasir_mailbox_longest_messages", "Messages in the longest mailbox", ["kind"])?,
+        events: registry.counter_vec("kvasir_events_total", "Events that handlers have got", ["kind"])?,
+        refused: registry.counter_vec("kvasir_refused_messages_total", "Messages sent back because a mailbox was full", ["kind"])?,
+        restarts: registry.counter_vec("kvasir_restarts_total", "Actors started again after a failure", ["kind"])?,
+        busy: registry.float_gauge_vec("kvasir_busy_ratio", "Share of the time of all workers", ["kind"])?,
+        findings: registry.gauge_vec("kvasir_findings", "Actors with this trouble right now", ["kind", "finding"])?,
+        discarded: registry.counter("kvasir_discarded_messages_total", "Accepted messages that were not processed any more")?,
+        sorts: [],
+    }
+}
+
+/// Gives the handles back. The registry keeps the numbers.
+pub fn Numbers.close(move n: Numbers) {
+    let Numbers { actors, waiting, longest, events, refused, restarts, busy, findings, discarded, .. } = move n
+    actors.close(); waiting.close(); longest.close(); events.close(); refused.close(); restarts.close(); busy.close(); findings.close(); discarded.close()
+}
+
+priv fn label<K: std.Show>(k: Option<K>) -> str { if k is .Some(x) { kvasir.insight.kind_text(x) } else { "unknown" } }
+
+@derive(Copy) priv struct Sum { actors: u64 = 0, mail: u64 = 0, longest: u64 = 0, done: u64 = 0, refused: u64 = 0, restarts: u64 = 0, share: u64 = 0 }
+
+/// Takes over the numbers of one report. Each report must come here once, because the counters add them up. Two kinds
+/// with the same text count as one.
+pub fn Numbers.take<K: std.Show + std.Copy>(mut n: Numbers, r: kvasir.insight.Report<K>) fails { metrics.Error } {
+    let names: Vec<str> = []
+    let sums: Vec<Sum> = []
+    for l in r.lines {
+        let name = label(l.kind)
+        let at = names.len()
+        for i in 0..names.len() { if names[i] == name { at = i; break } }
+        if at == names.len() { names.push(name); sums.push(Sum {}) }
+        let s = sums[at]
+        sums[at] = Sum { actors: s.actors + l.actors, mail: s.mail + l.mail, longest: std.num.max(s.longest, l.longest), done: s.done + l.done, refused: s.refused + l.refused, restarts: s.restarts + l.restarts, share: s.share + l.share }
+    }
+    for i in 0..names.len() {
+        let s = sums[i]
+        n.actors.set([names[i].clone()], s.actors.to_i64())?
+        n.waiting.set([names[i].clone()], s.mail.to_i64())?
+        n.longest.set([names[i].clone()], s.longest.to_i64())?
+        n.events.add([names[i].clone()], s.done)?
+        n.refused.add([names[i].clone()], s.refused)?
+        n.restarts.add([names[i].clone()], s.restarts)?
+        n.busy.set([names[i].clone()], s.share.to_f64() / 1000.0)?
+    }
+    for x in n.sorts { n.findings.set([x.0.clone(), x.1.clone()], 0)? }
+    for f in r.open {
+        let pair = (label(f.kind), f.trouble.name())
+        if !n.sorts.contains(pair) { n.sorts.push(pair.clone()) }
+        n.findings.add([pair.0.clone(), pair.1.clone()], 1)?
+    }
+    // Those that are not told apart have no kind either.
+    for i in 0..r.more.len() { if r.more[i] > 0 {
+        let pair = ("unknown", kvasir.insight.name_of(i))
+        if !n.sorts.contains(pair) { n.sorts.push(pair.clone()) }
+        n.findings.add([pair.0.clone(), pair.1.clone()], r.more[i].to_i64())?
+    } }
+    n.discarded.add(r.discarded.saturating_sub(n.discarded.get()))
+}

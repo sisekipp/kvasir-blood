@@ -109,7 +109,7 @@ fn peep(sys: System<u8, u64, u64>, me: Id, it: Id, w: u64, i: u64, round: u64) -
         // The other actor ends, at some point.
         if i != round % 3 { return .Other }
         // Its state has been handed over by then.
-        slots[it.slot.to_u64()].with { mut s => s.state = .None }
+        slots[it.slot.to_u64()].slot.with { mut s => s.state = .None }
         retire(sys, 1, it.slot, Exit<u64>.Stopped)
         return .End
     }
@@ -123,7 +123,7 @@ fn peep(sys: System<u8, u64, u64>, me: Id, it: Id, w: u64, i: u64, round: u64) -
     match std.rand.splitmix_mix(round * 100 + i) % 5 {
         0 | 1 => { c.watch(it); .Watch }
         2 => { c.unwatch(it); .Unwatch }
-        _ => .Read(slots[me.slot.to_u64()].with { mut s => slot_news(mut s) is .Some(_) })
+        _ => .Read(slots[me.slot.to_u64()].slot.with { mut s => slot_news(mut s) is .Some(_) })
     }
 }
 
