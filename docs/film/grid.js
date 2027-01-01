@@ -39,10 +39,10 @@ const AT = [0, 3100, 6000, 9300, 15000, 19000, 22700], MOVE = [0, 2000, 1400, 14
     };
   });
   await page.goto(site);
-  await page.addStyleTag({ content: '.top, .chapter, .meter, .pill { visibility: hidden !important; } html { scroll-behavior: auto !important; }' });
+  await page.addStyleTag({ content: '.top, .chapter, .meter, .pill, .tag { visibility: hidden !important; } html { scroll-behavior: auto !important; }' });
   await page.waitForTimeout(3000);
   for (let i = 0; i < 90; i++) await page.evaluate((ms) => tick(ms), MS);
-  const tops = await page.evaluate(() => [...document.querySelectorAll('.chapter')].map((c) => { const r = c.getBoundingClientRect(); return Math.max(0, scrollY + r.top + r.height / 2 - innerHeight / 2); }));
+  const tops = await page.evaluate(() => [...document.querySelectorAll('.chapter:not(#messages)')].map((c) => { const r = c.getBoundingClientRect(); return Math.max(0, scrollY + r.top + r.height / 2 - innerHeight / 2); }));
   const where = (t) => {
     let i = 0;
     while (i < AT.length - 1 && t >= AT[i + 1] - MOVE[i + 1] / 2) i++;

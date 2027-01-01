@@ -55,11 +55,15 @@ pub fn fleet_order(h: u64, area: u32, what: u32) { std.hot.with_box<FleetStage, 
 /// One number for each battery, see `FleetStage.seen`.
 @export("live_fleet_seen")
 pub fn fleet_seen(h: u64, mut out: [u32]) { std.hot.with_box<FleetStage, ()>(h, { s => for i in 0..std.num.min<u64>(out.len, s.seen.len()) { out[i] = s.seen[i] } }) }
+/// Asks about one battery: its charge in the lower 16 bits, and above them how many messages it has sent.
+@export("live_fleet_about")
+pub fn fleet_about(h: u64, number: u32) -> u64 { std.hot.with_box_mut<FleetStage, u64>(h, { mut s => if number.to_u64() < s.homes.len() { let (charge, got) = s.about(number.to_u64()); got.to_u64() * 65536 + charge.to_u64() } else { 0 } }) }
 @export("live_fleet_heard")
 pub fn fleet_heard(h: u64) -> u32 { std.hot.with_box<FleetStage, u32>(h, { s => s.heard }) }
-/// In kilowatts.
+/// How many messages of the batteries have arrived.
 @export("live_fleet_got")
 pub fn fleet_got(h: u64) -> u32 { std.hot.with_box<FleetStage, u32>(h, { s => { let n = 0u64; for x in s.got { n += x }; n.to_u32() } }) }
+/// In kilowatts.
 @export("live_fleet_power")
 pub fn fleet_power(h: u64) -> i32 { std.hot.with_box<FleetStage, i32>(h, { s => (s.watts / 1000).to_i32() }) }
 

@@ -36,11 +36,31 @@ test "every message of a battery is counted once" {
     s.close()
 }
 
+test "the page sees each message, and can ask about a battery" {
+    let s = FleetStage.new(3, 20)
+    s.pass(1500)
+    let (_, before) = s.about(47)
+    for _ in 0..5 {
+        let was = s.seen.clone()
+        s.pass(1000)
+        for i in 0..60 { assert s.seen[i] / ODD != was[i] / ODD }
+    }
+    let (charge, got) = s.about(47)
+    assert got == before + 5 && charge + 1 == s.seen[47] % ODD
+    // Whoever is silent sends nothing, and a region that fails does not forget how many there were.
+    s.tell(47, Msg.Online(false))
+    s.order(2, Msg.Break)
+    s.pass(3000)
+    let (_, after) = s.about(47)
+    assert after == got
+    s.close()
+}
+
 test "batteries fill up before a storm, and give together" {
     let s = FleetStage.new(3, 20)
     s.order(1, Msg.All(.Fill))
     s.pass(20_000)
-    for i in 0..60 { assert if i / 20 == 1 { s.seen[i] == FULL + 1 } else { s.seen[i] > 0 && s.seen[i] < 700 } }
+    for i in 0..60 { assert if i / 20 == 1 { s.seen[i] % ODD == FULL + 1 } else { s.seen[i] > 0 && s.seen[i] % ODD < 700 } }
     let before = s.watts
     for i in 0..3 { s.order(i, Msg.All(.Give)) }
     s.pass(1500)
@@ -48,7 +68,7 @@ test "batteries fill up before a storm, and give together" {
     // Nobody gives what the home needs.
     s.pass(120_000)
     assert s.watts == 0
-    for x in s.seen { assert x == RESERVE + 1 }
+    for x in s.seen { assert x % ODD == RESERVE + 1 }
     s.close()
 }
 
