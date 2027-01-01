@@ -25,8 +25,8 @@ There is no language of its own for flows. `map` and `filter` are a line in a lo
 Package {
     name: "my.app"
     deps: [
-        Dep { name: "kvasir.actor", source: .Git { url: "https://github.com/sisekipp/kvasir-blood.git", tag: "v0.3.0", path: "actor" }, caps: [.Clock, .Scheduler] },
-        Dep { name: "kvasir.stream", source: .Git { url: "https://github.com/sisekipp/kvasir-blood.git", tag: "v0.3.0", path: "stream" }, caps: [.Clock, .Scheduler] },
+        Dep { name: "kvasir.actor", source: .Git { url: "https://github.com/sisekipp/kvasir-blood.git", tag: "v0.4.0", path: "actor" }, caps: [.Clock, .Scheduler] },
+        Dep { name: "kvasir.stream", source: .Git { url: "https://github.com/sisekipp/kvasir-blood.git", tag: "v0.4.0", path: "stream" }, caps: [.Clock, .Scheduler] },
     ]
     caps: [.Scheduler, .Clock, .Stdio]
 }

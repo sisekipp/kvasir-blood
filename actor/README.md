@@ -13,7 +13,7 @@ its parent does. This is the guide. The designs of [the core](../openspec/change
 ```rust
 Package {
     name: "my.app"
-    deps: [Dep { name: "kvasir.actor", source: .Git { url: "https://github.com/sisekipp/kvasir-blood.git", tag: "v0.3.0", path: "actor" }, caps: [.Clock, .Scheduler] }]
+    deps: [Dep { name: "kvasir.actor", source: .Git { url: "https://github.com/sisekipp/kvasir-blood.git", tag: "v0.4.0", path: "actor" }, caps: [.Clock, .Scheduler] }]
     caps: [.Scheduler, .Clock, .Stdio]
 }
 ```
@@ -601,8 +601,8 @@ Add it for your tests only:
 ```rust
 Package {
     name: "my.app"
-    deps: [Dep { name: "kvasir.actor", source: .Git { url: "https://github.com/sisekipp/kvasir-blood.git", tag: "v0.3.0", path: "actor" }, caps: [.Clock, .Scheduler] }]
-    test_deps: [Dep { name: "kvasir.testkit", source: .Git { url: "https://github.com/sisekipp/kvasir-blood.git", tag: "v0.3.0", path: "testkit" }, caps: [.Clock, .Scheduler] }]
+    deps: [Dep { name: "kvasir.actor", source: .Git { url: "https://github.com/sisekipp/kvasir-blood.git", tag: "v0.4.0", path: "actor" }, caps: [.Clock, .Scheduler] }]
+    test_deps: [Dep { name: "kvasir.testkit", source: .Git { url: "https://github.com/sisekipp/kvasir-blood.git", tag: "v0.4.0", path: "testkit" }, caps: [.Clock, .Scheduler] }]
     caps: [.Scheduler, .Clock, .Stdio]
 }
 ```

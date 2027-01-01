@@ -1,6 +1,6 @@
 Package {
     name: "kvasir.cluster"
-    version: "0.3.0"
+    version: "0.4.0"
     deps: [
         Dep { name: "kvasir.actor", caps: [.Clock, .Scheduler] },
         Dep { name: "kvasir.remote", caps: [.Clock, .Net, .Random, .Scheduler] },

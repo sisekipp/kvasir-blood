@@ -66,11 +66,11 @@ blood run kvasir.examples.market.main -- alone
 Package {
     name: "my.app"
     deps: [
-        Dep { name: "kvasir.actor", source: .Git { url: "https://github.com/sisekipp/kvasir-blood.git", tag: "v0.3.0", path: "actor" }, caps: [.Clock, .Scheduler] },
-        Dep { name: "kvasir.remote", source: .Git { url: "https://github.com/sisekipp/kvasir-blood.git", tag: "v0.3.0", path: "remote" }, caps: [.Clock, .Net, .Random, .Scheduler] },
-        Dep { name: "kvasir.persist", source: .Git { url: "https://github.com/sisekipp/kvasir-blood.git", tag: "v0.3.0", path: "persist" }, caps: [.Clock, .Scheduler] },
-        Dep { name: "kvasir.cluster", source: .Git { url: "https://github.com/sisekipp/kvasir-blood.git", tag: "v0.3.0", path: "cluster" }, caps: [.Clock, .Net, .Random, .Scheduler] },
-        Dep { name: "kvasir.cluster.files", source: .Git { url: "https://github.com/sisekipp/kvasir-blood.git", tag: "v0.3.0", path: "cluster_files" }, caps: [.Clock, .Fs, .Net, .Random, .Scheduler] },
+        Dep { name: "kvasir.actor", source: .Git { url: "https://github.com/sisekipp/kvasir-blood.git", tag: "v0.4.0", path: "actor" }, caps: [.Clock, .Scheduler] },
+        Dep { name: "kvasir.remote", source: .Git { url: "https://github.com/sisekipp/kvasir-blood.git", tag: "v0.4.0", path: "remote" }, caps: [.Clock, .Net, .Random, .Scheduler] },
+        Dep { name: "kvasir.persist", source: .Git { url: "https://github.com/sisekipp/kvasir-blood.git", tag: "v0.4.0", path: "persist" }, caps: [.Clock, .Scheduler] },
+        Dep { name: "kvasir.cluster", source: .Git { url: "https://github.com/sisekipp/kvasir-blood.git", tag: "v0.4.0", path: "cluster" }, caps: [.Clock, .Net, .Random, .Scheduler] },
+        Dep { name: "kvasir.cluster.files", source: .Git { url: "https://github.com/sisekipp/kvasir-blood.git", tag: "v0.4.0", path: "cluster_files" }, caps: [.Clock, .Fs, .Net, .Random, .Scheduler] },
         Dep { name: "proto", source: .Blood },
     ]
     caps: [.Scheduler, .Clock, .Fs, .Net, .Random, .Stdio]
