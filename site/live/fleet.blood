@@ -12,7 +12,7 @@ enum Msg {
     Reading { number: u32, charge: u32, watts: i32 },
     Joins(kvasir.actor.Ref<Msg>), All(Plan), Break,
     Sum { area: u32, heard: u32, watts: i64 },
-    Seen { area: u32, charges: Vec<u32> }, Ask(kvasir.actor.Reply<Msg>), Total { heard: u32, watts: i64 },
+    Seen { area: u32, got: u64, charges: Vec<u32> }, Ask(kvasir.actor.Reply<Msg>), Total { heard: u32, watts: i64 },
 }
 impl kvasir.actor.Protocol<Msg> for Msg { fn wrap(move m: Self) -> Msg { move m } }
 
@@ -76,7 +76,7 @@ fn usual_of(number: u32) -> u32 { 230 + number / 250 * 7907 % 400 + number * 790
 @derive(Copy, Eq, Hash, Show) struct Broken {}
 /// What a region knows of a battery, and since when.
 @derive(Copy, Eq, Hash, Show) struct Last { at: u64, charge: u32, watts: i32 }
-@derive(Eq, Hash, Show) struct Region { area: u32, page: kvasir.actor.Ref<Msg>, plant: kvasir.actor.Ref<Msg>, homes: Vec<kvasir.actor.Ref<Msg>>, last: Vec<Last> }
+@derive(Eq, Hash, Show) struct Region { area: u32, page: kvasir.actor.Ref<Msg>, plant: kvasir.actor.Ref<Msg>, homes: Vec<kvasir.actor.Ref<Msg>>, last: Vec<Last>, got: u64 }
 /// What the plant knows of a region, and since when.
 @derive(Copy, Eq, Hash, Show) struct Known { at: u64, heard: u32, watts: i64 }
 @derive(Eq, Hash, Show) struct Plant { sums: Vec<Known> }
@@ -89,6 +89,7 @@ fn area(mut r: Region, move e: kvasir.actor.Event<Msg, Broken>, c: kvasir.actor.
         .Message(.Reading { number, charge, watts }) => {
             let i = number.to_u64() % r.last.len()
             r.last[i] = Last { at: now + 1, charge, watts }
+            r.got += 1
         }
         .Message(.Joins(home)) => r.homes.push(home)
         .Message(.All(plan)) => for h in r.homes { let _ = c.tell(h, Msg.Follow(plan)) }
@@ -101,7 +102,7 @@ fn area(mut r: Region, move e: kvasir.actor.Event<Msg, Broken>, c: kvasir.actor.
                 if x.at > 0 && now < x.at + SILENT { heard += 1; watts += x.watts.to_i64(); charges.push(x.charge + 1) } else { charges.push(0) }
             }
             let _ = c.tell(r.plant, Msg.Sum { area: r.area, heard, watts })
-            let _ = c.tell(r.page, Msg.Seen { area: r.area, charges: move charges })
+            let _ = c.tell(r.page, Msg.Seen { area: r.area, got: r.got, charges: move charges })
         }
         _ => {}
     }
@@ -155,6 +156,8 @@ linear struct FleetStage {
     regions: Vec<kvasir.actor.Ref<Msg>>, homes: Vec<kvasir.actor.Ref<Msg>>,
     /// What the regions have said: 0 for a battery that is silent, otherwise its charge and 1.
     seen: Vec<u32>, said: Vec<u64>, heard: u32, watts: i64,
+    /// How many messages of its batteries each region has taken.
+    got: Vec<u64>,
 }
 
 /// `regions` times `each` batteries. They start one after the other within a second, so that they do
@@ -168,12 +171,14 @@ fn FleetStage.new(regions: u64, each: u64) -> FleetStage {
     let homes: Vec<kvasir.actor.Ref<Msg>> = []
     let seen: Vec<u32> = []
     let said: Vec<u64> = []
+    let got: Vec<u64> = []
     // The regions first, and then they learn who belongs to them.
     for i in 0..regions {
         said.push(0)
+        got.push(0)
         let last: Vec<Last> = []
         for _ in 0..each { last.push(Last { at: 0, charge: 0, watts: 0 }); seen.push(0); homes.push(plant) }
-        all.push(r.start(Unit.Region(Region { area: i.to_u32(), page: r.me().self_ref(), plant, homes: [], last: move last })))
+        all.push(r.start(Unit.Region(Region { area: i.to_u32(), page: r.me().self_ref(), plant, homes: [], last: move last, got: 0 })))
     }
     r.settle()
     for k in 0..each {
@@ -186,7 +191,7 @@ fn FleetStage.new(regions: u64, each: u64) -> FleetStage {
         }
         r.advance(std.time.nanos(1_000_000_000 / each))
     }
-    let s = FleetStage { r, plant, regions: move all, homes: move homes, seen: move seen, said: move said, heard: 0, watts: 0 }
+    let s = FleetStage { r, plant, regions: move all, homes: move homes, seen: move seen, said: move said, heard: 0, watts: 0, got: move got }
     s.listen()
     s
 }
@@ -198,7 +203,7 @@ fn FleetStage.listen(mut s: FleetStage) {
     s.r.settle()
     while move s.r.next() is .Some(e) {
         match move e {
-            .Message(.Seen { area, charges }) => { s.said[area.to_u64()] = s.r.now(); let from = area.to_u64() * charges.len(); for i in 0..charges.len() { s.seen[from + i] = charges[i] } }
+            .Message(.Seen { area, got, charges }) => { s.got[area.to_u64()] = got; s.said[area.to_u64()] = s.r.now(); let from = area.to_u64() * charges.len(); for i in 0..charges.len() { s.seen[from + i] = charges[i] } }
             .Answered { msg: .Total { heard, watts }, .. } => { s.heard = heard; s.watts = watts }
             _ => {}
         }

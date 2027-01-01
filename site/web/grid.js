@@ -226,12 +226,14 @@ export async function grid(story) {
   // ── The actors ──
   const fleet = new Worker(new URL('fleet.js', import.meta.url), { type: 'module' });
   const heardOut = story.querySelector('[data-heard]'), powerOut = story.querySelectorAll('[data-power]');
-  let kw = 0, heard = 0, shown = 0;
+  const gotOut = story.querySelectorAll('[data-got]');
+  let kw = 0, heard = 0, shown = 0, got = 0, counted = 0;
   const wayOut = story.querySelector('[data-way]');
   fleet.onmessage = ({ data }) => {
     if (data.failed) { document.documentElement.classList.add('no-live'); return; }
     for (let i = 0; i < N; i++) want[i] = data.seen[i];
-    heard = data.heard; kw = data.kw;
+    heard = data.heard; kw = data.kw; got = data.got;
+    story.classList.add('alive');
     heardOut.textContent = heard.toLocaleString('en-US');
     if (calm.matches) wake();
   };
@@ -384,6 +386,9 @@ export async function grid(story) {
       wave = to >= R ? -1 : to;
     }
     shown = still ? kw : mix(shown, kw, 1 - Math.exp(-dt * 4));
+    // The count runs between two reports, and never ahead of them.
+    counted = still ? got : Math.min(got, mix(counted, got, 1 - Math.exp(-dt * 6)));
+    gotOut.forEach((p) => { p.textContent = Math.floor(counted).toLocaleString('en-US'); });
     // Homes that fill up take more than the others give.
     powerOut.forEach((p) => { p.textContent = Math.abs(shown / 1000).toFixed(1); });
     wayOut.textContent = shown < 0 ? 'from the grid' : 'to the grid';
@@ -427,8 +432,8 @@ export async function grid(story) {
       uHome.set([mix(x, s[0], three), s[2] * three + 2.5 * Math.sin(Math.PI * three) * chance(r, 75), mix(z, s[1], three), mix(1, 0.66, three)], 4 * r);
       uMood.set([m.burst, m.light, m.flash, 0], 4 * r);
     }
-    const faceTall = tall ? 2.6 : 3.6, D = 10, half = D / lens, side = (half * W) / H;
-    const uFace = tall ? [0, half * 0.4, faceTall * 0.6, D] : [side * 0.48, -half * 0.03, faceTall * 0.8, D];
+    const faceTall = tall ? 2.35 : 3.6, D = 10, half = D / lens, side = (half * W) / H;
+    const uFace = tall ? [0, half * 0.44, faceTall * 0.6, D] : [side * 0.48, -half * 0.03, faceTall * 0.8, D];
     const flow = f < 0.9 ? 0 : mix(0.05, giving ? 1 : 0.1, smooth(4.3, 5, f)) * (1 - three);
 
     gl.viewport(0, 0, W, H);

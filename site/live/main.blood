@@ -58,6 +58,8 @@ pub fn fleet_seen(h: u64, mut out: [u32]) { std.hot.with_box<FleetStage, ()>(h, 
 @export("live_fleet_heard")
 pub fn fleet_heard(h: u64) -> u32 { std.hot.with_box<FleetStage, u32>(h, { s => s.heard }) }
 /// In kilowatts.
+@export("live_fleet_got")
+pub fn fleet_got(h: u64) -> u32 { std.hot.with_box<FleetStage, u32>(h, { s => { let n = 0u64; for x in s.got { n += x }; n.to_u32() } }) }
 @export("live_fleet_power")
 pub fn fleet_power(h: u64) -> i32 { std.hot.with_box<FleetStage, i32>(h, { s => (s.watts / 1000).to_i32() }) }
 
