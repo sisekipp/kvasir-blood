@@ -27,6 +27,15 @@ test "the plant counts whoever reports" {
     s.close()
 }
 
+test "every message of a battery is counted once" {
+    let s = FleetStage.new(3, 20)
+    s.pass(1500)
+    let before = s.got[0] + s.got[1] + s.got[2]
+    s.pass(10_000)
+    assert s.got[0] + s.got[1] + s.got[2] == before + 600
+    s.close()
+}
+
 test "batteries fill up before a storm, and give together" {
     let s = FleetStage.new(3, 20)
     s.order(1, Msg.All(.Fill))

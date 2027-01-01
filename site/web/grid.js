@@ -147,12 +147,13 @@ function comb(many, wide) {
 }
 /** `many` points of the face, between -1 and 1 in height. */
 async function face(many) {
-  const img = new Image();
-  img.src = 'mark.svg';
-  await img.decode();
-  const H = 640, W = Math.round((H * img.naturalWidth) / img.naturalHeight) || 360;
-  const c = Object.assign(document.createElement('canvas'), { width: W, height: H }), g = c.getContext('2d', { willReadFrequently: true });
-  g.drawImage(img, 0, 0, W, H);
+  // Drawn from its path: how large a browser takes an SVG without a size to be differs.
+  const mark = new DOMParser().parseFromString(await (await fetch('mark.svg')).text(), 'image/svg+xml');
+  const [left, top, wide, tall] = mark.documentElement.getAttribute('viewBox').split(' ').map(Number);
+  const H = 640, W = Math.round((H * wide) / tall);
+  const g = Object.assign(document.createElement('canvas'), { width: W, height: H }).getContext('2d', { willReadFrequently: true });
+  g.setTransform(H / tall, 0, 0, H / tall, (-left * H) / tall, (-top * H) / tall);
+  for (const path of mark.querySelectorAll('path')) g.fill(new Path2D(path.getAttribute('d')), 'evenodd');
   const px = g.getImageData(0, 0, W, H).data, at = [];
   for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) if (px[4 * (y * W + x) + 3] > 128) at.push(y * W + x);
   const out = [];
@@ -225,11 +226,14 @@ export async function grid(story) {
   // ── The actors ──
   const fleet = new Worker(new URL('fleet.js', import.meta.url), { type: 'module' });
   const heardOut = story.querySelector('[data-heard]'), powerOut = story.querySelectorAll('[data-power]');
-  let kw = 0, heard = 0, shown = 0;
+  const gotOut = story.querySelectorAll('[data-got]');
+  let kw = 0, heard = 0, shown = 0, got = 0, counted = 0;
+  const wayOut = story.querySelector('[data-way]');
   fleet.onmessage = ({ data }) => {
     if (data.failed) { document.documentElement.classList.add('no-live'); return; }
     for (let i = 0; i < N; i++) want[i] = data.seen[i];
-    heard = data.heard; kw = data.kw;
+    heard = data.heard; kw = data.kw; got = data.got;
+    story.classList.add('alive');
     heardOut.textContent = heard.toLocaleString('en-US');
     if (calm.matches) wake();
   };
@@ -382,7 +386,12 @@ export async function grid(story) {
       wave = to >= R ? -1 : to;
     }
     shown = still ? kw : mix(shown, kw, 1 - Math.exp(-dt * 4));
-    powerOut.forEach((p) => { p.textContent = (shown / 1000).toFixed(1); });
+    // The count runs between two reports, and never ahead of them.
+    counted = still ? got : Math.min(got, mix(counted, got, 1 - Math.exp(-dt * 6)));
+    gotOut.forEach((p) => { p.textContent = Math.floor(counted).toLocaleString('en-US'); });
+    // Homes that fill up take more than the others give.
+    powerOut.forEach((p) => { p.textContent = Math.abs(shown / 1000).toFixed(1); });
+    wayOut.textContent = shown < 0 ? 'from the grid' : 'to the grid';
 
     const soft = still ? 1 : 1 - Math.exp(-dt * 5);
     for (const [i, m] of mood.entries()) {
@@ -423,8 +432,8 @@ export async function grid(story) {
       uHome.set([mix(x, s[0], three), s[2] * three + 2.5 * Math.sin(Math.PI * three) * chance(r, 75), mix(z, s[1], three), mix(1, 0.66, three)], 4 * r);
       uMood.set([m.burst, m.light, m.flash, 0], 4 * r);
     }
-    const faceTall = tall ? 2.75 : 3.6, D = 10, half = D / lens, side = (half * W) / H;
-    const uFace = tall ? [0, half * 0.36, faceTall * 0.6, D] : [side * 0.48, -half * 0.03, faceTall * 0.8, D];
+    const faceTall = tall ? 2.35 : 3.6, D = 10, half = D / lens, side = (half * W) / H;
+    const uFace = tall ? [0, half * 0.44, faceTall * 0.6, D] : [side * 0.48, -half * 0.03, faceTall * 0.8, D];
     const flow = f < 0.9 ? 0 : mix(0.05, giving ? 1 : 0.1, smooth(4.3, 5, f)) * (1 - three);
 
     gl.viewport(0, 0, W, H);

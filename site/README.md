@@ -27,6 +27,10 @@ the page presses its buttons and draws what it says.
 The example is inspired by a public talk, [Tesla's Virtual Power Plant](https://www.infoq.com/presentations/tesla-energy-platform/), which
 describes a system built with Akka. That system does not use Kvasir, and its makers have nothing to do with this project.
 
+The film in the [README](../README.md) uses the same batteries. [`docs/film/grid.js`](../docs/film/grid.js) records this page picture by picture,
+and [`docs/film/main.blood`](../docs/film/main.blood) adds the words, the other scenes and the sound. After a change of how the batteries look,
+[`docs/film/render.sh`](../docs/film/render.sh) makes a new one.
+
 If a browser has no WebAssembly or no WebGL, the texts and the code are still there. Whoever asks their system for less motion gets still pictures.
 
 ## What is where

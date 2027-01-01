@@ -17,9 +17,13 @@ Kvasir is an actor toolkit for [Blood](https://github.com/anomalyco/blood). It t
 [Apache Pekko](https://github.com/apache/pekko), such as typed actors, supervision and mailboxes, and builds them on what
 Blood is good at: ownership, effects and structured concurrency.
 
-<a href="docs/assets/kvasir.mp4"><img src="docs/assets/kvasir.webp" width="860" alt="The film: two people pay into an account at the same time, and one payment is gone. With an actor nothing is lost. The actor fails, starts again with its state, and its messages have waited. A full mailbox hands a message back. A question gets an answer or none in time, a timer wakes an actor, and a stream takes the pace of the slower one. Kvasir plays the payments in every order, shows the way to the mistake, and proves the version without it."></a>
+<a href="docs/assets/kvasir.mp4"><img src="docs/assets/kvasir.webp" width="860" alt="The film: a face made of 25,000 actors falls apart into 25,000 batteries. A storm comes and they fill up, lines go down and the rest goes on, a region fails and starts again, and together the batteries are a power plant. Three programs share them: one is killed, and the others take over. Then the code of one battery. Two homes report at the same time and one is not counted, and with an actor nothing is lost. Kvasir plays the reports in every order, shows the way to the mistake, and proves the version without it. What was confirmed is still there after a crash. A full mailbox hands a message back, a question gets an answer or none in time, and a stream takes the pace of the slower one."></a>
 
-<sub>[With sound](docs/assets/kvasir.mp4). [The film](docs/film/main.blood) is written in Blood as well, with [Bloodshot](https://github.com/anomalyco/bloodshot).</sub>
+<sub>[With sound](docs/assets/kvasir.mp4). The batteries are recorded from the website while the actors run, only the three programs are drawn. The rest of [the film](docs/film/main.blood) is written in Blood with [Bloodshot](https://github.com/anomalyco/bloodshot).</sub>
+
+**[See it run in your browser](https://sisekipp.github.io/kvasir-blood/).** A power plant made of 25,000 batteries, 10,000 on a phone, and each one is
+an actor: with its own memory and its own clock, and it talks to others only by message. Send a storm, let a region fail, or pull the plug.
+[How the page works](site/README.md).
 
 - **A message is never lost in silence.** If a mailbox is full or the actor is gone, the sender gets the message back.
 - **A question always has an outcome.** An actor that asks another one is told exactly once: the answer, or that there was none in

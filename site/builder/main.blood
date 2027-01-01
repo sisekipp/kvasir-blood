@@ -111,6 +111,30 @@ fn fill(page: str, holes: [(str, str)]) -> str {
     out
 }
 
+/// The files that belong together, and a number that changes when one of them does.
+struct Edition { names: Vec<str>, number: u64 }
+
+fn count(mut e: Edition, name: str, bytes: Vec<u8>) {
+    e.names.push(name.clone())
+    for b in bytes { e.number = (e.number ^ b.to_u64()).wrapping_mul(0x0000_0100_0000_01B3u64) }
+}
+
+/// The addresses of these files with the number behind them, so that no browser takes one of them from an older edition.
+fn numbered(text: str, e: Edition) -> str {
+    let out = text.clone()
+    for name in e.names {
+        for quote in ["\"", "'"] { out = out.replace("${name}${quote}", "${name}?v=${e.number}${quote}") }
+    }
+    out
+}
+
+fn edition(web: str, out: str) -> Edition needs { std.sys.Fs } fails { std.sys.IoError } {
+    let e = Edition { names: [], number: 0xCBF2_9CE4_8422_2325u64 }
+    for f in std.sys.Fs.list(web)? { if f.name.ends_with(".js") || f.name.ends_with(".css") { count(mut e, f.name, std.sys.Fs.read("${web}/${f.name}")?) } }
+    if std.sys.Fs.exists("${out}/kvasir.wasm")? { count(mut e, "kvasir.wasm", std.sys.Fs.read("${out}/kvasir.wasm")?) }
+    e
+}
+
 fn build(repo: str, out: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
     let web = "${repo}/site/web"
     std.sys.Fs.make_dir_all("${out}/fonts")?
@@ -118,11 +142,13 @@ fn build(repo: str, out: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.I
         for f in std.sys.Fs.list(from)? { if !f.name.ends_with(".html") && f.name != "logo.svg" && f.name != "fonts" { std.sys.Fs.write("${to}/${f.name}", std.sys.Fs.read("${from}/${f.name}")?)? } }
     }
     for (from, to) in [("kvasir-mark.svg", "mark.svg"), ("kvasir.mp4", "kvasir.mp4")] { std.sys.Fs.write("${out}/${to}", std.sys.Fs.read("${repo}/docs/assets/${from}")?)? }
-    std.sys.write_text("${out}/index.html", fill(std.sys.Fs.read_text("${web}/index.html")?, [("logo", std.sys.Fs.read_text("${web}/logo.svg")?), ("actor", actor_code(std.sys.Fs.read_text("${repo}/site/live/fleet.blood")?))]))?
+    let e = edition(web, out)?
+    for name in e.names { if name != "kvasir.wasm" { std.sys.write_text("${out}/${name}", numbered(std.sys.Fs.read_text("${web}/${name}")?, e))? } }
+    std.sys.write_text("${out}/index.html", fill(numbered(std.sys.Fs.read_text("${web}/index.html")?, e), [("logo", std.sys.Fs.read_text("${web}/logo.svg")?), ("actor", actor_code(std.sys.Fs.read_text("${repo}/site/live/fleet.blood")?))]))?
 
     let all = guides(repo)?
     if !all.any({ g => g.at.is_empty() }) { let first = welcome(all); all.insert(0, first) catch { _ => () } }
-    let frame = std.sys.Fs.read_text("${web}/docs.html")?
+    let frame = numbered(std.sys.Fs.read_text("${web}/docs.html")?, e)
     let pages: Vec<Page> = []
     let rows: Vec<str> = []
     for i in 0..all.len() {

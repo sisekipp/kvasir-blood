@@ -35,5 +35,5 @@ function step() {
   k.live_fleet_seen(h, at, n);
   const seen = new Uint16Array(new Uint32Array(k.memory.buffer, at, n));
   k.blood_free(at, 4 * n);
-  postMessage({ seen, heard: k.live_fleet_heard(h), kw: k.live_fleet_power(h) }, [seen.buffer]);
+  postMessage({ seen, heard: k.live_fleet_heard(h), got: k.live_fleet_got(h) >>> 0, kw: k.live_fleet_power(h) }, [seen.buffer]);
 }
