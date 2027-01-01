@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Guides
+    url: https://github.com/sisekipp/kvasir-blood/blob/main/docs/guide/index.md
+    about: How to start, recipes, and what to do when something goes wrong

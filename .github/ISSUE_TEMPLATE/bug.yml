@@ -1,0 +1,34 @@
+name: Something is wrong
+description: Kvasir does not do what its guides promise
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happens, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: program
+    attributes:
+      label: A small program or test that shows it
+      render: rust
+  - type: input
+    id: kvasir
+    attributes:
+      label: Version of Kvasir
+      placeholder: v0.3.0, or a commit
+    validations:
+      required: true
+  - type: input
+    id: blood
+    attributes:
+      label: Version of Blood
+      placeholder: 0.0.28
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: Operating system and processor
+      placeholder: Linux, x86-64
