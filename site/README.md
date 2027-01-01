@@ -17,6 +17,7 @@ the page presses its buttons and draws what it says.
 | Scene | What runs |
 | --- | --- |
 | 25,000 batteries | [`live/fleet.blood`](live/fleet.blood): an actor for each battery, a hundred regions that supervise and add up, and a plant. They run in a worker of the browser. Small screens get 10,000. |
+| They only talk by message | The same actors. The number is what the regions have counted in the last second, and a light leaves a battery when its message has arrived. Whoever touches a battery asks its region about it. At full speed the worker no longer waits between two seconds of the plant, for four seconds, and the page divides what has arrived by the time it took. That is one thread with the clock of the testkit, so it says nothing about the speed of a program. |
 | Storm, silence, a region fails, the plant gives | Messages to the same actors, and one region that really fails and is started again. The homes, their charge and the storm are made up. |
 | Three programs | A drawing. A page cannot start a second program. |
 | Two report at once | The region from [`live/sum.blood`](live/sum.blood). The number that both change is only drawn, because Kvasir does not let you write that. |

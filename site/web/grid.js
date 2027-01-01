@@ -77,6 +77,37 @@ void main() {
 }`.replace('TAU_', '6.2831'), `#version 300 es
 precision highp float; in vec4 vInk; out vec4 o;
 void main() { float r = length(gl_PointCoord - .5) * 2.; o = vec4(vInk.rgb * vInk.a * smoothstep(1., .55, r), 1.); }`];
+// Their messages: a light goes from a battery to its region whenever it has sent one.
+const TALK = [HEAD + BATTERY + `
+layout(location=4) in float aSent;
+uniform float uTalk, uHurry;
+out vec4 vInk;
+void main() {
+  float open; vec3 p = stand(open);
+  // The page hears of them five times a second, so they leave spread over that time.
+  float u = (uTime - aSent - hash(aSpot.w + 4.) * .2 * (1. - .6 * uHurry)) / mix(.85, .4, uHurry);
+  vec4 home = uHome[int(aSpot.z)];
+  float w = u * u * (3. - 2. * u);
+  vec3 at = mix(p + vec3(0., aNow.x * 1.9, 0.), vec3(home.x, 3.3, home.z), w);
+  at.y += .9 * sin(3.1416 * w);
+  gl_Position = u > 0. && u < 1. ? seen(at) : vec4(2., 2., 2., 1.);
+  gl_PointSize = uPixel * clamp(40. / gl_Position.w, 1., 3.6);
+  vInk = vec4(mix(vec3(1., .5, .5), vec3(1., .93, .88), u), uTalk * smoothstep(0., .1, u) * smoothstep(1., .8, u));
+}`, HEADS[1]];
+// What a region says to the plant, five times a second.
+const SUMS = [HEAD + `
+uniform float uTalk, uHurry;
+out vec4 vInk;
+void main() {
+  int region = gl_VertexID / 5; float n = float(region);
+  float u = fract(uTime + float(gl_VertexID % 5) / 5. + hash(n) * .2);
+  vec4 home = uHome[region]; vec4 mood = uMood[region];
+  float th = atan(home.z, home.x) + 1.57, w = u * (1. - u) * 1.6;
+  vec3 at = mix(vec3(home.x, 3.3, home.z), vec3(0., uCore, 0.), u * u) + w * vec3(cos(th), .9, sin(th));
+  gl_Position = mood.x > .01 ? vec4(2., 2., 2., 1.) : seen(at);
+  gl_PointSize = uPixel * clamp(120. / gl_Position.w, 2.5, 8.);
+  vInk = vec4(vec3(1., .9, .84), uTalk * smoothstep(0., .1, u) * smoothstep(1., .9, u));
+}`, HEADS[1]];
 // What the batteries give: from each of them to its region, and from there to the plant.
 const FLOW = [HEAD + BATTERY + `
 out vec4 vInk;
@@ -173,10 +204,13 @@ function look(yaw, pitch, far, up) {
     back: new Float32Array([...x, 0, ...y, 0, ...z, 0, ...eye, 1]) };
 }
 
+/** The chapters, in the order of the page. */
+const FACE = 0, FLEET = 1, TALKS = 2, STORMS = 3, SILENT = 4, FAILS = 5, PLANT = 6, CLUSTER = 7;
 /** What the camera does in each chapter: its turn, its height as an angle, its distance, where it looks. */
 const SHOTS = [
   { yaw: -0.5, pitch: 0.5, far: 27, up: 1 },     // the face, which stands in front of it
   { yaw: 0.0, pitch: 0.5, far: 31, up: 0 },   // all batteries
+  { yaw: 0.3, pitch: 0.34, far: 25, up: 2.2 },   // their messages
   { yaw: 0.55, pitch: 0.4, far: 28, up: 1.6 },  // the storm
   { yaw: 1.15, pitch: 0.62, far: 28, up: 0.8 },  // silence
   { yaw: 1.7, pitch: 0.6, far: 22, up: 0.4 },   // a region fails
@@ -196,7 +230,7 @@ export async function grid(story) {
   const homes = comb(R, 1.92).map(([x, z], i) => [x + 0.22 * (chance(i, 71) - 0.5), z + 0.22 * (chance(i, 72) - 0.5)]);
 
   // Each battery beside the middle of its region.
-  const spot = new Float32Array(4 * N), now = new Float32Array(3 * N), want = new Float32Array(N);
+  const spot = new Float32Array(4 * N), now = new Float32Array(3 * N), want = new Float32Array(N), sent = new Float32Array(N).fill(-9), odd = new Uint8Array(N);
   for (let i = 0; i < N; i++) {
     const k = i % E, r = 0.9 * Math.sqrt((k + 0.5) / E), th = k * 2.39996 + chance(Math.floor(i / E), 73) * TAU;
     spot.set([r * Math.cos(th), r * Math.sin(th), Math.floor(i / E), Math.random()], 4 * i);
@@ -207,9 +241,9 @@ export async function grid(story) {
   const order = Array.from({ length: N }, (_, i) => i).sort((a, b) => turn(X(a), -Z(a)) - turn(X(b), -Z(b)));
   pixels.sort((a, b) => turn(...a) - turn(...b)).forEach((p, i) => faces.set(p, 2 * order[i]));
 
-  const prog = Object.fromEntries(Object.entries({ bars: BARS, heads: HEADS, flow: FLOW, storm: STORM, glow: GLOW, bolt: BOLT }).map(([n, s]) => [n, program(gl, s, R)]));
+  const prog = Object.fromEntries(Object.entries({ bars: BARS, heads: HEADS, flow: FLOW, talk: TALK, sums: SUMS, storm: STORM, glow: GLOW, bolt: BOLT }).map(([n, s]) => [n, program(gl, s, R)]));
   const buffer = (data, use = gl.STATIC_DRAW) => { const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, data, use); return b; };
-  const bSpot = buffer(spot), bFace = buffer(faces), bNow = buffer(now, gl.DYNAMIC_DRAW);
+  const bSpot = buffer(spot), bFace = buffer(faces), bNow = buffer(now, gl.DYNAMIC_DRAW), bSent = buffer(sent, gl.DYNAMIC_DRAW);
   const array = (parts) => {
     const v = gl.createVertexArray();
     gl.bindVertexArray(v);
@@ -218,6 +252,7 @@ export async function grid(story) {
   };
   const vBars = array([[0, buffer(new Float32Array([-1, 0, 1, 0, -1, 1, 1, 1])), 2, 0], [1, bSpot, 4, 1], [2, bFace, 2, 1], [3, bNow, 3, 1]]);
   const vHeads = array([[1, bSpot, 4, 0], [2, bFace, 2, 0], [3, bNow, 3, 0]]);
+  const vTalk = array([[1, bSpot, 4, 0], [2, bFace, 2, 0], [3, bNow, 3, 0], [4, bSent, 1, 0]]), vNone = array([]);
   const CLOUD = small ? 7000 : 18000;
   const vStorm = array([[1, buffer(Float32Array.from({ length: 4 * CLOUD }, Math.random)), 4, 0]]);
   const vGlow = array([[0, buffer(new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1])), 2, 0]]);
@@ -227,17 +262,64 @@ export async function grid(story) {
   const fleet = new Worker(new URL('fleet.js', import.meta.url), { type: 'module' });
   const heardOut = story.querySelector('[data-heard]'), powerOut = story.querySelectorAll('[data-power]');
   const gotOut = story.querySelectorAll('[data-got]');
-  let kw = 0, heard = 0, shown = 0, got = 0, counted = 0;
+  const rateOut = story.querySelectorAll('[data-rate]'), rushButton = story.querySelector('[data-rush]'), rushOut = story.querySelector('[data-rushed]');
+  let kw = 0, heard = 0, rate = 0, paced = 0, hurry = 0, rushing = false, fresh = false, shown = 0, got = 0, counted = 0;
   const wayOut = story.querySelector('[data-way]');
   fleet.onmessage = ({ data }) => {
     if (data.failed) { document.documentElement.classList.add('no-live'); return; }
-    for (let i = 0; i < N; i++) want[i] = data.seen[i];
+    if (data.rushed) { rushed(data.rushed); return; }
+    for (let i = 0; i < N; i++) {
+      const x = data.seen[i], bit = x >> 11;
+      want[i] = x & 2047;
+      if (x && bit !== odd[i]) { odd[i] = bit; sent[i] = time; fresh = true; }
+    }
+    if (data.home && data.home.number === picked) tag.tell(data.home);
+    // Every battery reports once a second, and full speed is counted by the clock.
+    rate = data.rate || rate;
     heard = data.heard; kw = data.kw; got = data.got;
     story.classList.add('alive');
     heardOut.textContent = heard.toLocaleString('en-US');
     if (calm.matches) wake();
   };
   fleet.postMessage({ open: [R, E] });
+  /** All of them as fast as they can, for four seconds. */
+  rushButton.addEventListener('click', () => { rushing = true; rushButton.disabled = true; rushButton.textContent = 'Counting …'; rushOut.textContent = ''; fleet.postMessage({ rush: true }); wake(); });
+  function rushed(n) {
+    rushing = false; rushButton.disabled = false; rushButton.textContent = 'Once more';
+    rushOut.textContent = `Your browser: ${(Math.round(n / 1000) * 1000).toLocaleString('en-US')} messages a second.`;
+  }
+
+  // One battery can be asked.
+  let picked = -1;
+  const tag = {
+    el: story.querySelector('.tag'),
+    tell({ number, charge, got }) {
+      this.el.querySelector('b').textContent = `Battery ${(number + 1).toLocaleString('en-US')}`;
+      this.el.querySelector('[data-charge]').textContent = `${Math.round(charge / 10)} % full`;
+      this.el.querySelector('[data-sent]').textContent = `${got.toLocaleString('en-US')} ${got === 1 ? 'message' : 'messages'} sent to region ${Math.floor(number / E) + 1}`;
+      this.el.hidden = false;
+    },
+    /** Beside its battery, wherever the camera goes. */
+    place() {
+      if (picked < 0) return;
+      const at = onScreen(picked);
+      const box = this.el.firstElementChild, room = canvas.clientWidth - 8 - at[0] - 30 - box.offsetWidth;
+      this.el.style.transform = `translate(${at[0]}px, ${at[1]}px)`;
+      box.style.transform = `translateX(${Math.min(0, room)}px)`;
+    },
+  };
+  function pick(i) { picked = i; if (i < 0) tag.el.hidden = true; fleet.postMessage({ ask: i }); wake(); }
+  /** Where the top of a battery is in the window, in pixels. */
+  function onScreen(i) {
+    const a = [X(i), now[3 * i] * 1.9, Z(i)], v = cam.view;
+    const e = [0, 1, 2].map((r) => v[r] * a[0] + v[4 + r] * a[1] + v[8 + r] * a[2] + v[12 + r]);
+    return [((proj[0] * e[0]) / -e[2] + shift[0] + 1) / 2 * canvas.clientWidth, (1 - (proj[5] * e[1]) / -e[2] - shift[1]) / 2 * canvas.clientHeight];
+  }
+  function nearest(x, y) {
+    let best = -1, far = 40 ** 2;
+    for (let i = 0; i < N; i++) { const [a, b] = onScreen(i), d = (a - x) ** 2 + (b - y) ** 2; if (d < far) { far = d; best = i; } }
+    return best;
+  }
   const LIVE = 0, FILL = 1, GIVE = 2, CUT = 3, BACK = 4, BREAK = 5;
   const tell = (list, what) => { if (list.length) fleet.postMessage({ tell: list, what }); };
   const command = (list, what) => fleet.postMessage({ order: list, what });
@@ -250,7 +332,7 @@ export async function grid(story) {
 
   /** Who is below the storm is told to fill up, or loses its line. */
   function strike() {
-    const what = chapter === 2 ? 1 : chapter === 3 ? 2 : 0, to = [[], [], [], [], []];
+    const what = chapter === STORMS ? 1 : chapter === SILENT ? 2 : 0, to = [[], [], [], [], []];
     for (let i = 0; i < N; i++) {
       const inside = what && storm.power > 0.4 && (X(i) - storm.x) ** 2 + (Z(i) - storm.z) ** 2 < storm.size ** 2;
       const is = inside ? what : 0;
@@ -335,15 +417,16 @@ export async function grid(story) {
   story.addEventListener('pointermove', (e) => {
     const r = canvas.getBoundingClientRect();
     mouse[0] = ((e.clientX - r.left) / r.width) * 2 - 1; mouse[1] = 1 - ((e.clientY - r.top) / r.height) * 2;
-    if (chapter === 2 || chapter === 3) { const p = ground(e); if (p && Math.hypot(...p) < 15) { storm.to = p; idle = time; } }
+    if (chapter === STORMS || chapter === SILENT) { const p = ground(e); if (p && Math.hypot(...p) < 15) { storm.to = p; idle = time; } }
   });
   story.addEventListener('pointerleave', () => { mouse[0] = mouse[1] = 9; });
   story.addEventListener('click', (e) => {
     if (e.target.closest('button, a')) return;
+    if (chapter === FLEET || chapter === TALKS) { const r = canvas.getBoundingClientRect(); pick(nearest(e.clientX - r.left, e.clientY - r.top)); return; }
     const p = ground(e);
     if (!p) return;
-    if (chapter === 2 || chapter === 3) { storm.to = p; idle = time; }
-    if (chapter !== 4) return;
+    if (chapter === STORMS || chapter === SILENT) { storm.to = p; idle = time; }
+    if (chapter !== FAILS) return;
     const i = homes.reduce((best, h, k) => (Math.hypot(h[0] - p[0], h[1] - p[1]) < Math.hypot(homes[best][0] - p[0], homes[best][1] - p[1]) ? k : best), 0);
     if (Math.hypot(homes[i][0] - p[0], homes[i][1] - p[1]) < 1.4) fail(i);
   });
@@ -353,10 +436,11 @@ export async function grid(story) {
     chapter = to;
     chapters.forEach((c, i) => c.classList.toggle('here', i === to));
     story.dataset.at = to;
-    if (to === 5 && was !== 5) give(true);
-    if (was === 5 && to !== 5) give(false);
-    if (to === 4 && !calm.matches) setTimeout(() => { if (chapter === 4) fail(12); }, 900);
-    if (to === 6 && dead < 0 && !calm.matches) setTimeout(() => { if (chapter === 6 && dead < 0) flip(0); }, 1600);
+    if (to !== FLEET && to !== TALKS && picked >= 0) pick(-1);
+    if (to === PLANT && was !== PLANT) give(true);
+    if (was === PLANT && to !== PLANT) give(false);
+    if (to === FAILS && !calm.matches) setTimeout(() => { if (chapter === FAILS) fail(12); }, 900);
+    if (to === CLUSTER && dead < 0 && !calm.matches) setTimeout(() => { if (chapter === CLUSTER && dead < 0) flip(0); }, 1600);
   }
 
   let struck = 0;
@@ -369,7 +453,7 @@ export async function grid(story) {
     if (near !== chapter) enter(near);
 
     // The storm
-    const wants = chapter === 2 || chapter === 3 ? 1 : 0;
+    const wants = chapter === STORMS || chapter === SILENT ? 1 : 0;
     storm.power = still ? wants : mix(storm.power, wants, 1 - Math.exp(-dt * 1.8));
     const goalAt = still ? storm.to ?? [1, 1] : storm.to && time - idle < 6 ? storm.to : [5.5 * Math.sin(time * 0.24 + 4), 4.5 * Math.sin(time * 0.37)];
     const pull = still ? 1 : 1 - Math.exp(-dt * 1.5);
@@ -389,6 +473,9 @@ export async function grid(story) {
     // The count runs between two reports, and never ahead of them.
     counted = still ? got : Math.min(got, mix(counted, got, 1 - Math.exp(-dt * 6)));
     gotOut.forEach((p) => { p.textContent = Math.floor(counted).toLocaleString('en-US'); });
+    paced = still || Math.abs(rate - paced) < 1 ? rate : mix(paced, rate, 1 - Math.exp(-dt * 6));
+    rateOut.forEach((p) => { p.textContent = (rushing ? Math.round(paced / 1000) * 1000 : Math.round(paced)).toLocaleString('en-US'); });
+    hurry = still ? 0 : mix(hurry, rushing ? 1 : 0, 1 - Math.exp(-dt * 4));
     // Homes that fill up take more than the others give.
     powerOut.forEach((p) => { p.textContent = Math.abs(shown / 1000).toFixed(1); });
     wayOut.textContent = shown < 0 ? 'from the grid' : 'to the grid';
@@ -398,7 +485,7 @@ export async function grid(story) {
       const t = time - m.broke;
       m.burst = t < 2.1 ? smooth(0, 0.35, t) * (1 - smooth(1.6, 2.1, t)) : 0;
       m.flash = Math.max(m.flash * Math.exp(-dt * 3), t < 2.6 && t > 1.9 ? 1 - (t - 1.9) / 0.7 : 0);
-      const light = f > 5.5 && !nodes[on[i]] ? 0.13 : 1;
+      const light = f > CLUSTER - 0.5 && !nodes[on[i]] ? 0.13 : 1;
       m.light = still ? light : mix(m.light, light, 1 - Math.exp(-dt * 6));
     }
     for (let i = 0; i < N; i++) {
@@ -421,12 +508,12 @@ export async function grid(story) {
     for (const key of ['yaw', 'pitch', 'far', 'up']) shot[key] = mix(a[key], b[key], u);
     const tall = H > W, morph = smooth(0.12, 0.95, f);
     const sway = calm.matches ? 0 : 0.09 * Math.sin(time * 0.13);
-    cam = look(shot.yaw + sway, shot.pitch + (tall ? 0.16 : 0), shot.far * (tall ? 1.42 : 1), shot.up);
-    const late = smooth(5.4, 5.9, f), lens = (tall ? mix(1, 0.72, late) : 1) / Math.tan(0.36);
+    cam = look(shot.yaw + sway, shot.pitch + (tall ? 0.16 : 0), shot.far * (tall ? 1.42 + 0.25 * (1 - Math.min(1, Math.abs(f - TALKS))) : 1), shot.up);
+    const late = smooth(6.4, 6.9, f), lens = (tall ? mix(1, 0.72, late) : 1) / Math.tan(0.36);
     proj = new Float32Array([(lens * H) / W, 0, 0, 0, 0, lens, 0, 0, 0, 0, -1.0033, -1, 0, 0, -0.4007, 0]);
-    shift = tall ? [0, mix(0.3, 0.46, late)] : [mix(0.3, 0.34, late) * morph, 0.02];
+    shift = tall ? [0, mix(0.3 + 0.1 * (1 - Math.min(1, Math.abs(f - TALKS))), 0.46, late)] : [mix(mix(0.3, 0.4, smooth(1, 2, f) * (1 - smooth(2, 3, f))), 0.34, late) * morph, 0.02];
     // Three programs
-    const three = smooth(5.15, 5.85, f);
+    const three = smooth(6.15, 6.85, f);
     for (let r = 0; r < R; r++) {
       const [x, z] = homes[r], s = here(r), m = mood[r];
       uHome.set([mix(x, s[0], three), s[2] * three + 2.5 * Math.sin(Math.PI * three) * chance(r, 75), mix(z, s[1], three), mix(1, 0.66, three)], 4 * r);
@@ -434,7 +521,10 @@ export async function grid(story) {
     }
     const faceTall = tall ? 2.35 : 3.6, D = 10, half = D / lens, side = (half * W) / H;
     const uFace = tall ? [0, half * 0.44, faceTall * 0.6, D] : [side * 0.48, -half * 0.03, faceTall * 0.8, D];
-    const flow = f < 0.9 ? 0 : mix(0.05, giving ? 1 : 0.1, smooth(4.3, 5, f)) * (1 - three);
+    const flow = f < 5.2 ? 0 : mix(0, giving ? 1 : 0.1, smooth(5.3, 6, f)) * (1 - three);
+
+    // The messages are always there, and brightest where the page speaks of them.
+    const talk = calm.matches ? 0 : mix(0.3, 1, smooth(1.3, 2, f) * (1 - smooth(2.1, 2.7, f))) * smooth(0.95, 1.3, f) * (1 - smooth(5.2, 5.8, f));
 
     gl.viewport(0, 0, W, H);
     gl.clearColor(0.043, 0.043, 0.051, 1); gl.clear(gl.COLOR_BUFFER_BIT);
@@ -454,6 +544,8 @@ export async function grid(story) {
       if (at.uTime) gl.uniform1f(at.uTime, time);
       if (at.uPixel) gl.uniform1f(at.uPixel, pixel);
       if (at.uFlow) gl.uniform1f(at.uFlow, flow);
+      if (at.uTalk) gl.uniform1f(at.uTalk, talk);
+      if (at.uHurry) gl.uniform1f(at.uHurry, hurry);
       if (at.uCore) gl.uniform1f(at.uCore, 7);
       if (at.uStorm) gl.uniform4f(at.uStorm, storm.x, storm.z, storm.size, storm.power);
       if (at.uBolt) gl.uniform1f(at.uBolt, storm.bolt);
@@ -464,12 +556,18 @@ export async function grid(story) {
     if (morph > 0) { use(prog.bars); gl.bindVertexArray(vBars); gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, N); }
     use(prog.heads); gl.bindVertexArray(vHeads); gl.drawArrays(gl.POINTS, 0, N);
     gl.blendEquation(gl.FUNC_ADD);
+    if (talk > 0) {
+      if (fresh) { fresh = false; gl.bindBuffer(gl.ARRAY_BUFFER, bSent); gl.bufferSubData(gl.ARRAY_BUFFER, 0, sent); }
+      use(prog.talk); gl.bindVertexArray(vTalk); gl.drawArrays(gl.POINTS, 0, N);
+      use(prog.sums); gl.bindVertexArray(vNone); gl.drawArrays(gl.POINTS, 0, 5 * R);
+      gl.bindVertexArray(vHeads);
+    }
     if (flow > 0) { use(prog.flow); gl.drawArrays(gl.POINTS, 0, N); }
     if (storm.power > 0.02) {
       use(prog.storm); gl.bindVertexArray(vStorm); gl.drawArrays(gl.POINTS, 0, CLOUD);
       if (storm.bolt > 0.05) { use(prog.bolt); gl.bindVertexArray(vBolt); gl.drawArrays(gl.LINE_STRIP, 0, 40); }
     }
-    const core = smooth(4.4, 5, f) * (1 - three);
+    const core = Math.max(smooth(5.4, 6, f), 0.3 * smooth(1.3, 2, f) * (1 - smooth(2.1, 2.7, f))) * (1 - three);
     if (core > 0) {
       const at = use(prog.glow); gl.bindVertexArray(vGlow);
       gl.uniform4f(at.uGlow, 0, 7, 0, core * (2.6 + 3.6 * clamp(shown / (N * 3.4)) + (calm.matches ? 0 : 0.12 * Math.sin(time * 6)))); gl.uniform4f(at.uInk, 0.86, 0.12, 0.23, 0.95 * core);
@@ -479,7 +577,7 @@ export async function grid(story) {
   function frame(t) {
     const dt = clamp((t - last) / 1000, 0, 0.05);
     last = t;
-    step(dt); draw();
+    step(dt); draw(); tag.place();
     if (running && !calm.matches) requestAnimationFrame(frame); else running = false;
   }
   function wake() { if (running || !inView || document.hidden) return; running = true; last = performance.now(); requestAnimationFrame(frame); }

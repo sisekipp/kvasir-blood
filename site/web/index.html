@@ -34,7 +34,8 @@
 <div class="story" data-at="0">
   <div class="sky-holder"><canvas class="sky" aria-hidden="true"></canvas>
     <dl class="meter" aria-hidden="true"><div><dt>homes report</dt><dd data-heard>0</dd></div><div><dt data-way>to the grid</dt><dd><span data-power>0.0</span> MW</dd></div></dl>
-    <p class="pill" aria-hidden="true"><b data-many-actors>25,000</b> <span>actors running in your browser<br><span data-got>0</span> messages so far</span></p>
+    <p class="pill" aria-hidden="true"><b data-many-actors>25,000</b> <span>actors running in your browser<br><span data-rate>0</span> messages a second</span></p>
+    <p class="tag" aria-hidden="true" hidden><span><b>Battery</b><span data-charge></span><br><span data-sent></span></span></p>
   </div>
   <section class="chapter hero here">
     <div class="wrap">
@@ -49,6 +50,14 @@
     <h2><span data-many-actors>25,000</span> batteries. <mark>All of them actors.</mark></h2>
     <p>An actor is a small worker with a memory of its own. It does one thing at a time, and it talks to others only by message. So thousands work side by side, and none can spoil what belongs to another.</p>
     <p class="fine">Each battery here is one of them, and it reports every second. There is no server behind it: Kvasir runs in this page. Only the homes are made up.</p>
+  </div></section>
+  <section class="chapter" id="messages"><div class="wrap">
+    <h2>They only talk <mark>by message.</mark></h2>
+    <p class="huge rate"><span data-rate>0</span> <small>a second</small></p>
+    <p>Each light is one: from a battery to its region, and from there to the plant. <span class="touch">Touch a battery and see what it has sent.</span></p>
+    <div class="play"><button data-rush>Full speed</button></div>
+    <p class="result" data-rushed aria-live="polite"></p>
+    <p class="fine">At full speed nobody waits for the next second. Here it is one thread in a browser, and <a href="#speed">a program of its own is much faster</a>.</p>
   </div></section>
   <section class="chapter" id="storm"><div class="wrap">
     <h2>A storm comes. <mark>They fill up.</mark></h2>
@@ -168,7 +177,7 @@
   </div>
 </section>
 
-<section class="fast">
+<section class="fast" id="speed">
   <div class="wrap">
     <p class="big">23 million</p>
     <h2>messages a second.</h2>

@@ -13,6 +13,7 @@ enum Msg {
     Joins(kvasir.actor.Ref<Msg>), All(Plan), Break,
     Sum { area: u32, heard: u32, watts: i64 },
     Seen { area: u32, got: u64, charges: Vec<u32> }, Ask(kvasir.actor.Reply<Msg>), Total { heard: u32, watts: i64 },
+    About { number: u32, reply: kvasir.actor.Reply<Msg> }, Home { charge: u32, got: u32 },
 }
 impl kvasir.actor.Protocol<Msg> for Msg { fn wrap(move m: Self) -> Msg { move m } }
 
@@ -37,6 +38,8 @@ fn battery(mut b: Battery, e: kvasir.actor.Event<Msg, Broken>, c: kvasir.actor.C
 
 const REPORT: u64 = 1
 const SHOW: u64 = 2
+/// Added to what the page sees of a battery after every other message, so that it notices each of them.
+const ODD: u32 = 2048
 /// Full, in thousandths.
 const FULL: u32 = 1000
 /// What a home keeps for itself.
@@ -74,8 +77,8 @@ fn Battery.run(mut b: Battery) -> i32 {
 fn usual_of(number: u32) -> u32 { 230 + number / 250 * 7907 % 400 + number * 7907 % 130 }
 
 @derive(Copy, Eq, Hash, Show) struct Broken {}
-/// What a region knows of a battery, and since when.
-@derive(Copy, Eq, Hash, Show) struct Last { at: u64, charge: u32, watts: i32 }
+/// What a region knows of a battery, since when, and how many messages it has taken from it.
+@derive(Copy, Eq, Hash, Show) struct Last { at: u64, charge: u32, watts: i32, got: u32 }
 @derive(Eq, Hash, Show) struct Region { area: u32, page: kvasir.actor.Ref<Msg>, plant: kvasir.actor.Ref<Msg>, homes: Vec<kvasir.actor.Ref<Msg>>, last: Vec<Last>, got: u64 }
 /// What the plant knows of a region, and since when.
 @derive(Copy, Eq, Hash, Show) struct Known { at: u64, heard: u32, watts: i64 }
@@ -88,8 +91,12 @@ fn area(mut r: Region, move e: kvasir.actor.Event<Msg, Broken>, c: kvasir.actor.
         .Started => { let _ = c.set_ticks(SHOW, std.time.millis(200)) }
         .Message(.Reading { number, charge, watts }) => {
             let i = number.to_u64() % r.last.len()
-            r.last[i] = Last { at: now + 1, charge, watts }
+            r.last[i] = Last { at: now + 1, charge, watts, got: r.last[i].got + 1 }
             r.got += 1
+        }
+        .Message(.About { number, reply }) => {
+            let x = r.last[number.to_u64() % r.last.len()]
+            let _ = c.answer(move reply, Msg.Home { charge: x.charge, got: x.got })
         }
         .Message(.Joins(home)) => r.homes.push(home)
         .Message(.All(plan)) => for h in r.homes { let _ = c.tell(h, Msg.Follow(plan)) }
@@ -99,7 +106,7 @@ fn area(mut r: Region, move e: kvasir.actor.Event<Msg, Broken>, c: kvasir.actor.
             let watts: i64 = 0
             let charges: Vec<u32> = Vec.with_capacity(r.last.len())
             for x in r.last {
-                if x.at > 0 && now < x.at + SILENT { heard += 1; watts += x.watts.to_i64(); charges.push(x.charge + 1) } else { charges.push(0) }
+                if x.at > 0 && now < x.at + SILENT { heard += 1; watts += x.watts.to_i64(); charges.push(x.charge + 1 + x.got % 2 * ODD) } else { charges.push(0) }
             }
             let _ = c.tell(r.plant, Msg.Sum { area: r.area, heard, watts })
             let _ = c.tell(r.page, Msg.Seen { area: r.area, got: r.got, charges: move charges })
@@ -140,10 +147,10 @@ impl kvasir.actor.App<Unit, Msg, Broken> for Fleet {
         if ok { .Ok(.Continue) } else { .Err(Broken {}) }
     }
     fn decide(_app: Self, _a: Unit, _f: Broken, _past: kvasir.actor.Past) -> kvasir.actor.Directive { .Restart { after: std.time.millis(1800) } }
-    /// A region that starts again knows nothing. Its batteries tell it within a second.
+    /// A region that starts again knows nothing but how many messages there were. Its batteries tell it within a second.
     fn renew(_app: Self, move a: Unit) -> Unit {
         match move a {
-            .Region(r) => { let x = move r; for i in 0..x.last.len() { x.last[i] = Last { at: 0, charge: 0, watts: 0 } }; .Region(move x) }
+            .Region(r) => { let x = move r; for i in 0..x.last.len() { x.last[i] = Last { at: 0, charge: 0, watts: 0, got: x.last[i].got } }; .Region(move x) }
             other => move other
         }
     }
@@ -154,10 +161,12 @@ impl kvasir.actor.App<Unit, Msg, Broken> for Fleet {
 linear struct FleetStage {
     r: kvasir.actor.Rehearsal<Fleet, Unit, Msg, Broken>, plant: kvasir.actor.Ref<Msg>,
     regions: Vec<kvasir.actor.Ref<Msg>>, homes: Vec<kvasir.actor.Ref<Msg>>,
-    /// What the regions have said: 0 for a battery that is silent, otherwise its charge and 1.
+    /// What the regions have said: 0 for a battery that is silent, otherwise its charge and 1, and `ODD`.
     seen: Vec<u32>, said: Vec<u64>, heard: u32, watts: i64,
     /// How many messages of its batteries each region has taken.
     got: Vec<u64>,
+    /// The battery that was asked about: its charge, and how many messages it has sent.
+    home: (u32, u32),
 }
 
 /// `regions` times `each` batteries. They start one after the other within a second, so that they do
@@ -177,7 +186,7 @@ fn FleetStage.new(regions: u64, each: u64) -> FleetStage {
         said.push(0)
         got.push(0)
         let last: Vec<Last> = []
-        for _ in 0..each { last.push(Last { at: 0, charge: 0, watts: 0 }); seen.push(0); homes.push(plant) }
+        for _ in 0..each { last.push(Last { at: 0, charge: 0, watts: 0, got: 0 }); seen.push(0); homes.push(plant) }
         all.push(r.start(Unit.Region(Region { area: i.to_u32(), page: r.me().self_ref(), plant, homes: [], last: move last, got: 0 })))
     }
     r.settle()
@@ -191,7 +200,7 @@ fn FleetStage.new(regions: u64, each: u64) -> FleetStage {
         }
         r.advance(std.time.nanos(1_000_000_000 / each))
     }
-    let s = FleetStage { r, plant, regions: move all, homes: move homes, seen: move seen, said: move said, heard: 0, watts: 0, got: move got }
+    let s = FleetStage { r, plant, regions: move all, homes: move homes, seen: move seen, said: move said, heard: 0, watts: 0, got: move got, home: (0, 0) }
     s.listen()
     s
 }
@@ -204,6 +213,7 @@ fn FleetStage.listen(mut s: FleetStage) {
     while move s.r.next() is .Some(e) {
         match move e {
             .Message(.Seen { area, got, charges }) => { s.got[area.to_u64()] = got; s.said[area.to_u64()] = s.r.now(); let from = area.to_u64() * charges.len(); for i in 0..charges.len() { s.seen[from + i] = charges[i] } }
+            .Answered { msg: .Home { charge, got }, .. } => s.home = (charge, got)
             .Answered { msg: .Total { heard, watts }, .. } => { s.heard = heard; s.watts = watts }
             _ => {}
         }
@@ -213,6 +223,15 @@ fn FleetStage.listen(mut s: FleetStage) {
     for i in 0..s.said.len() { if s.r.now() > s.said[i] + LOST { for k in 0..each { s.seen[i * each + k] = 0 } } }
 }
 fn FleetStage.pass(mut s: FleetStage, ms: u32) { s.r.advance(std.time.millis(ms.to_i64())); s.listen() }
+/// Asks the region of a battery about it.
+fn FleetStage.about(mut s: FleetStage, number: u64) -> (u32, u32) {
+    let each = s.homes.len() / s.regions.len()
+    let home = number.to_u32()
+    let _ = s.r.ask(s.regions[number / each], std.time.seconds(1), { move reply: kvasir.actor.Reply<Msg> => Msg.About { number: home, reply: move reply } })
+    s.home = (0, 0)
+    s.listen()
+    s.home
+}
 /// To one battery.
 fn FleetStage.tell(s: FleetStage, number: u64, move m: Msg) { if number < s.homes.len() { let _ = s.r.me().tell(s.homes[number], move m) } }
 /// To a region, which passes it on to its batteries.
