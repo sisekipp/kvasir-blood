@@ -39,7 +39,7 @@ Pekko describes [rolling updates](https://pekko.apache.org/docs/pekko/1.0/additi
 
 ### Modified Capabilities
 
-None. What the cluster promises about [leaving](../../specs/actor-cluster/spec.md) stays as it is.
+None. What the cluster promises about [leaving](../../../specs/actor-cluster/spec.md) stays as it is.
 
 ## Impact
 

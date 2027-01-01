@@ -42,7 +42,7 @@ With that one release is enough. Without levels it takes two: the first one lear
 - It never falls. If nobody is there, it stays. It is on the page, and so in every notebook.
 - Whoever wants to join has to understand the level. Otherwise it is not taken in. There is no new verdict for it, because an old program would not know it. The asker gets the page and sees by itself that it does not fit: `TooOld` or `TooNew`. The leader says `Refuses`.
 
-**Why this is safe.** Who owns a slot and which level holds are on the same page, and pages have an order. An owner has written something in the way of level 2 because its page said so. The next owner becomes one by a later page, so that one says at least 2. Nobody has to wait for anybody, and no message is needed. We checked this with a model of up to three nodes that join, leave, crash, vote and learn of pages late: 2.2 million states ([`level_model_tests.blood`](../../../cluster/level_model_tests.blood)). Ten planted mistakes are found, among them:
+**Why this is safe.** Who owns a slot and which level holds are on the same page, and pages have an order. An owner has written something in the way of level 2 because its page said so. The next owner becomes one by a later page, so that one says at least 2. Nobody has to wait for anybody, and no message is needed. We checked this with a model of up to three nodes that join, leave, crash, vote and learn of pages late: 2.2 million states ([`level_model_tests.blood`](../../../../cluster/level_model_tests.blood)). Ten planted mistakes are found, among them:
 
 - The level rises as soon as one node understands it.
 - Anybody can join, or an old program can still vote.
@@ -122,7 +122,7 @@ It works without the old types. Both checks change something in the JSON, a fiel
 
 Its limit: it knows only what occurs in the samples. A field that no sample has is reported although the old version knows it. So it errs on the safe side.
 
-For messages, Blood has such a check already: `proto.gen.check_breaking`, and [a test](../../../examples/town_tests.blood) uses it.
+For messages, Blood has such a check already: `proto.gen.check_breaking`, and [a test](../../../../examples/town_tests.blood) uses it.
 
 ## 9. Kvasir itself
 

@@ -1,6 +1,6 @@
 Package {
     name: "kvasir.cluster.files"
-    version: "0.1.0"
+    version: "0.3.0"
     deps: [Dep { name: "kvasir.cluster", caps: [.Clock, .Net, .Random, .Scheduler] }]
     caps: [.Clock, .Fs, .Net, .Random, .Scheduler]
     test_caps: [.Clock, .Fs, .Scheduler, .Stdio]
