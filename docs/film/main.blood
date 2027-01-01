@@ -1,26 +1,35 @@
-/// The film in the README: what goes wrong without actors, and what they do about it. What it shows
-/// is taken from the repository: the account of the README, the tellers of
-/// `examples/savings_tests.blood` with all of their situations, and the measurements. 120 BPM.
+/// The film in the README: a power plant made of 25,000 batteries, each of them an actor, and then what
+/// an actor is good for. The first half is the picture of the website, recorded while the actors run
+/// (`grid.js`). The rest is taken from the repository as well: the battery of `site/live/fleet.blood`,
+/// the givers of `site/live/orders.blood` with all of their situations, and the measurement. 120 BPM.
 namespace bloodshot.kvasir
 
 priv const W: f32 = 960.0
 
 // Where the scenes begin, in milliseconds. Every one is on a beat. A new scene goes between two of
 // them, gets its line in `Film.draw`, and everything after it moves.
-priv const HELPS: u64 = 4500
-priv const CODE: u64 = HELPS + 4500
-priv const FAILS: u64 = CODE + 3500
-priv const FULL: u64 = FAILS + 5500
-priv const ASK: u64 = FULL + 4000
-priv const TIMER: u64 = ASK + 4500
-priv const STREAM: u64 = TIMER + 4000
-priv const ORDERS: u64 = STREAM + 4500
+priv const FLEET: u64 = 3000
+priv const STORM: u64 = FLEET + 3000
+priv const SILENCE: u64 = STORM + 4000
+priv const FAILS: u64 = SILENCE + 6000
+priv const PLANT: u64 = FAILS + 3000
+priv const CLUSTER: u64 = PLANT + 4000
+priv const CODE: u64 = CLUSTER + 6000
+priv const TROUBLE: u64 = CODE + 4000
+priv const HELPS: u64 = TROUBLE + 4000
+priv const ORDERS: u64 = HELPS + 4000
 priv const FOUND: u64 = ORDERS + 3500
 priv const PROVED: u64 = FOUND + 3000
-priv const FAST: u64 = PROVED + 3500
-priv const SMALL: u64 = FAST + 2000
-priv const LOGO: u64 = SMALL + 2000
+priv const DISK: u64 = PROVED + 3500
+priv const FULL: u64 = DISK + 4500
+priv const ASK: u64 = FULL + 3000
+priv const STREAM: u64 = ASK + 3500
+priv const FAST: u64 = STREAM + 3000
+priv const LOGO: u64 = FAST + 2000
 priv const END: u64 = LOGO + 3000
+
+/// How much later the full mailbox, the question and the stream begin than they are drawn.
+priv const EARLY: u64 = 500
 
 priv const ANTON: u8 = 40u8
 priv const MONO: u8 = 41u8
@@ -129,6 +138,9 @@ pub struct Film {
     priv tagline: bloodshot.SvgDocument
     /// Lines that something else has to fit, 100 points high.
     priv type_w: Vec<Measure>
+    priv grid: bloodshot.VideoPlate
+    /// What the actors said in every tenth of a second: megawatts and messages so far.
+    priv said: Vec<(str, u64)>
 }
 
 priv fn Film.width(film: Film, text: str, pt: f32, face: u8) -> f32 {
@@ -208,9 +220,47 @@ priv fn closing(film: Film, mut v: ui.View<bloodshot.PreviewMsg>, mut st: bloods
     mono(mut v, mut st, "home", HOME, W * 0.5 - film.width(HOME, 19.0, MONO) * 0.5, 460.0, 19.0, grey(), soft(up(t, LOGO + 2000, 220)))
 }
 
+// ── The power plant ──────────────────────────────────────────────────────────
+
+priv fn thousands(n: u64) -> str {
+    if n < 1000 { return "$n" }
+    let rest = n % 1000
+    "${thousands(n / 1000)},${if rest < 10 { "00" } else if rest < 100 { "0" } else { "" }}$rest"
+}
+
+/// Two lines at the left of the picture, the second one on paper.
+priv fn words(film: Film, mut v: ui.View<bloodshot.PreviewMsg>, mut st: bloodshot.Stage, t: u64, from: u64, first: str, second: str, says: str) {
+    head(mut v, mut st, "g1", first, 56.0, 176.0, 62.0, paper(), t, from)
+    stressed(film, mut v, mut st, "g2", second, 56.0, 254.0, 62.0, t, from + 500)
+    mono(mut v, mut st, "g3", says, 56.0, 340.0, 18.0, paper(), soft(up(t, from + 1000, 200)))
+}
+
+priv fn grid(film: Film, mut v: ui.View<bloodshot.PreviewMsg>, mut st: bloodshot.Stage, t: u64, still: u64) {
+    st.video(film.grid, still, ui.Rect.new(0.0, 0.0, W, 540.0), 1.0)
+    let (power, messages) = film.said[std.num.min<u64>(still / at_ms(100), film.said.len() - 1)]
+    if t < at_ms(FLEET) { words(film, mut v, mut st, t, 0, "THIS FACE IS", "25,000 ACTORS.", "recorded while they run in a browser") }
+    else if t < at_ms(STORM) { words(film, mut v, mut st, t, FLEET, "25,000 BATTERIES.", "EACH ONE AN ACTOR.", "with a memory of its own") }
+    else if t < at_ms(SILENCE) { words(film, mut v, mut st, t, STORM, "A STORM COMES.", "THEY FILL UP.", "only the homes in its way get a message") }
+    else if t < at_ms(FAILS) { words(film, mut v, mut st, t, SILENCE, "LINES GO DOWN.", "THE REST GOES ON.", "who is silent is not counted") }
+    else if t < at_ms(PLANT) { words(film, mut v, mut st, t, FAILS, "A REGION FAILS.", "IT STARTS AGAIN.", "its messages have waited") }
+    else if t < at_ms(CLUSTER) {
+        head(mut v, mut st, "g1", "TOGETHER THEY ARE", 56.0, 86.0, 62.0, paper(), t, PLANT)
+        stressed(film, mut v, mut st, "g2", "A POWER PLANT.", 56.0, 164.0, 62.0, t, PLANT + 500)
+        let a = soft(up(t, PLANT + 500, 160))
+        text(mut v, mut st, "mw", power, 56.0, 258.0 - 170.0 * CAP_TOP, 170.0, ANTON, white(), a)
+        mono(mut v, mut st, "unit", "megawatts, added up by actors", 56.0, 426.0, 18.0, paper(), a)
+    } else {
+        head(mut v, mut st, "g1", "TOO LARGE FOR", 56.0, 130.0, 62.0, paper(), t, CLUSTER)
+        head(mut v, mut st, "g4", "ONE PROGRAM?", 56.0, 202.0, 62.0, paper(), t, CLUSTER + 250)
+        stressed(film, mut v, mut st, "g2", "TAKE THREE.", 56.0, 280.0, 62.0, t, CLUSTER + 750)
+        mono(mut v, mut st, "g3", "one is killed, the others take over", 56.0, 366.0, 18.0, paper(), soft(up(t, CLUSTER + 1500, 200)))
+    }
+    if t < at_ms(CLUSTER) { mono(mut v, mut st, "count", "${thousands(messages)} messages so far", 56.0, 484.0, 18.0, grey(), soft(up(t, 1000, 200))) }
+}
+
 // ── Two at the same time ─────────────────────────────────────────────────────
 
-/// Where the account and the two who pay in stand.
+/// Where the sum and the two who give stand.
 priv const MID: f32 = 480.0
 priv const ROW: f32 = 318.0
 
@@ -218,18 +268,19 @@ priv fn payers(mut v: ui.View<bloodshot.PreviewMsg>, mut st: bloodshot.Stage) {
     for k in 0..2 {
         let side: f32 = if k == 0 { -1.0 } else { 1.0 }
         disc(mut st, MID + side * 340.0, ROW, 54.0, 2 + k, paper(), 1.0)
-        mono(mut v, mut st, "who$k", if k == 0 { "Anna" } else { "Ben" }, MID + side * 340.0 - (if k == 0 { 24.0 } else { 18.0 }), ROW - 14.0, 20.0, ground(), 1.0)
+        mono(mut v, mut st, "who$k", if k == 0 { "home 1" } else { "home 2" }, MID + side * 340.0 - 36.0, ROW - 14.0, 20.0, ground(), 1.0)
     }
 }
 
-/// Words over the way between one of them and the account.
+/// Words over the way between one of them and the sum.
 priv fn over(film: Film, mut v: ui.View<bloodshot.PreviewMsg>, mut st: bloodshot.Stage, key: str, s: str, side: f32, y: f32, a: f32) {
     mono(mut v, mut st, key, s, MID + side * 198.0 - film.width(s, 20.0, MONO) * 0.5, y, 20.0, paper(), a)
 }
 
-/// Both read 0, and both write 100.
-priv fn trouble(film: Film, mut v: ui.View<bloodshot.PreviewMsg>, mut st: bloodshot.Stage, t: u64) {
-    text(mut v, mut st, "h1", "TWO PAY IN 100 EACH.", 56.0, 62.0 - 62.0 * CAP_TOP, 62.0, ANTON, paper(), 1.0)
+/// Both read 0, and both write 5.
+priv fn trouble(film: Film, mut v: ui.View<bloodshot.PreviewMsg>, mut st: bloodshot.Stage, now: u64) {
+    let t = now - at_ms(TROUBLE)
+    text(mut v, mut st, "h1", "TWO GIVE 5 KILOWATTS EACH.", 56.0, 62.0 - 62.0 * CAP_TOP, 62.0, ANTON, paper(), 1.0)
     let reads: u64 = 750
     let writes: u64 = 2000
     let swell = thump(t, writes) + thump(t, writes + 250)
@@ -240,9 +291,9 @@ priv fn trouble(film: Film, mut v: ui.View<bloodshot.PreviewMsg>, mut st: bloods
         let side: f32 = if k == 0 { -1.0 } else { 1.0 }
         let write = writes + 250 * k
         over(film, mut v, mut st, "r$k", "reads 0", side, ROW - 60.0, soft(up(t, reads + 125 * k, 140)) * (1.0 - up(t, 1400, 180)))
-        over(film, mut v, mut st, "w$k", "writes 100", side, ROW - 60.0, soft(up(t, 1620, 140)))
+        over(film, mut v, mut st, "w$k", "writes 5", side, ROW - 60.0, soft(up(t, 1620, 140)))
         if t >= at_ms(reads) && t < at_ms(1500) {
-            // What was read goes from the account to the one who asked.
+            // What was read goes from the sum to the one who asked.
             drop(mut st, MID + side * mix(110.0, 262.0, snap(t, reads + 125 * k, 420)), ROW, 40.0, -side * 1.5708, grey(), soft(up(t, reads + 125 * k, 80)))
         }
         if t >= at_ms(1500) && t < at_ms(write) {
@@ -250,14 +301,14 @@ priv fn trouble(film: Film, mut v: ui.View<bloodshot.PreviewMsg>, mut st: bloods
             drop(mut st, MID + side * mix(262.0, 92.0, u * u), ROW, 44.0, side * 1.5708, paper(), 1.0)
         }
     }
-    number(film, mut v, mut st, "bal", if t < at_ms(writes) { "0" } else { "100" }, MID, ROW, 80.0, white(), 1.0)
-    stressed(film, mut v, mut st, "h2", "100 IS GONE.", MID - film.width("100 IS GONE.", 62.0, ANTON) * 0.5, 446.0, 62.0, t, 2750)
+    number(film, mut v, mut st, "bal", if t < at_ms(writes) { "0" } else { "5" }, MID, ROW, 80.0, white(), 1.0)
+    stressed(film, mut v, mut st, "h2", "ONE IS NOT COUNTED.", MID - film.width("ONE IS NOT COUNTED.", 62.0, ANTON) * 0.5, 446.0, 62.0, t, 2750)
 }
 
 /// The same with an actor, which adds up what it gets.
 priv fn helps(film: Film, mut v: ui.View<bloodshot.PreviewMsg>, mut st: bloodshot.Stage, t: u64) {
-    head(mut v, mut st, "h1", "NOW THE ACCOUNT IS", 56.0, 62.0, 62.0, paper(), t, HELPS)
-    stressed(film, mut v, mut st, "h2", "AN ACTOR.", 56.0 + film.width("NOW THE ACCOUNT IS", 62.0, ANTON) + 30.0, 62.0, 62.0, t, HELPS + 250)
+    head(mut v, mut st, "h1", "NOW THE SUM IS", 56.0, 62.0, 62.0, paper(), t, HELPS)
+    stressed(film, mut v, mut st, "h2", "AN ACTOR.", 56.0 + film.width("NOW THE SUM IS", 62.0, ANTON) + 30.0, 62.0, 62.0, t, HELPS + 250)
     let first = HELPS + 2000
     let second = HELPS + 2500
     let come = HELPS + 1500
@@ -269,11 +320,11 @@ priv fn helps(film: Film, mut v: ui.View<bloodshot.PreviewMsg>, mut st: bloodsho
         let near = whip(t, HELPS + 1000, 500)
         let u = up(t, hit - 200, 200)
         if t < at_ms(hit) { drop(mut st, MID + side * (mix(262.0, 132.0, near) - 44.0 * u * u), ROW, 44.0, side * 1.5708, paper(), soft(up(t, HELPS + 750, 140))) }
-        over(film, mut v, mut st, "d$k", "Deposit(100)", side, ROW - 60.0, soft(up(t, HELPS + 750, 140)) * (1.0 - up(t, hit - 200, 200)))
+        over(film, mut v, mut st, "d$k", "Add { kw: 5 }", side, ROW - 60.0, soft(up(t, HELPS + 750, 140)) * (1.0 - up(t, hit - 200, 200)))
         if k == 1 { over(film, mut v, mut st, "wait", "waits", side, ROW + 34.0, soft(up(t, come, 140)) * (1.0 - up(t, hit - 200, 200))) }
     }
     disc(mut st, MID, ROW, 98.0 * (0.8 + 0.2 * snap(t, HELPS + 250, 300)) * (1.0 + 0.07 * (thump(t, HELPS + 250) + thump(t, first) + thump(t, second))), 1, red(), 1.0)
-    number(film, mut v, mut st, "bal", if t < at_ms(first) { "0" } else if t < at_ms(second) { "100" } else { "200" }, MID, ROW, 84.0, white(), 1.0)
+    number(film, mut v, mut st, "bal", if t < at_ms(first) { "0" } else if t < at_ms(second) { "5" } else { "10" }, MID, ROW, 84.0, white(), 1.0)
     let line = "ONE MESSAGE AT A TIME."
     let both = film.width(line, 50.0, ANTON) + 26.0 + film.width("NOTHING IS LOST.", 50.0, ANTON)
     head(mut v, mut st, "h3", line, MID - both * 0.5, 452.0, 50.0, paper(), t, HELPS + 2000)
@@ -282,38 +333,43 @@ priv fn helps(film: Film, mut v: ui.View<bloodshot.PreviewMsg>, mut st: bloodsho
 
 // ── What it looks like ───────────────────────────────────────────────────────
 
-/// The actor in the README, line by line.
-priv const SOURCE: [str; 14] = [
-    "struct Account { balance: u64 }"
-    "enum Msg { Deposit(u64), Withdraw(u64), Close }"
+/// The battery of `site/live/fleet.blood`. Only its long lines are broken.
+priv const SOURCE: [str; 19] = [
+    "struct Battery { number: u32, charge: u32, plan: Plan, online: bool, area: kvasir.actor.Ref<Msg> }"
     ""
-    "fn receive(mut a: Account, m: Msg) -> kvasir.actor.Next fails { Overdrawn } {"
-    "    match m {"
-    "        .Deposit(n) => a.balance += n"
-    "        .Withdraw(n) => {"
-    "            if n > a.balance { fail Overdrawn { missing: n - a.balance } }"
-    "            a.balance -= n"
+    "fn battery(mut b: Battery, e: kvasir.actor.Event<Msg, Broken>,"
+    "           c: kvasir.actor.Context<Unit, Msg, Broken>) needs { std.sys.Clock } {"
+    "    match e {"
+    "        .Started => { let _ = c.set_ticks(REPORT, std.time.seconds(1)) }"
+    "        .Message(.Follow(plan)) => b.plan = plan"
+    "        .Message(.Online(on)) => b.online = on"
+    "        .Timer { .. } => {"
+    "            let watts = b.run()"
+    "            if b.online {"
+    "                let number = b.number"
+    "                let charge = b.charge"
+    "                let _ = c.tell(b.area, .Reading { number, charge, watts })"
+    "            }"
     "        }"
-    "        .Close => { return .Stop }"
+    "        _ => {}"
     "    }"
-    "    .Continue"
     "}"
 ]
-priv const SOURCE_PT: f32 = 17.5
+priv const SOURCE_PT: f32 = 14.2
 /// A line, the part of it that gets a strip, what that is, and when.
 priv const NOTES: [(u64, u64, u64, str, u64); 4] = [
-    (0, 0, 31, "its state", 750), (1, 0, 47, "its messages", 1250), (3, 0, 10, "", 1750), (7, 31, 74, "", 2250)
+    (0, 0, 14, "", 750), (5, 30, 71, "its own clock", 1250), (6, 8, 48, "its messages", 1750), (13, 24, 74, "what it tells others", 2250)
 ]
 
-priv fn source_y(i: u64) -> f32 { 126.0 + 26.5 * i.to_f32() }
+priv fn source_y(i: u64) -> f32 { 118.0 + 21.0 * i.to_f32() }
 
 priv fn code(film: Film, mut v: ui.View<bloodshot.PreviewMsg>, mut st: bloodshot.Stage, t: u64) {
     head(mut v, mut st, "h1", "THIS IS", 56.0, 46.0, 50.0, paper(), t, CODE)
-    stressed(film, mut v, mut st, "h2", "AN ACTOR IN BLOOD.", 56.0 + film.width("THIS IS", 50.0, ANTON) + 26.0, 46.0, 50.0, t, CODE + 250)
+    stressed(film, mut v, mut st, "h2", "ONE OF THE 25,000.", 56.0 + film.width("THIS IS", 50.0, ANTON) + 26.0, 46.0, 50.0, t, CODE + 250)
     let cell = film.width("0", SOURCE_PT, MONO)
     for n in NOTES {
         let (i, from, to, what, at) = n
-        strip(mut st, 56.0 + cell * from.to_f32() - 5.0, source_y(i) - 1.0, cell * (to - from).to_f32() + 10.0, 25.0, i, wine(), snap(t, CODE + at, 260))
+        strip(mut st, 56.0 + cell * from.to_f32() - 5.0, source_y(i) - 1.0, cell * (to - from).to_f32() + 10.0, 20.0, i, wine(), snap(t, CODE + at, 260))
         if what.len() > 0 { mono(mut v, mut st, "n$i", what, 56.0 + cell * to.to_f32() + 24.0, source_y(i), SOURCE_PT, grey(), soft(up(t, CODE + at, 160))) }
     }
     for i in 0..SOURCE.len {
@@ -321,64 +377,50 @@ priv fn code(film: Film, mut v: ui.View<bloodshot.PreviewMsg>, mut st: bloodshot
     }
 }
 
-// ── A failure ────────────────────────────────────────────────────────────────
+// ── What is stored ───────────────────────────────────────────────────────────
 
-priv const VX: f32 = 660.0
-priv const VY: f32 = 356.0
-priv const VR: f32 = 104.0
-priv const BREAKS: u64 = FAILS + 1000
-priv const RESTART: u64 = BREAKS + 1500
-
-priv const NEXT: u64 = RESTART + 1000
-
-/// When a message is handled, and what it says.
-priv const MAIL: [(u64, str); 3] = [(BREAKS, "Withdraw(90)"), (NEXT, "Deposit(50)"), (NEXT + 500, "Deposit(10)")]
-
-priv fn mailbox(mut v: ui.View<bloodshot.PreviewMsg>, mut st: bloodshot.Stage, t: u64) {
-    for i in 0..3 {
-        let (hit, says) = MAIL[i]
-        if t >= at_ms(hit) { continue }
-        // Every message ahead of it holds it one place higher.
-        let ahead: f32 = 0.0
-        for k in 0..i { ahead += 1.0 - snap(t, MAIL[k].0, 260) }
-        let fall = up(t, hit - 170, 170)
-        let y = VY - 140.0 - 50.0 * ahead + 46.0 * fall * fall
-        let a = soft(up(t, FAILS + 80 * i, 140))
-        drop(mut st, VX, y, 36.0, 0.0, paper(), a)
-        mono(mut v, mut st, "m$i", says, VX + 26.0, y - 13.0, 20.0, paper(), a * (1.0 - fall))
-    }
-}
-
-priv fn fails(film: Film, mut v: ui.View<bloodshot.PreviewMsg>, mut st: bloodshot.Stage, t: u64) {
-    head(mut v, mut st, "f1", "SOMETHING FAILS?", 56.0, 86.0, 62.0, paper(), t, FAILS)
-    stressed(film, mut v, mut st, "f2", "IT STARTS AGAIN,", 56.0, 176.0, 62.0, t, RESTART - 250)
-    head(mut v, mut st, "f3", "KEEPS ITS STATE,", 56.0, 266.0, 62.0, paper(), t, RESTART + 250)
-    head(mut v, mut st, "f4", "AND ITS MESSAGES", 56.0, 338.0, 62.0, paper(), t, NEXT)
-    head(mut v, mut st, "f5", "HAVE WAITED.", 56.0, 410.0, 62.0, paper(), t, NEXT + 250)
-    mailbox(mut v, mut st, t)
-    mono(mut v, mut st, "renew", "your renew() decides what it keeps", VX - film.width("your renew() decides what it keeps", 17.0, MONO) * 0.5, 484.0, 17.0, grey(), soft(up(t, RESTART + 250, 160)))
-    if t >= at_ms(BREAKS) && t < at_ms(RESTART) {
-        let out = snap(t, BREAKS, 420) * (1.0 - whip(t, RESTART - 340, 340))
-        for i in 0..9 {
-            let a0 = 6.2831853 * i.to_f32() / 9.0
-            let a1 = 6.2831853 * (i + 1).to_f32() / 9.0
-            let mid = (a0 + a1) * 0.5
-            let far = out * (34.0 + 34.0 * chance(i, 21))
-            let cx = VX + far * std.f32.cos(mid)
-            let cy = VY + far * 0.8 * std.f32.sin(mid)
-            let r = VR * (1.0 - 0.34 * out)
-            st.fill_polygon([pt(cx, cy), pt(cx + r * std.f32.cos(a0), cy + r * std.f32.sin(a0)), pt(cx + r * 1.03 * std.f32.cos(mid), cy + r * 1.03 * std.f32.sin(mid)), pt(cx + r * std.f32.cos(a1), cy + r * std.f32.sin(a1))],
-                bloodshot.mix_color(red(), wine(), out), 1.0)
+/// The program is killed after it has confirmed a message, and finds it again.
+priv fn disk(film: Film, mut v: ui.View<bloodshot.PreviewMsg>, mut st: bloodshot.Stage, t: u64) {
+    head(mut v, mut st, "h1", "WHAT WAS CONFIRMED", 56.0, 62.0, 62.0, paper(), t, DISK)
+    stressed(film, mut v, mut st, "h2", "IS THERE.", 56.0 + film.width("WHAT WAS CONFIRMED", 62.0, ANTON) + 30.0, 62.0, 62.0, t, DISK + 3250)
+    let y: f32 = 300.0
+    let safe = DISK + 1000
+    let told = DISK + 1500
+    let killed = DISK + 2000
+    let back = DISK + 3000
+    disc(mut st, 130.0, y, 62.0 * (1.0 + 0.08 * thump(t, told)), 2, paper(), 1.0)
+    mono(mut v, mut st, "home", "home", 130.0 - 24.0, y - 14.0, 20.0, ground(), 1.0)
+    let r = 72.0 * (1.0 + 0.08 * thump(t, safe))
+    st.fill_polygon([pt(820.0 - r, y - r * 0.97), pt(820.0 + r * 0.98, y - r), pt(820.0 + r, y + r * 0.98), pt(820.0 - r * 0.97, y + r)], faint(), 1.0)
+    number(film, mut v, mut st, "saved", if t < at_ms(safe) { "0" } else { "5" }, 820.0, y, 70.0, white(), 1.0)
+    mono(mut v, mut st, "disk", "disk", 820.0 - 24.0, y + 92.0, 20.0, grey(), 1.0)
+    // To the actor, from there to the disk, and only then the answer.
+    let go = up(t, DISK + 250, 350)
+    if go > 0.0 && go < 1.0 { drop(mut st, mix(210.0, 370.0, go * go), y, 44.0, -1.5708, paper(), 1.0) }
+    let write = up(t, DISK + 650, 350)
+    if write > 0.0 && write < 1.0 { drop(mut st, mix(590.0, 730.0, write * write), y, 44.0, -1.5708, red(), 1.0) }
+    let yes = up(t, DISK + 1120, 380)
+    if yes > 0.0 && yes < 1.0 { drop(mut st, mix(370.0, 210.0, yes), y, 44.0, 1.5708, red(), 1.0) }
+    mono(mut v, mut st, "sure", "confirmed", 130.0 - 54.0, y + 82.0, 20.0, paper(), soft(up(t, told, 160)))
+    if t >= at_ms(killed) && t < at_ms(back) {
+        // What is left of it flies apart.
+        let out = snap(t, killed, 420)
+        for i in 0..12 {
+            let th = 6.2831853 * (i.to_f32() + 0.5 * chance(i, 21)) / 12.0
+            let far = mix(40.0, 120.0 + 40.0 * chance(i, 22), out)
+            drop(mut st, MID + far * std.f32.cos(th), y + 0.8 * far * std.f32.sin(th), 30.0 * (1.0 - 0.5 * out), th + 1.5708, red(), 1.0 - soft(up(t, killed + 200, 500)))
         }
-        let a = soft(up(t, BREAKS + 120, 160)) * (1.0 - up(t, RESTART - 340, 140))
-        let says = "Overdrawn { missing: 20 }"
-        mono(mut v, mut st, "why", says, VX - film.width(says, 20.0, MONO) * 0.5, VY - 14.0, 20.0, white(), a)
-        return
+        mono(mut v, mut st, "gone", "killed", MID - 36.0, y - 14.0, 20.0, grey(), soft(up(t, killed + 200, 160)) * (1.0 - soft(up(t, back - 400, 200))))
+        let read = up(t, back - 400, 400)
+        if read > 0.0 { drop(mut st, mix(730.0, 560.0, read * read), y, 44.0, 1.5708, red(), 1.0) }
     }
-    let swell = thump(t, RESTART) + 0.7 * (thump(t, NEXT) + thump(t, NEXT + 500))
-    disc(mut st, VX, VY, VR * (1.0 + 0.07 * swell), 1, red(), 1.0)
-    let balance = if t < at_ms(NEXT) { "70" } else if t < at_ms(NEXT + 500) { "120" } else { "130" }
-    number(film, mut v, mut st, "bal", balance, VX, VY, 84.0, white(), if t < at_ms(BREAKS) { 1.0 } else { up(t, RESTART, 120) })
+    // It is gone within a moment, and comes back in one.
+    let size = if t < at_ms(killed + 500) { 1.0 - soft(up(t, killed, 130)) } else { soft(up(t, back - 130, 200)) }
+    if size > 0.0 {
+        disc(mut st, MID, y, 92.0 * size * (1.0 + 0.07 * (thump(t, DISK + 600) + thump(t, back))), 1, red(), 1.0)
+        number(film, mut v, mut st, "sum", if t < at_ms(DISK + 600) { "0" } else { "5" }, MID, y, 84.0, white(), size)
+    }
+    mono(mut v, mut st, "how", "in files, SQLite, PostgreSQL or a store of your own", 56.0, 484.0, 20.0, paper(), soft(up(t, back + 250, 160)))
 }
 
 // ── A full mailbox ───────────────────────────────────────────────────────────
@@ -390,7 +432,7 @@ priv fn full(film: Film, mut v: ui.View<bloodshot.PreviewMsg>, mut st: bloodshot
     let home = FULL + 1750
     // The one who sends.
     disc(mut st, 124.0, y, 62.0 * (1.0 + 0.08 * thump(t, home)), 2, paper(), 1.0)
-    mono(mut v, mut st, "send", "sender", 124.0 - 36.0, y - 14.0, 20.0, ground(), 1.0)
+    mono(mut v, mut st, "send", "home", 124.0 - 24.0, y - 14.0, 20.0, ground(), 1.0)
     // The one who is busy, and the three messages that wait for it.
     disc(mut st, 790.0, y, 100.0 * (1.0 + 0.03 * thump(t, bounce)), 1, red(), 1.0)
     number(film, mut v, mut st, "busy", "BUSY", 790.0, y, 58.0, white(), 1.0)
@@ -411,7 +453,7 @@ priv fn full(film: Film, mut v: ui.View<bloodshot.PreviewMsg>, mut st: bloodshot
 
 // ── Questions ────────────────────────────────────────────────────────────────
 
-/// The desk of `examples/offers.blood` asks three suppliers. One of them never answers.
+/// The operator of `site/live/desk.blood` asks three batteries. One of them never answers.
 priv fn question(film: Film, mut v: ui.View<bloodshot.PreviewMsg>, mut st: bloodshot.Stage, t: u64) {
     head(mut v, mut st, "h1", "EVERY QUESTION HAS", 56.0, 62.0, 62.0, paper(), t, ASK)
     stressed(film, mut v, mut st, "h2", "AN OUTCOME.", 56.0 + film.width("EVERY QUESTION HAS", 62.0, ANTON) + 30.0, 62.0, 62.0, t, ASK + 250)
@@ -419,9 +461,9 @@ priv fn question(film: Film, mut v: ui.View<bloodshot.PreviewMsg>, mut st: blood
     let y0: f32 = 312.0
     let x1: f32 = 620.0
     let over = ASK + 3000
-    let answers: [(u64, str); 3] = [(ASK + 1750, "210"), (ASK + 2250, "240"), (over, "")]
+    let answers: [(u64, str); 3] = [(ASK + 1750, "82"), (ASK + 2250, "64"), (over, "")]
     for i in 0..3 {
-        let (back, price) = answers[i]
+        let (back, charge) = answers[i]
         let y = 206.0 + 106.0 * i.to_f32()
         let a = pt(x0, y0)
         let b = pt(x1, y)
@@ -438,45 +480,12 @@ priv fn question(film: Film, mut v: ui.View<bloodshot.PreviewMsg>, mut st: blood
         }
         disc(mut st, x1, y, 42.0 * (1.0 + 0.1 * (if i < 2 { thump(t, home) } else { 0.0 })), 4 + i, if i < 2 { red() } else { faint() }, 1.0)
         let shown = soft(up(t, back, 160))
-        if i < 2 { mono(mut v, mut st, "p$i", ".Answered", 684.0, y - 28.0, 20.0, paper(), shown); mono(mut v, mut st, "q$i", "price $price", 684.0, y - 2.0, 20.0, grey(), shown) }
+        if i < 2 { mono(mut v, mut st, "p$i", ".Answered", 684.0, y - 28.0, 20.0, paper(), shown); mono(mut v, mut st, "q$i", "$charge % full", 684.0, y - 2.0, 20.0, grey(), shown) }
         else { mono(mut v, mut st, "p$i", ".Unanswered", 684.0, y - 28.0, 20.0, paper(), shown); mono(mut v, mut st, "q$i", "after 100 ms", 684.0, y - 2.0, 20.0, grey(), shown) }
     }
     disc(mut st, x0, y0, 70.0 * (1.0 + 0.06 * (thump(t, answers[0].0) + thump(t, answers[1].0) + thump(t, over))), 2, paper(), 1.0)
     mono(mut v, mut st, "desk", "asks", x0 - 24.0, y0 - 14.0, 20.0, ground(), 1.0)
     mono(mut v, mut st, "how", "each one has a time limit, and nobody stands still and waits", 56.0, 484.0, 20.0, paper(), soft(up(t, ASK + 750, 160)))
-}
-
-// ── Timers ───────────────────────────────────────────────────────────────────
-
-/// The session of `examples/session.blood`: every message sets its timer again.
-priv fn alarm(film: Film, mut v: ui.View<bloodshot.PreviewMsg>, mut st: bloodshot.Stage, t: u64) {
-    head(mut v, mut st, "h1", "AN ACTOR CAN", 56.0, 62.0, 62.0, paper(), t, TIMER)
-    stressed(film, mut v, mut st, "h2", "WAKE ITSELF UP.", 56.0 + film.width("AN ACTOR CAN", 62.0, ANTON) + 30.0, 62.0, 62.0, t, TIMER + 250)
-    let y: f32 = 306.0
-    let rings = TIMER + 2750
-    let says: [u64; 2] = [TIMER + 1000, TIMER + 1500]
-    let set = if t >= at_ms(says[1]) { says[1] } else if t >= at_ms(says[0]) { says[0] } else { TIMER + 250 }
-    let left = 1.0 - up(t, set, 1250)
-    let swell = thump(t, says[0]) + thump(t, says[1]) + 1.6 * thump(t, rings)
-    let r: f32 = 122.0
-    for i in 0..60 {
-        if i.to_f32() / 60.0 >= left { break }
-        let a0 = 6.2831853 * i.to_f32() / 60.0 - 1.5708
-        let a1 = a0 + 6.2831853 * 0.72 / 60.0
-        thread(mut st, pt(MID + r * std.f32.cos(a0), y + r * std.f32.sin(a0)), pt(MID + r * std.f32.cos(a1), y + r * std.f32.sin(a1)), 8.0, paper(), 1.0)
-    }
-    for k in 0..2 {
-        let u = up(t, says[k] - 400, 400)
-        if t < at_ms(says[k]) && u > 0.0 {
-            drop(mut st, mix(130.0, 390.0, u * u), y, 40.0, -1.5708, paper(), 1.0)
-            mono(mut v, mut st, "say$k", "Say", mix(112.0, 372.0, u * u), y - 58.0, 20.0, paper(), up(t, says[k] - 400, 120) * (1.0 - up(t, says[k] - 120, 120)))
-        }
-    }
-    let done = t >= at_ms(rings)
-    disc(mut st, MID, y, 92.0 * (1.0 + 0.07 * swell), 1, red(), 1.0)
-    if done { number(film, mut v, mut st, "rings", "TIME!", MID, y, 60.0, white(), up(t, rings, 120)) }
-    mono(mut v, mut st, "again", "every message sets it again", 56.0, 484.0, 20.0, paper(), soft(up(t, says[0], 160)) * (1.0 - up(t, rings - 160, 160)))
-    stressed(film, mut v, mut st, "h3", "SILENT FOR TOO LONG? IT CLOSES.", MID - film.width("SILENT FOR TOO LONG? IT CLOSES.", 50.0, ANTON) * 0.5, 460.0, 50.0, t, rings + 125)
 }
 
 // ── Streams ──────────────────────────────────────────────────────────────────
@@ -513,7 +522,7 @@ priv fn stream(film: Film, mut v: ui.View<bloodshot.PreviewMsg>, mut st: bloodsh
 
 // ── Every order ──────────────────────────────────────────────────────────────
 
-/// The careless tellers of `savings_tests.blood`: all 36 situations in the order in which they
+/// The careless givers of `site/live/orders.blood`: all 36 situations in the order in which they
 /// are found, each with the number of steps to it and its row in the picture.
 priv const SEEN: [(u64, f32); 36] = [
     (0, 0.0), (1, 0.0), (1, -1.0), (1, 1.0), (2, -1.5), (2, 0.5), (2, -0.5), (2, 1.5), (3, -1.5), (3, -0.5), (3, 0.5), (3, 1.5)
@@ -527,10 +536,10 @@ priv const STEPS: [(u64, u64); 50] = [
     (18, 24), (18, 25), (19, 24), (20, 25), (21, 26), (22, 26), (23, 27), (24, 28), (24, 29), (25, 30), (25, 29), (26, 31), (27, 32), (28, 33)
     (29, 33), (30, 33), (31, 32), (32, 34), (33, 35)
 ]
-/// A shortest way to the lost payment.
+/// A shortest way to the home that is not counted.
 priv const WAY: [u64; 10] = [0, 1, 4, 8, 13, 18, 24, 28, 33, 35]
 
-/// The same for the careful tellers, who leave the adding to the account: 12 situations, one end.
+/// The same for the careful givers, who leave the adding to the actor: 12 situations, one end.
 priv const CALM: [(u64, f32); 12] = [
     (0, 0.0), (1, -1.0), (1, 0.0), (1, 1.0), (2, -1.0), (2, 0.0), (2, 1.0), (3, -1.0), (3, 1.0), (3, 0.0), (4, 0.0), (5, 0.0)
 ]
@@ -546,13 +555,13 @@ priv fn spot(i: u64) -> ui.canvas.Pt {
 }
 priv fn calm_spot(i: u64) -> ui.canvas.Pt { pt(150.0 + 126.0 * CALM[i].0.to_f32(), 300.0 + 84.0 * CALM[i].1) }
 
-/// An end of the story, with what is in the account.
+/// An end of the story, with the sum.
 priv fn ending(film: Film, mut v: ui.View<bloodshot.PreviewMsg>, mut st: bloodshot.Stage, key: str, p: ui.canvas.Pt, says: str, r: f32, a: f32, fill: ui.Color, ink: ui.Color) {
     disc(mut st, p.x, p.y, r, 35, fill, 1.0)
     number(film, mut v, mut st, key, says, p.x, p.y, 34.0, ink, a)
 }
 
-/// The tellers who add up themselves: Kvasir finds the lost payment.
+/// The givers who add up themselves: Kvasir finds the one that is lost.
 priv fn orders(film: Film, mut v: ui.View<bloodshot.PreviewMsg>, mut st: bloodshot.Stage, t: u64) {
     if t < at_ms(FOUND) {
         head(mut v, mut st, "h1", "TEST YOUR OWN ACTORS", 56.0, 62.0, 54.0, paper(), t, ORDERS)
@@ -561,7 +570,7 @@ priv fn orders(film: Film, mut v: ui.View<bloodshot.PreviewMsg>, mut st: bloodsh
     } else {
         head(mut v, mut st, "w1", "IT SHOWS YOU", 56.0, 62.0, 54.0, paper(), t, FOUND)
         stressed(film, mut v, mut st, "w2", "THE WAY TO THE MISTAKE.", 56.0 + film.width("IT SHOWS YOU", 54.0, ANTON) + 26.0, 62.0, 54.0, t, FOUND + 250)
-        mono(mut v, mut st, "n2", "both add up themselves: 60 of 68 orders lose a payment", 56.0, 484.0, 20.0, paper(), soft(up(t, FOUND + 750, 160)))
+        mono(mut v, mut st, "n2", "both add up themselves: 60 of 68 orders lose a home", 56.0, 484.0, 20.0, paper(), soft(up(t, FOUND + 750, 160)))
     }
     let from = ORDERS + 500
     let dim = soft(up(t, FOUND, 200))
@@ -577,18 +586,18 @@ priv fn orders(film: Film, mut v: ui.View<bloodshot.PreviewMsg>, mut st: bloodsh
         let p = spot(i)
         let grown = snap(t, born, 200)
         let a = up(t, born + 60, 120)
-        if i == 34 { ending(film, mut v, mut st, "good", p, "200", 37.0 * grown, a, bloodshot.mix_color(paper(), grey(), dim), ground()) }
-        else if i == 35 { ending(film, mut v, mut st, "bad", p, "100", 37.0 * grown * (1.0 + 0.12 * thump(t, FOUND + 1375)), a, red(), white()) }
+        if i == 34 { ending(film, mut v, mut st, "good", p, "10", 37.0 * grown, a, bloodshot.mix_color(paper(), grey(), dim), ground()) }
+        else if i == 35 { ending(film, mut v, mut st, "bad", p, "5", 37.0 * grown * (1.0 + 0.12 * thump(t, FOUND + 1375)), a, red(), white()) }
         else { disc(mut st, p.x, p.y, (8.5 + 4.0 * on) * grown, i, bloodshot.mix_color(bloodshot.mix_color(paper(), faint(), dim), red(), on), 1.0) }
     }
 }
 
-/// The tellers who leave it to the actor: every order is right.
+/// The givers who leave it to the actor: every order is right.
 priv fn proved(film: Film, mut v: ui.View<bloodshot.PreviewMsg>, mut st: bloodshot.Stage, t: u64) {
     head(mut v, mut st, "h1", "LET THE ACTOR ADD UP:", 56.0, 62.0, 62.0, paper(), t, PROVED)
     let done = PROVED + 1750
     stressed(film, mut v, mut st, "h2", "PROVED.", 56.0 + film.width("LET THE ACTOR ADD UP:", 62.0, ANTON) + 32.0, 62.0, 62.0, t, done)
-    mono(mut v, mut st, "n", "two payments, 10 orders, and every one ends at 200", 56.0, 484.0, 20.0, paper(), soft(up(t, done, 160)))
+    mono(mut v, mut st, "n", "two homes, 10 orders, and every one ends at 10", 56.0, 484.0, 20.0, paper(), soft(up(t, done, 160)))
     let from = PROVED + 250
     let lit = soft(up(t, done, 200))
     for s in CALM_STEPS { thread(mut st, calm_spot(s.0), calm_spot(s.1), 2.0 + 3.0 * lit, bloodshot.mix_color(grey(), red(), lit), up(t, from + 250 * CALM[s.0].0, 250)) }
@@ -598,7 +607,7 @@ priv fn proved(film: Film, mut v: ui.View<bloodshot.PreviewMsg>, mut st: bloodsh
         let born = from + 250 * CALM[i].0
         if t < at_ms(born) { continue }
         let p = calm_spot(i)
-        if i == 11 { ending(film, mut v, mut st, "end", p, "200", 48.0 * snap(t, born, 200) * (1.0 + 0.12 * thump(t, done)), up(t, born + 60, 120), if lit < 0.5 { paper() } else { red() }, if lit < 0.5 { ground() } else { white() }) }
+        if i == 11 { ending(film, mut v, mut st, "end", p, "10", 48.0 * snap(t, born, 200) * (1.0 + 0.12 * thump(t, done)), up(t, born + 60, 120), if lit < 0.5 { paper() } else { red() }, if lit < 0.5 { ground() } else { white() }) }
         else { disc(mut st, p.x, p.y, (10.0 + 3.0 * lit) * snap(t, born, 200), i, bloodshot.mix_color(paper(), red(), lit), 1.0) }
     }
 }
@@ -613,48 +622,34 @@ priv fn fast(film: Film, mut v: ui.View<bloodshot.PreviewMsg>, mut st: bloodshot
     mono(mut v, mut st, "how", "1,000 pairs of actors, 4 workers, 4 virtual cores at 2.1 GHz", 56.0, 484.0, 20.0, white(), 1.0)
 }
 
-/// The area of a disc is the memory of an actor.
-priv fn small(film: Film, mut v: ui.View<bloodshot.PreviewMsg>, mut st: bloodshot.Stage, t: u64) {
-    let _ = film
-    head(mut v, mut st, "n", "160 BYTES", 56.0, 48.0, 150.0, red(), t, SMALL)
-    head(mut v, mut st, "u", "AN ACTOR.", 56.0, 204.0, 70.0, paper(), t, SMALL + 250)
-    let all: [(str, str, f32, f32); 3] = [("Kvasir", "160", 160.0, 120.0), ("Pekko", "742", 742.0, 372.0), ("Akka", "750", 750.0, 700.0)]
-    for i in 0..3 {
-        let (name, bytes, b, x) = all[i]
-        let r = 3.2 * std.f32.sqrt(b)
-        let u = snap(t, SMALL + 250 + 125 * i, 300)
-        disc(mut st, x, 372.0, r * u, 1 + i, if i == 0 { red() } else { grey() }, 1.0)
-        let a = soft(up(t, SMALL + 400 + 125 * i, 160))
-        mono(mut v, mut st, "a$i", name, x + r + 14.0, 372.0 - 28.0, 22.0, paper(), a)
-        mono(mut v, mut st, "b$i", bytes, x + r + 14.0, 372.0, 22.0, if i == 0 { white() } else { grey() }, a)
-    }
-    mono(mut v, mut st, "how", "a million idle actors, each with 16 bytes of state", 56.0, 484.0, 20.0, grey(), 1.0)
-}
-
 impl bloodshot.Painter for Film {
     fn draw(film: Film, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
         let t = sample.t_ns
-        let bg = if t >= at_ms(FAST) && t < at_ms(SMALL) { red() } else { ground() }
+        let bg = if t >= at_ms(FAST) && t < at_ms(LOGO) { red() } else { ground() }
         let root = v.style(ui.Style { bg: .Some(bg) })
         v.stack("root", ui.Box { style: root, w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
-            if t < at_ms(HELPS) { trouble(film, mut v, mut stage, t) }
-            else if t < at_ms(CODE) { helps(film, mut v, mut stage, t) }
-            else if t < at_ms(FAILS) { code(film, mut v, mut stage, t) }
-            else if t < at_ms(FULL) { fails(film, mut v, mut stage, t) }
-            else if t < at_ms(ASK) { full(film, mut v, mut stage, t) }
-            else if t < at_ms(TIMER) { question(film, mut v, mut stage, t) }
-            else if t < at_ms(STREAM) { alarm(film, mut v, mut stage, t) }
-            else if t < at_ms(ORDERS) { stream(film, mut v, mut stage, t) }
+            if t < at_ms(CODE) { grid(film, mut v, mut stage, t, sample.frame * 50_000_000 / 3 + at_ms(1)) }
+            else if t < at_ms(TROUBLE) { code(film, mut v, mut stage, t) }
+            else if t < at_ms(HELPS) { trouble(film, mut v, mut stage, t) }
+            else if t < at_ms(ORDERS) { helps(film, mut v, mut stage, t) }
             else if t < at_ms(PROVED) { orders(film, mut v, mut stage, t) }
-            else if t < at_ms(FAST) { proved(film, mut v, mut stage, t) }
-            else if t < at_ms(SMALL) { fast(film, mut v, mut stage, t) }
-            else if t < at_ms(LOGO) { small(film, mut v, mut stage, t) }
+            else if t < at_ms(DISK) { proved(film, mut v, mut stage, t) }
+            else if t < at_ms(FULL) { disk(film, mut v, mut stage, t) }
+            // These three begin in the middle, when everybody stands where they should.
+            else if t < at_ms(ASK) { full(film, mut v, mut stage, t + at_ms(EARLY)) }
+            else if t < at_ms(STREAM) { question(film, mut v, mut stage, t + at_ms(EARLY)) }
+            else if t < at_ms(FAST) { stream(film, mut v, mut stage, t + at_ms(EARLY)) }
+            else if t < at_ms(LOGO) { fast(film, mut v, mut stage, t) }
             else { closing(film, mut v, mut stage, t) }
         }
     }
 }
 
 // ── Sound ────────────────────────────────────────────────────────────────────
+
+/// When a region breaks and when a program is killed in the recorded picture.
+priv const BREAKS: u64 = FAILS + 250
+priv const KILLED: u64 = CLUSTER + 1350
 
 priv fn ping(glass: audio.Rack, at: u64, midi: f32, pan: f32) -> audio.GlassSpec { audio.GlassSpec { rack: glass, at_ns: at_ms(at), midi, vel: 0.5, pan } }
 
@@ -666,33 +661,35 @@ priv fn soundtrack() -> audio.Buffer {
     let glass = audio.Rack.glass_fm_pluck()
     s.space(1.6, 14.0, 0.5, 0.6)
     s.master_target(-15.5, -1.5)
-    // Two at the same time, and the money that is gone.
-    for (at, midi, pan) in [(750u64, 69.0f32, -0.5f32), (875, 69.0, 0.5), (2000, 74.0, -0.4), (2250, 74.0, 0.4)] { s.glass(ping(glass, at, midi, pan)) }
-    s.boom(audio.BoomSpec { at_ns: at_ms(2750), midi: 25.0, vel: 0.95 })
-    s.swell(audio.SwellCue { end_ns: at_ms(HELPS), len_ns: at_ms(900), midi: 38.0, gain_db: -10.0, breath: 0.7 })
-    s.boom(audio.BoomSpec { at_ns: at_ms(HELPS + 250), midi: 31.0, vel: 0.8 })
-    for (at, midi, pan) in [(HELPS + 2000, 74.0f32, -0.4f32), (HELPS + 2500, 77.0, 0.4)] { s.glass(ping(glass, at, midi, pan)) }
-    // A beat under everything that works. It stops while the actor is broken.
+    // The batteries: a hit for every chapter, rain while they fill up, and silence where a region breaks.
+    for i in 0..10 { s.cue_ns(foley, .FoleyTick, at_ms(250 + 90 * i), -18.0, (i % 5).to_f32() - 2.0, 0.3) }
+    s.swell(audio.SwellCue { end_ns: at_ms(FLEET), len_ns: at_ms(1400), midi: 38.0, gain_db: -8.0, breath: 0.7 })
+    for hit in [500u64, FLEET, STORM, SILENCE, PLANT + 500, CLUSTER, CODE] { s.boom(audio.BoomSpec { at_ns: at_ms(hit), midi: 26.0, vel: 0.9 }) }
+    for i in 0..28 { s.cue_ns(foley, .FoleyTick, at_ms(STORM + 500 + 125 * i), -19.0 + 4.0 * chance(i, 5), (i % 4).to_f32(), 0.8 * chance(i, 6) - 0.1) }
+    for (at, midi, pan) in [(SILENCE + 1500, 69.0f32, 0.4f32), (SILENCE + 2000, 65.0, 0.5), (SILENCE + 2500, 62.0, 0.6)] { s.glass(ping(glass, at, midi, pan)) }
+    s.boom(audio.BoomSpec { at_ns: at_ms(BREAKS), midi: 24.0, vel: 1.0 })
+    s.braam(audio.BraamSpec { at_ns: at_ms(BREAKS), dur_ns: at_ms(1000), midi: 26.0, vel: 0.5, swell_ms: 60.0 })
+    s.swell(audio.SwellCue { end_ns: at_ms(PLANT + 500), len_ns: at_ms(1400), midi: 45.0, gain_db: -8.0, breath: 0.4 })
+    for i in 0..8 { s.glass(ping(glass, PLANT + 500 + 125 * i, [62.0f32, 65.0, 69.0, 74.0, 77.0, 81.0, 86.0, 89.0][i], -0.4 + 0.1 * i.to_f32())) }
+    s.boom(audio.BoomSpec { at_ns: at_ms(KILLED), midi: 24.0, vel: 0.9 })
+    for i in 0..12 { s.glass(ping(glass, KILLED + 1750 + 100 * i, 74.0 + (i * 5 % 12).to_f32(), 0.7 - 0.1 * i.to_f32())) }
+    // Two at the same time, one that is not counted, and the same with an actor.
+    for (at, midi, pan) in [(TROUBLE + 750, 69.0f32, -0.5f32), (TROUBLE + 875, 69.0, 0.5), (TROUBLE + 2000, 74.0, -0.4), (TROUBLE + 2250, 74.0, 0.4)] { s.glass(ping(glass, at, midi, pan)) }
+    for hit in [TROUBLE + 2750, HELPS + 250, DISK + 2000, DISK + 3250] { s.boom(audio.BoomSpec { at_ns: at_ms(hit), midi: 25.0, vel: 0.9 }) }
+    for (at, midi, pan) in [(HELPS + 2000, 74.0f32, -0.4f32), (HELPS + 2500, 77.0, 0.4), (DISK + 600, 69.0, 0.0), (DISK + 1000, 74.0, 0.5), (DISK + 1500, 77.0, -0.5), (DISK + 3000, 74.0, 0.0)] { s.glass(ping(glass, at, midi, pan)) }
+    // A beat under everything that works. It stops while something is broken.
     let tone = audio.ReeseTone { cutoff_hz: 480.0, grit: 0.4 }
-    for (a, b) in [(4u32, 6u32), (9u32, 24u32)] {
+    for (a, b) in [(2u32, 8u32), (10u32, 16u32), (19u32, 33u32)] {
         s.reese(sub, a, b, "1~~.1~.1~.2~.1~.", "7...5..5..6..5..", 1, 0.0, tone)
         s.drums(kit, .Kick, a, b, "x...x...x...x...", "8...7...8...7...")
         s.drums(kit, .Clap, a, b, "....x.......x...", "....6.......6...")
         s.drums(kit, .ClosedHat, a, b, "..x...x...x...x.", "..4...4...4...5.")
     }
-    for i in 0..14 { s.cue_ns(foley, .FoleyTick, at_ms(CODE + 250 + 30 * i), -18.0, (i % 5).to_f32() - 2.0, 0.2) }
-    s.boom(audio.BoomSpec { at_ns: at_ms(BREAKS), midi: 24.0, vel: 1.0 })
-    s.braam(audio.BraamSpec { at_ns: at_ms(BREAKS), dur_ns: at_ms(1000), midi: 26.0, vel: 0.5, swell_ms: 60.0 })
-    s.swell(audio.SwellCue { end_ns: at_ms(RESTART), len_ns: at_ms(500), midi: 45.0, gain_db: -8.0, breath: 0.4 })
-    s.boom(audio.BoomSpec { at_ns: at_ms(RESTART), midi: 31.0, vel: 0.7 })
-    for (at, midi, pan) in [(NEXT, 74.0f32, 0.25f32), (NEXT + 500, 77.0, 0.25), (FULL + 1250, 62.0, 0.2), (FULL + 1750, 69.0, -0.6)] { s.glass(ping(glass, at, midi, pan)) }
-    // Two answers and a silence, a timer that is set again, a stream that gets slow.
-    for (at, midi, pan) in [(ASK + 1250, 67.0f32, 0.5f32), (ASK + 1750, 74.0, -0.5), (ASK + 2250, 77.0, -0.5), (TIMER + 1000, 69.0, 0.0), (TIMER + 1500, 69.0, 0.0)] { s.glass(ping(glass, at, midi, pan)) }
-    for hit in [ASK + 3000, STREAM + 2000] { s.boom(audio.BoomSpec { at_ns: at_ms(hit), midi: 25.0, vel: 0.7 }) }
-    for i in 0..5 { s.cue_ns(foley, .FoleyTick, at_ms(TIMER + 1500 + 250 * i), -13.0, 3.0, 0.0) }
-    for i in 0..3 { s.glass(ping(glass, TIMER + 2750 + 125 * i, 81.0, 0.0)) }
-    for i in 0..16 { s.cue_ns(foley, .FoleyTick, at_ms(STREAM + 125 * i), -17.0, (i % 4).to_f32(), -0.5 + 0.06 * i.to_f32()) }
-    for i in 0..5 { s.cue_ns(foley, .FoleyTick, at_ms(STREAM + 2000 + 500 * i), -15.0, -3.0, 0.5) }
+    for i in 0..19 { s.cue_ns(foley, .FoleyTick, at_ms(CODE + 250 + 30 * i), -18.0, (i % 5).to_f32() - 2.0, 0.2) }
+    for (at, midi, pan) in [(FULL + 750, 62.0f32, 0.2f32), (FULL + 1250, 69.0, -0.6), (ASK + 750, 67.0, 0.5), (ASK + 1250, 74.0, -0.5), (ASK + 1750, 77.0, -0.5)] { s.glass(ping(glass, at, midi, pan)) }
+    for hit in [ASK + 2500, STREAM + 1500] { s.boom(audio.BoomSpec { at_ns: at_ms(hit), midi: 25.0, vel: 0.7 }) }
+    for i in 0..12 { s.cue_ns(foley, .FoleyTick, at_ms(STREAM + 125 * i), -17.0, (i % 4).to_f32(), -0.5 + 0.06 * i.to_f32()) }
+    for i in 0..3 { s.cue_ns(foley, .FoleyTick, at_ms(STREAM + 1500 + 500 * i), -15.0, -3.0, 0.5) }
     // The search climbs step by step, the way to the mistake goes down, and the proof ends high.
     let scale: [f32; 10] = [62.0, 63.0, 65.0, 67.0, 69.0, 70.0, 72.0, 74.0, 75.0, 77.0]
     for i in 0..10 {
@@ -700,7 +697,7 @@ priv fn soundtrack() -> audio.Buffer {
         s.glass(ping(glass, FOUND + 250 + 125 * i, scale[9 - i] - 12.0, -0.6 + 0.13 * i.to_f32()))
     }
     for i in 0..6 { s.glass(ping(glass, PROVED + 250 + 250 * i, scale[i + 4], -0.4 + 0.16 * i.to_f32())) }
-    for hit in [FOUND + 1375, PROVED + 1750, FAST, SMALL] { s.boom(audio.BoomSpec { at_ns: at_ms(hit), midi: 26.0, vel: 0.85 }) }
+    for hit in [FOUND + 1375, PROVED + 1750, FAST] { s.boom(audio.BoomSpec { at_ns: at_ms(hit), midi: 26.0, vel: 0.85 }) }
     // The face, the letters, the end.
     s.swell(audio.SwellCue { end_ns: at_ms(LOGO + 500), len_ns: at_ms(900), midi: 38.0, gain_db: -8.0, breath: 0.7 })
     s.boom(audio.BoomSpec { at_ns: at_ms(LOGO + 500), midi: 26.0, vel: 1.0 })
@@ -714,21 +711,31 @@ priv fn soundtrack() -> audio.Buffer {
 
 priv fn measured() -> Vec<Measure> needs { bloodshot.TextHost } {
     let set: [(str, u8)] = [
-        ("100 IS GONE.", ANTON), ("NOW THE ACCOUNT IS", ANTON), ("AN ACTOR.", ANTON), ("ONE MESSAGE AT A TIME.", ANTON), ("NOTHING IS LOST.", ANTON)
-        ("THIS IS", ANTON), ("AN ACTOR IN BLOOD.", ANTON), ("IT STARTS AGAIN,", ANTON), ("BUSY", ANTON), ("THE SENDER GETS IT", ANTON), ("BACK.", ANTON)
-        ("EVERY QUESTION HAS", ANTON), ("AN OUTCOME.", ANTON), ("AN ACTOR CAN", ANTON), ("WAKE ITSELF UP.", ANTON), ("TIME!", ANTON), ("SILENT FOR TOO LONG? IT CLOSES.", ANTON)
-        ("A STREAM TAKES THE PACE", ANTON), ("OF THE SLOWER ONE.", ANTON)
+        ("25,000 ACTORS.", ANTON), ("EACH ONE AN ACTOR.", ANTON), ("THEY FILL UP.", ANTON), ("THE REST GOES ON.", ANTON), ("IT STARTS AGAIN.", ANTON), ("A POWER PLANT.", ANTON), ("TAKE THREE.", ANTON)
+        ("ONE IS NOT COUNTED.", ANTON), ("NOW THE SUM IS", ANTON), ("AN ACTOR.", ANTON), ("ONE MESSAGE AT A TIME.", ANTON), ("NOTHING IS LOST.", ANTON)
+        ("THIS IS", ANTON), ("ONE OF THE 25,000.", ANTON), ("WHAT WAS CONFIRMED", ANTON), ("IS THERE.", ANTON), ("BUSY", ANTON), ("THE SENDER GETS IT", ANTON), ("BACK.", ANTON)
+        ("EVERY QUESTION HAS", ANTON), ("AN OUTCOME.", ANTON), ("A STREAM TAKES THE PACE", ANTON), ("OF THE SLOWER ONE.", ANTON)
         ("TEST YOUR OWN ACTORS", ANTON), ("IN EVERY ORDER.", ANTON), ("IT SHOWS YOU", ANTON), ("THE WAY TO THE MISTAKE.", ANTON), ("LET THE ACTOR ADD UP:", ANTON), ("PROVED.", ANTON)
-        ("23 MILLION", ANTON), ("0", ANTON), ("70", ANTON), ("100", ANTON), ("120", ANTON), ("130", ANTON), ("200", ANTON)
-        ("0", MONO), ("reads 0", MONO), ("writes 100", MONO), ("Deposit(100)", MONO), ("waits", MONO), ("your renew() decides what it keeps", MONO)
-        ("Overdrawn { missing: 20 }", MONO), (HOME, MONO)
+        ("23 MILLION", ANTON), ("0", ANTON), ("5", ANTON), ("10", ANTON)
+        ("0", MONO), ("reads 0", MONO), ("writes 5", MONO), ("Add { kw: 5 }", MONO), ("waits", MONO), (HOME, MONO)
     ]
     let out: Vec<Measure> = []
     for (s, face) in set { out.push(Measure { text: s.clone(), face, w: bloodshot.exact_advance(s, 100.0, face) }) }
     out
 }
 
-priv fn build_scene(path: str) -> bloodshot.Scene<Film> needs { std.sys.Fs, bloodshot.TextHost } fails { bloodshot.Error } {
+/// The numbers that `grid.js` has written down beside the picture.
+priv fn heard(path: str) -> Vec<(str, u64)> needs { std.sys.Fs } fails { bloodshot.Error } {
+    let out: Vec<(str, u64)> = []
+    let all = try { std.sys.Fs.read_text(path)? } catch { _ => { fail bloodshot.err(.Io, "$path is missing") } }
+    for line in std.text.split(all, "\n") {
+        let parts = std.text.split_whitespace(line)
+        if parts.len() == 2 { out.push((parts[0].clone(), std.text.parse_u64(parts[1]) ?? 0)) }
+    }
+    out
+}
+
+priv fn build_scene(path: str, grid: bloodshot.VideoPlate) -> bloodshot.Scene<Film> needs { std.sys.Fs, bloodshot.TextHost } fails { bloodshot.Error } {
     let anton = "assets/fonts/anton.ttf"
     let jetbrains = "src/examples/flagship/kvasir/jetbrains-mono-bold.ttf"
     if !bloodshot.register_font_file(anton, ANTON) || !bloodshot.register_font_file(jetbrains, MONO) { fail bloodshot.err(.Io, "a font did not register") }
@@ -736,10 +743,10 @@ priv fn build_scene(path: str) -> bloodshot.Scene<Film> needs { std.sys.Fs, bloo
     for l in LETTERS { letters.push(bloodshot.parse_svg(l)?) }
     let film = Film {
         mask: bloodshot.parse_svg(MASK)?, drips: bloodshot.parse_svg(DRIPS)?, drip: bloodshot.parse_svg(DRIP)?
-        letters: move letters, tagline: bloodshot.parse_svg(TAGLINE)?, type_w: measured()
+        letters: move letters, tagline: bloodshot.parse_svg(TAGLINE)?, type_w: measured(), grid, said: heard("src/examples/flagship/kvasir/grid.txt")?
     }
     let seq = bloodshot.Seq.new()
-    for (name, at) in [("Trouble", 0u64), ("Helps", HELPS), ("Code", CODE), ("Fails", FAILS), ("Full", FULL), ("Ask", ASK), ("Timer", TIMER), ("Stream", STREAM), ("Orders", ORDERS), ("Found", FOUND), ("Proved", PROVED), ("Fast", FAST), ("Small", SMALL), ("Logo", LOGO)] {
+    for (name, at) in [("Face", 0u64), ("Fleet", FLEET), ("Storm", STORM), ("Silence", SILENCE), ("Fails", FAILS), ("Plant", PLANT), ("Cluster", CLUSTER), ("Code", CODE), ("Trouble", TROUBLE), ("Helps", HELPS), ("Orders", ORDERS), ("Found", FOUND), ("Proved", PROVED), ("Disk", DISK), ("Full", FULL), ("Ask", ASK), ("Stream", STREAM), ("Fast", FAST), ("Logo", LOGO)] {
         seq.seek(at_ms(at))
         let _ = seq.beat(name)
     }
@@ -750,7 +757,7 @@ priv fn build_scene(path: str) -> bloodshot.Scene<Film> needs { std.sys.Fs, bloo
         spec: bloodshot.CanvasSpec { shutter_samples: bloodshot.SubSamples(8u8), ..bloodshot.CanvasSpec.hd1080p60() }
         rig: move film
         fonts: [bloodshot.FontSpec { slot: ANTON, spec: anton }, bloodshot.FontSpec { slot: MONO, spec: jetbrains }]
-        cuts: [at_ms(HELPS), at_ms(CODE), at_ms(FAILS), at_ms(BREAKS), at_ms(FULL), at_ms(ASK), at_ms(TIMER), at_ms(STREAM), at_ms(ORDERS), at_ms(FOUND), at_ms(PROVED), at_ms(FAST), at_ms(SMALL), at_ms(LOGO), at_ms(LOGO + 500)]
+        cuts: [at_ms(FLEET), at_ms(STORM), at_ms(SILENCE), at_ms(FAILS), at_ms(PLANT), at_ms(CLUSTER), at_ms(CODE), at_ms(TROUBLE), at_ms(HELPS), at_ms(ORDERS), at_ms(FOUND), at_ms(PROVED), at_ms(DISK), at_ms(FULL), at_ms(ASK), at_ms(STREAM), at_ms(FAST), at_ms(LOGO), at_ms(LOGO + 500)]
         auto_glide: true, audio: [bloodshot.AudioClip.single(path)]
     }
 }
@@ -760,7 +767,11 @@ pub fn main() -> u8 {
         let params = try { bloodshot.FilmParams.parse(std.os.args())? } catch { u => return cli.report(u) }
         try {
             match params.finish()? {
-                .Some(opts) => bloodshot.run_scene_cli(build_scene("target/kvasir.wav")?, opts)
+                .Some(opts) => {
+                    let grid = bloodshot.VideoSource.open("src/examples/flagship/kvasir/grid.mp4")?
+                    defer { grid.close() }
+                    bloodshot.run_scene_cli(build_scene("target/kvasir.wav", grid.plate())?, opts)
+                }
                 .None => 0u8
             }
         } catch {
