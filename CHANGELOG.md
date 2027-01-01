@@ -3,7 +3,7 @@
 While the first number is 0, a new second number can change the API. Blood itself is early pre-alpha, so each version works with the one
 version of Blood that is named here.
 
-## 0.2.0 (not published yet)
+## 0.2.0
 
 - New: [`kvasir.insight`](insight/README.md) looks at the actors of a running program. It tells when a mailbox is full, and when an actor is
   behind, stuck or keeps failing. `kvasir.insight.metrics` has the numbers for Prometheus
