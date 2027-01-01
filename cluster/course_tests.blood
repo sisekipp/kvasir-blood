@@ -3,7 +3,7 @@
 namespace kvasir.cluster
 
 /// A node of the test. `on` is its actor, and `note` what it has written down.
-struct Spot { name: str, on: Option<kvasir.actor.Ref<Um>> = .None, note: Vec<u8> = [], run: u64 = 0, goes: bool = false }
+struct Spot { name: str, on: Option<kvasir.actor.Ref<Um>> = .None, note: Vec<u8> = [], run: u64 = 0, goes: bool = false, levels: Levels = Levels {} }
 /// A message, and from where it was sent.
 struct Sent { n: u64, spot: u64, run: u64, breaks: u64 }
 struct Course { r: kvasir.actor.Rehearsal<Labs, Ua, Um, Uf>, at: u64, hub: kvasir.actor.Ref<kvasir.remote.Word<Um>>, spots: Vec<Spot>, sent: Vec<Sent> = [], kills: u64 = 0 }
@@ -22,7 +22,7 @@ fn Course.begin(mut w: Course, i: u64) {
     if w.spots[i].on is .Some(_) { return }
     w.spots[i].run += 1
     w.spots[i].goes = false
-    w.spots[i].on = .Some(add(w.r, Settings { note: .Some(w.spots[i].note.clone()), ..settings(w.spots[i].name, 3, 8) }, w.hub))
+    w.spots[i].on = .Some(add(w.r, Settings { note: .Some(w.spots[i].note.clone()), levels: w.spots[i].levels, ..settings(w.spots[i].name, 3, 8) }, w.hub))
 }
 fn Course.kill(mut w: Course, i: u64) {
     let .Some(node) = w.spots[i].on else { return }
@@ -62,16 +62,18 @@ fn Course.pass(mut w: Course, ms: i64) -> Option<str> {
     w.book { mut b => if b.wrong.len() > 0 { .Some(b.wrong[0].clone()) } else { Option<str>.None } }
 }
 
-struct Count { got: u64 = 0, backs: u64 = 0, starts: u64 = 0, trips: u64 = 0, kills: u64 = 0, sent: u64 = 0 }
+struct Count { got: u64 = 0, backs: u64 = 0, starts: u64 = 0, trips: u64 = 0, kills: u64 = 0, sent: u64 = 0, rises: u64 = 0 }
 /// What was wrong, if anything was.
-fn run_course(seed: u64, fails: u64, calm: bool, mut sum: Count) -> Option<str> {
+fn run_course(seed: u64, fails: u64, calm: bool, mut sum: Count, mixed: bool = false) -> Option<str> {
     let g = std.rand.Rng { state: std.rand.splitmix_mix(seed) }
     let w = course(fails)
-    let bad = play(mut w, mut g, fails, calm, mut sum)
+    let bad = play(mut w, mut g, fails, calm, mut sum, mixed)
     course_close(move w)
     bad
 }
-fn play(mut w: Course, mut g: std.rand.Rng, fails: u64, calm: bool, mut sum: Count) -> Option<str> {
+fn play(mut w: Course, mut g: std.rand.Rng, fails: u64, calm: bool, mut sum: Count, mixed: bool) -> Option<str> {
+    // Nobody here is ever too old. The random courses without actors have that.
+    if mixed { for i in 0..5 { w.spots[i].levels = Levels { newest: 3, hold: g.below(3) } } }
     for i in 0..3 { w.begin(i) }
     if w.pass(5000) is .Some(x) { return .Some(x) }
     for _ in 0..25 {
@@ -79,10 +81,11 @@ fn play(mut w: Course, mut g: std.rand.Rng, fails: u64, calm: bool, mut sum: Cou
         let i = g.below(5)
         match g.below(12) {
             0 if !calm => { w.note("kill $i"); w.kill(i); w.kills += 1 }
-            1 | 2 | 3 => { w.note("begin $i"); w.begin(i) }
+            1 | 2 | 3 => { w.note("begin $i"); if mixed && w.spots[i].on is .None { w.spots[i].levels = Levels { newest: 3, hold: g.below(4) } }; w.begin(i) }
             4 => if w.spots[i].on is .Some(node) { if !w.spots[i].goes { w.note("leave $i"); w.spots[i].goes = true; go(w.r, node) } }
             5 if !calm => { let names: Vec<str> = [w.spots[i].name.clone()]; let k = g.below(5); if k != i { names.push(w.spots[k].name.clone()) }; w.note("apart $names"); let _ = w.r.me().tell(w.hub, kvasir.remote.apart<Um>(names)).is_ok() }
             6 | 7 => { w.note("whole"); let _ = w.r.me().tell(w.hub, kvasir.remote.apart<Um>([])).is_ok() }
+            8 if mixed => if w.spots[i].on is .Some(node) { w.note("free $i"); let _ = w.r.me().tell(node, Um.Free).is_ok() }
             _ => {}
         }
         if w.pass((if g.below(3) == 0 { g.below(9000) } else { g.below(300) }).to_i64()) is .Some(x) { return .Some(x) }
@@ -111,6 +114,7 @@ fn play(mut w: Course, mut g: std.rand.Rng, fails: u64, calm: bool, mut sum: Cou
         for (n, _) in back { if n == s.n { is_back = true } }
         if !got.contains(s.n) && !is_back && w.breaks() == s.breaks { return .Some("nobody knows what has become of ${s.n} from ${w.spots[s.spot].name}: $back $news") }
     } }
+    if mixed { sum.rises += w.book { mut b => let n: u64 = 0; for x in b.news { if x.1 is .Level(_) { n += 1 } }; n } }
     sum.got += got.len()
     sum.backs += back.len()
     sum.sent += w.sent.len()
@@ -125,5 +129,10 @@ fn courses(from: u64, to: u64, fails: u64, calm: bool) needs { std.test.Asserts 
     for seed in from..to { if run_course(seed, fails, calm, mut sum) is .Some(x) { std.test.fail_msg("seed $seed: $x") } }
 }
 test "cluster: one course" (seed: u64) { let sum = Count {}; if run_course(seed, if seed % 4 == 3 { 300 } else { 0 }, seed % 4 == 1, mut sum) is .Some(x) { std.test.fail_msg("seed $seed: $x") } }
+@timeout(ms: 110000) test "cluster: random courses with several levels" {
+    let sum = Count {}
+    for seed in 0..10 { if run_course(seed, 0, false, mut sum, true) is .Some(x) { std.test.fail_msg("seed $seed: $x") } }
+    if sum.rises < 20 { std.test.fail_msg("${sum.rises}") }
+}
 @timeout(ms: 110000) test "cluster: random courses 1" { courses(0, 10, 0, false) }
 @timeout(ms: 110000) test "cluster: calm courses 1" { courses(0, 10, 0, true) }

@@ -10,6 +10,9 @@ pub trait Settles {
     /// Asks an actor to come to an end, because nobody needs it now or because it has to move. Nothing follows
     /// behind it. The actor finishes what it has begun, and then answers `.Stop`.
     fn rest() -> Self from {};
+    /// Tells an actor that the cluster has a higher level now, see `Levels`. From now on it may write in the new way.
+    /// Nothing is told if there is no such message.
+    fn level(_level: u64) -> Option<Self> from {} { .None }
     /// For each message to an actor of the cluster: `mail.fill(mut docket)`. It says where the message goes, and
     /// writes it down for another node. There, `Carries.read` gets the bytes, with the kind of the actor as the name.
     fn mail(m: Self, mut docket: kvasir.remote.Docket);
@@ -42,7 +45,7 @@ enum What<M> {
     Never,
     /// To the gate: what a link has to tell.
     Notice { from: str, notice: kvasir.remote.Notice },
-    Leave,
+    Leave, Release,
     /// From an application to the hall: how is the cluster? And the answer.
     Look(kvasir.actor.Reply<Say<M>>), Seen(Map),
 }
@@ -55,6 +58,10 @@ pub struct Map {
     pub leader: str,
     /// Who owns each slot. `None` as long as nobody does.
     pub owners: Vec<Option<str>>,
+    /// The level of the cluster, and who keeps it from rising. Nobody if this program cannot do more either.
+    pub level: u64 = 1, pub level_waits_for: Vec<str> = [],
+    /// Whether the next node can be replaced, see `News.Calm`.
+    pub is_calm: bool = false,
 }
 /// For `Answered` after `Town.look`. `None` if this is something else.
 pub fn map_of<M: Settles>(move m: M) -> Option<Map> { if Settles.unsettle(move m) is .Some(s) { if s.what.view() is .Seen(x) { return .Some(x.clone()) } }; .None }
@@ -127,16 +134,16 @@ enum Order<M> {
     /// Nobody has the slot, or it cannot be reached yet.
     Wait { term: u64 },
     Door { term: u64, to: kvasir.remote.Far<Parcel, kvasir.remote.Nothing, M>, link: kvasir.actor.Id },
-    House { term: u64 },
+    House { term: u64, level: u64 },
     /// It has to end what it has.
     Closing { term: u64 },
     /// This node has left the cluster. Nothing goes anywhere any more.
     Over { term: u64 },
 }
-fn Order.term<M>(o: Order<M>) -> u64 { match o { .Wait { term } => term, .Door { term, .. } => term, .House { term } => term, .Closing { term } => term, .Over { term } => term } }
+fn Order.term<M>(o: Order<M>) -> u64 { match o { .Wait { term } => term, .Door { term, .. } => term, .House { term, .. } => term, .Closing { term } => term, .Over { term } => term } }
 
 fn Order.is_same<M>(a: Order<M>, b: Order<M>) -> bool {
-    a.term() == b.term() && (match a { .Wait { .. } => b is .Wait { .. }, .House { .. } => b is .House { .. }, .Closing { .. } => b is .Closing { .. }, .Over { .. } => b is .Over { .. }, .Door { link, .. } => if b is .Door { link: other, .. } { link == other } else { false } })
+    a.term() == b.term() && (match a { .Wait { .. } => b is .Wait { .. }, .House { level, .. } => if b is .House { level: other, .. } { level == other } else { false }, .Closing { .. } => b is .Closing { .. }, .Over { .. } => b is .Over { .. }, .Door { link, .. } => if b is .Door { link: other, .. } { link == other } else { false } })
 }
 /// Somebody to whom there should be a link.
 @derive(Eq, Hash, Show)

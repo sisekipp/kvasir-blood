@@ -13,6 +13,7 @@ struct Den {
     open: Vec<(u64, u64, u64)> = [], news: Vec<News> = [], writes: u64 = 0, holds: bool = false, left: bool = false, until: u64 = 0,
     /// It talks and reads like Kvasir 0.2.0, which knows nothing of levels.
     deaf: bool = false,
+    died: u64 = 0,
 }
 struct Flying { from: u64, to: u64, at: u64, body: Vec<u8> }
 struct Land {
@@ -31,7 +32,7 @@ struct Land {
     /// Every page and every answer that a node got, with the time from the question to the answer.
     pages: u64 = 0, calls: Vec<verify.Call<Leaf>> = [],
 }
-@derive(Copy, Show) struct Sum { opened: u64 = 0, lost: u64 = 0, killed: u64 = 0, disks: u64 = 0, frozen: u64 = 0, left: u64 = 0, cut: u64 = 0, seats: u64 = 0, old: u64 = 0, new: u64 = 0, rises: u64 = 0 }
+@derive(Copy, Show) struct Sum { opened: u64 = 0, lost: u64 = 0, killed: u64 = 0, disks: u64 = 0, frozen: u64 = 0, left: u64 = 0, cut: u64 = 0, seats: u64 = 0, old: u64 = 0, new: u64 = 0, rises: u64 = 0, calms: u64 = 0 }
 
 fn rules(me: str, founders: Vec<str>, slots: u64) -> Rules { Rules { me: me.clone(), at: "10.0.0.1:$me", founders: founders.clone(), slots } }
 fn land(names: Vec<str>, founders: u64, slots: u64, seed: u64) -> Land {
@@ -52,6 +53,7 @@ fn Land.start(mut l: Land, i: u64) {
 }
 fn Land.start_all(mut l: Land) { for i in 0..l.dens.len() { l.start(i) } }
 fn Land.kill(mut l: Land, i: u64) {
+    if l.dens[i].council is .Some(_) { l.dens[i].died = l.now }
     l.dens[i].council = .None; l.dens[i].open = []; l.dens[i].holds = false
     let sky: Vec<Flying> = []
     for f in l.sky { if f.from != i && f.to != i { sky.push(f.clone()) } }
@@ -79,6 +81,7 @@ fn Land.settle(mut l: Land, i: u64) {
     let was = l.dens[i].holds
     for n in w.news {
         l.dens[i].news.push(n.clone())
+        if n is .Calm { l.count.calms += 1; if l.wrong is .None { l.wrong = l.not_calm(c) } }
         if n is .Lost || n is .Left { l.shut(i); if n is .Left { l.dens[i].left = true; l.count.left += 1 } else { l.count.lost += 1 } }
     }
     let holds = c.holds(t)
@@ -96,6 +99,25 @@ fn Land.settle(mut l: Land, i: u64) {
         }
     }
     l.dens[i].council = .Some(move c)
+}
+/// What speaks against it when a node says that everything is calm. Whoever has died just now cannot be noticed yet.
+fn Land.not_calm(l: Land, c: Council) -> Option<str> {
+    let p = c.page()
+    if !p.is_settled() { return .Some("${c.rules.me} says that it is calm, but not everything is in its place") }
+    // Kvasir 0.2.0 does not say whether everybody is there.
+    if p.named(c.leader()) is .Some(m) && m.newest == 0 { return .None }
+    for s in p.seats { if l.place(s.name) is .Some(i) {
+        let d = l.dens[i]
+        if d.council is .None && l.now > d.died + c.length() / 2 + 5 * SEC { return .Some("${c.rules.me} says that it is calm without ${d.name}") }
+        if d.note is .Some(b) { let n = (try Note.decode(b.view_of(), proto.Options.standard())).ok() ?? Note {}; if n.disk == s.disk && newest_in(n) + 1 < p.number { return .Some("${c.rules.me} says that it is calm, but the notebook of ${d.name} is at ${newest_in(n)} and not at ${p.number}") } }
+    } }
+    .None
+}
+/// The number of the latest page that a voter has written down.
+fn newest_in(n: Note) -> u64 {
+    let most: u64 = 0
+    if Ballot.read(if n.sealed.len() > 0 { n.sealed.view_of() } else { n.ballot.view_of() }, 1) is .Some(b) { for x in b.pages() { most = std.num.max(most, read_page(x.view_of()).number) } }
+    most
 }
 fn Land.where_open(l: Land, i: u64, slot: u64) -> Option<u64> { for k in 0..l.dens[i].open.len() { if l.dens[i].open[k].0 == slot { return .Some(k) } }; .None }
 fn Land.shut(mut l: Land, i: u64) { for k in 0..l.dens[i].open.len() { let (s, t, e) = l.dens[i].open[k]; if e == 0 { l.dens[i].open[k] = (s, t, l.now + 1 + l.tape.pick(2 * SEC)) } } }
@@ -442,7 +464,7 @@ fn weather(seed: u64, mut sum: Sum, mixed: bool = false) -> Option<str> {
         for d in l.dens { if d.council is .Some(c) { if c.level() != 3 { return .Some("the level does not rise ${l.show()}") } } }
         for d in l.dens { for n in d.news { match n { .TooOld(_) => sum.old += 1, .TooNew(_) => sum.new += 1, .Level(2) => sum.rises += 1, _ => {} } } }
     }
-    sum.opened += l.count.opened; sum.lost += l.count.lost; sum.killed += l.count.killed; sum.disks += l.count.disks; sum.frozen += l.count.frozen; sum.left += l.count.left; sum.cut += l.count.cut
+    sum.calms += l.count.calms; sum.opened += l.count.opened; sum.lost += l.count.lost; sum.killed += l.count.killed; sum.disks += l.count.disks; sum.frozen += l.count.frozen; sum.left += l.count.left; sum.cut += l.count.cut
     if l.dens[0].council is .Some(c) { sum.seats += c.page().seats_given - founders }
     .None
 }
@@ -475,7 +497,7 @@ test "council: founders with new disks join the cluster that is there" {
 fn many(from: u64, to: u64) needs { std.test.Asserts } {
     let n = Sum {}
     for seed in from..to { if weather(seed, mut n) is .Some(x) { std.test.fail_msg("seed $seed: $x") } }
-    if n.lost < to - from || n.disks < (to - from) / 10 || n.left < (to - from) / 2 || n.seats < (to - from) / 4 { std.test.fail_msg("$n") }
+    if n.lost < to - from || n.disks < (to - from) / 10 || n.left < (to - from) / 2 || n.seats < (to - from) / 4 || n.calms < (to - from) * 3 { std.test.fail_msg("$n") }
 }
 fn some_levels(mut t: std.Tape) -> Levels { match t.pick(6) { 0 | 1 => Levels {}, 2 => Levels { newest: 2, hold: 1 }, 3 => Levels { oldest: 2, newest: 2 }, _ => Levels { newest: 2 } } }
 fn mixed_many(from: u64, to: u64) needs { std.test.Asserts } {

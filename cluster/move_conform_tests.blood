@@ -48,7 +48,7 @@ fn Removal.learn(mut o: Removal, k: u8) -> bool {
     let .Some(to) = move reply else { return false }
     let term = o.t.term.to_u64()
     let peer: kvasir.remote.Peer<Um> = kvasir.remote.Peer.beside(o.roads[1 - i].self_ref())
-    let order = if o.t.owner != k { Order<Um>.Door { term, to: peer.far(place_of(0)), link: peer.id() } } else if o.t.moves { Order<Um>.Closing { term } } else { Order<Um>.House { term } }
+    let order = if o.t.owner != k { Order<Um>.Door { term, to: peer.far(place_of(0)), link: peer.id() } } else if o.t.moves { Order<Um>.Closing { term } } else { Order<Um>.House { term, level: 1 } }
     o.numbers[i] += 1
     o.closing[i] = o.t.owner == k && o.t.moves
     o.t.at[i] = Yard { term: o.t.term, owner: o.t.owner, moves: o.t.moves }

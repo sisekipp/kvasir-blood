@@ -185,6 +185,60 @@ test "levels: the way back" {
     l.pass(5 * SEC)
     assert l.dens[1].holds && l.level(1) == 2
 }
+test "calm: not while a voter is away" {
+    let l = land(["a", "b", "c"], 3, 16, 14)
+    l.start_all()
+    let _ = l.assert_calm(15 * SEC)
+    l.pass(3 * SEC)
+    for d in l.dens { assert d.news.contains(News.Calm) }
+    for i in 0..3u64 { l.dens[i].news = [] }
+    l.kill(2)
+    l.pass(60 * SEC)
+    for d in l.dens { assert !d.news.contains(News.Calm) }
+    l.start(2)
+    l.pass(5 * SEC)
+    for d in l.dens { assert d.news.contains(News.Calm) && !d.news.contains(News.Lost) }
+}
+/// All are replaced, each as soon as the one before says that it is calm. Answers how long that took.
+fn one_after_the_other(mut l: Land, nodes: u64, levels: Levels, leaves: bool) -> u64 needs { std.test.Asserts } {
+    let from = l.now
+    for i in 0..nodes {
+        if leaves { l.do(i) { mut c, now => c.leave(now) }; for _ in 0..200u64 { if !l.dens[i].left { l.pass(STEP) } }; if !l.dens[i].left { std.test.fail_msg("does not leave ${l.show()}") } }
+        l.runs(i, levels)
+        l.dens[i].news = []
+        for _ in 0..800u64 {
+            if l.dens[i].news.contains(News.Calm) { break }
+            l.pass(STEP)
+            // There is a majority all the time: two of three have written down whatever was agreed on.
+            let (well, n) = (0u64, 0u64)
+            for d in l.dens { if d.council is .Some(c) { n = std.num.max(n, c.page().number) } }
+            for d in l.dens { if d.council is .Some(c) { if c.ballot is .Some(b) { let has: u64 = 0; for x in b.pages() { has = std.num.max(has, read_page(x.view_of()).number) }; if has + 1 >= n { well += 1 } } } }
+            if well < 2 { std.test.fail_msg("no majority ${l.show()}") }
+        }
+        if !l.dens[i].news.contains(News.Calm) { std.test.fail_msg("never calm ${l.show()}") }
+    }
+    for d in l.dens { if d.news.contains(News.Lost) { std.test.fail_msg("somebody has lost its lease ${l.show()}") } }
+    l.now - from
+}
+test "calm: all founders are replaced, one after the other" {
+    for seed in 0..12 { for leaves in [true, false] {
+        let l = land(["a", "b", "c", "d"], 3, 32, seed)
+        l.slow = [10_000_000u64, 200_000_000][seed % 2]
+        l.start_all()
+        let _ = l.assert_calm(15 * SEC)
+        l.pass(3 * SEC)
+        let t = one_after_the_other(mut l, 4, Levels { newest: 2 }, leaves)
+        if t > 60 * SEC || l.wrong is .Some(_) { std.test.fail_msg("seed $seed $leaves ${t / MS} ms ${l.show()} ${l.wrong}") }
+        l.pass(2 * SEC)
+        assert l.level(0) == 2
+    } }
+}
+test "calm: also if the leader is Kvasir 0.2.0, which does not say it" {
+    let l = old_land(15)
+    l.pass(3 * SEC)
+    let t = one_after_the_other(mut l, 4, Levels { newest: 2 }, true)
+    assert t < 60 * SEC && l.wrong is .None
+}
 test "levels: an old leader keeps what the new ones say" {
     let l = old_land(12)
     let lead = l.lead()

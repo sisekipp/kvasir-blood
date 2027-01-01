@@ -81,6 +81,9 @@ pub enum News {
     CannotListen,
     /// A message did not reach its actor.
     Back(Back),
+    /// Every voter is there and knows everything, every slot has its owner, and none is about to move. So the
+    /// next node can be replaced. It comes again whenever that was not so in between.
+    Calm,
 }
 @derive(Copy, Eq, Hash, Show)
 pub enum Silence {
@@ -114,6 +117,8 @@ pub struct Council {
     priv refused: Option<Verdict> = .None,
     /// The highest level in everything that it has written down for the voting, and that of the nodes.
     priv sealed: [u64; 2] = [1, 1],
+    /// Whether everything is in its place, as far as it knows.
+    priv calm: bool = false,
     /// The level that the application knows, and whether it knows that it does not fit.
     priv stage: u64 = 1, priv unfit: u64 = 0, priv turned_away: Vec<str> = [],
     /// Who keeps the level from rising, since when, and whether the application knows that.
@@ -141,6 +146,8 @@ struct Chair {
     /// Whether a majority has confirmed it once. Before that it may not know the latest page.
     sure: bool = false,
     leases: Vec<(u64, u64)> = [],
+    /// When each member has asked it last. A new leader knows nothing about that.
+    heard: Vec<(u64, u64)> = [],
     waiting: Vec<Asking> = [], round: Option<(u64, Vec<Asking>)> = .None, again: u64 = 0,
     wishes: Vec<Asking> = [],
     /// The place in the log of the page that was proposed.
@@ -240,6 +247,10 @@ fn Council.where_is(c: Council, slot: u64) -> (u64, Option<str>) {
 fn Council.has_stopped(c: Council) -> bool { c.stopped }
 /// Until when it may work if nothing else comes.
 pub fn Council.until(c: Council) -> u64 { c.until }
+/// Whether the next node can be replaced, as far as this one knows.
+pub fn Council.is_calm(c: Council) -> bool { c.until != 0 && c.calm }
+/// Who keeps the level from rising. Empty if this node cannot do more itself.
+pub fn Council.behind(c: Council) -> Vec<str> { c.page.behind(c.rules.newest()) }
 /// The name of the one that leads, or nothing.
 pub fn Council.leader(c: Council) -> str { c.known.clone() }
 /// Whether this node is going to leave.
@@ -284,6 +295,7 @@ fn Council.seat(c: Council) -> u64 { if c.ballot is .Some(b) { b.seat() } else {
 fn Council.take_ballot(mut c: Council) -> Option<Ballot> { let b: Option<Ballot> = .None; std.mem.swap(mut c.ballot, mut b); b }
 
 fn Council.lose(mut c: Council, now: u64) {
+    c.calm = false
     c.until = 0
     c.asked = []
     c.given = []; c.higher = []
@@ -494,7 +506,12 @@ fn Council.hear_answer(mut c: Council, from: str, a: Answer, now: u64) {
         if c.until == 0 { c.news.push(.Joined); c.refused = .None }
         c.until = std.num.max(c.until, end)
         c.tell_level()
-        if c.given.len() == 0 && c.higher.len() == 0 && !c.leaves { c.due = std.num.max(now, at + c.length() / 3) }
+        // Kvasir 0.2.0 says nothing about this. Then only the page can tell.
+        let calm = c.page.is_settled() && (a.calm || (c.page.named(a.leader) is .Some(x) && x.newest == 0))
+        if calm && !c.calm { c.news.push(.Calm) }
+        c.calm = calm
+        // As long as something is about to happen, somebody may be waiting for the end of it.
+        if c.given.len() == 0 && c.higher.len() == 0 && !c.leaves { c.due = std.num.max(now, at + if calm { c.length() / 3 } else { c.patience() }) }
         return
     }
     // It may never have heard that it was in.
@@ -535,6 +552,7 @@ fn Chair.know(mut h: Chair, p: Page, now: u64) {
     let leases: Vec<(u64, u64)> = []
     for m in p.members { leases.push((m.run, h.lease_of(m.run) ?? now + p.lease * MS)) }
     h.leases = move leases
+    h.heard.retain { x => p.member(x.0) is .Some(_) }
     h.again = now
 }
 fn Chair.lease_of(h: Chair, run: u64) -> Option<u64> { for (r, end) in h.leases { if r == run { return .Some(end) } }; .None }
@@ -555,12 +573,14 @@ fn Council.answer(mut c: Council, mut h: Chair, a: Asking, now: u64) {
         if (h.lease_of(m.run) ?? 0) <= now { return }
         verdict = .Holds
         h.extend(m.run, now + c.length())
+        h.heard.retain { x => x.0 != m.run }
+        h.heard.push((m.run, now))
         h.wishes.push(a.clone())
     } else if c.is_past(m) { verdict = .Over } else if !m.leaves {
         if h.is_free(c.page, m, now) { h.wishes.push(a.clone()) } else { verdict = .NameTaken }
     }
     let page: Option<Page> = if a.page < c.page.number { .Some(c.page.clone()) } else { .None }
-    let say = Letter_What.Answer(Answer { to: m.name.clone(), run: m.run, count: a.count, verdict, leader: c.rules.me.clone(), page })
+    let say = Letter_What.Answer(Answer { to: m.name.clone(), run: m.run, count: a.count, verdict, leader: c.rules.me.clone(), page, calm: c.sees_calm(h, now) })
     c.send(if a.via.len() > 0 { a.via } else { m.name }, move say)
 }
 
@@ -707,4 +727,11 @@ fn Council.confirmed(mut c: Council, n: u64, now: u64) {
         }
         c.chair = .Some(move h)
     }
+}
+/// Whether everybody who votes was heard of in the last half of a lease, and has everything.
+fn Council.sees_calm(c: Council, h: Chair, now: u64) -> bool {
+    let .Some(b) = c.ballot else { return false }
+    if h.proposed is .Some(_) || b.is_between() || !b.is_even() || !c.page.is_settled() { return false }
+    for s in c.page.seats { if c.page.named(s.name) is .Some(m) { let ok = false; for (run, at) in h.heard { if run == m.run && now < at + c.length() / 2 { ok = true } }; if !ok { return false } } }
+    true
 }

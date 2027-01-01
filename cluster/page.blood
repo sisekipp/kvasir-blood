@@ -25,6 +25,12 @@ fn Page.rise(mut p: Page) {
     if level > p.stage() { p.level = level }
     if inner > at_least_one(p.inner) { p.inner = inner }
 }
+/// Whether every voter is there and wants to stay, every slot has its owner, and none is about to move.
+fn Page.is_settled(p: Page) -> bool {
+    for s in p.seats { let ok = false; for m in p.members { if m.name == s.name && m.disk == s.disk && !m.leaves { ok = true } }; if !ok { return false } }
+    for s in p.slots { if s.owner == 0 || s.next != 0 { return false } }
+    p.number > 0
+}
 /// Who keeps the level from rising, although this program can do more.
 fn Page.behind(p: Page, newest: u64) -> Vec<str> {
     let all: Vec<str> = []

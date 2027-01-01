@@ -1,0 +1,109 @@
+/// How actors learn the level of the cluster.
+namespace kvasir.cluster
+
+fn levels_of(r: kvasir.actor.Rehearsal<Labs, Ua, Um, Uf>) -> Vec<u64> { let out: Vec<u64> = []; for t in tills(r) { out.push(t.level) }; out }
+fn all_but(r: kvasir.actor.Rehearsal<Labs, Ua, Um, Uf>, one: kvasir.actor.Id, n: u64) { for _ in 0..n { for id in r.ready() { if id != one { let _ = r.turn(id) } } } }
+fn all_are(v: Vec<u64>, n: u64) -> bool { for x in v { if x != n { return false } }; v.len() > 0 }
+fn map_at(r: kvasir.actor.Rehearsal<Labs, Ua, Um, Uf>, t: Town<Um>) -> Option<Map> {
+    let _ = provide { kvasir.actor.RehearsalClock(r.now()) } { t.look(r.me(), secs(5)) }
+    r.settle()
+    while move r.next() is .Some(e) { if move e is .Answered { msg, .. } { if map_of(move msg) is .Some(m) { return .Some(m) } } }
+    .None
+}
+
+test "level: actors learn it when the last one lets go" {
+    let r = lab(256)
+    let .Some(t) = trio_with(r, 8, { s: Settings => Settings { levels: Levels { newest: 2, hold: if s.node == "n3" { 1 } else { 0 } }, ..s.clone() } }) else { assert false; return }
+    for i in 0..12 { assert pay(r, t.a, "till $i", 1) }
+    r.advance(secs(40))
+    assert all_are(levels_of(r), 1) && map_at(r, t.a) is .Some(m) && m.level == 1 && m.level_waits_for == ["n3"]
+    assert news_of(r, "n1").contains(News.LevelWaitsFor(["n3"])) && !news_of(r, "n1").contains(News.Level(2))
+    let old = tills(r)
+    let _ = r.me().tell(t.nodes[2], Um.Free).is_ok()
+    r.advance(secs(6))
+    assert levels_of(r).len() == old.len() && all_are(levels_of(r), 2)
+    for n in ["n1", "n2", "n3"] { assert news_of(r, n).contains(News.Level(2)) }
+    assert map_at(r, t.b) is .Some(m) && m.level == 2 && m.level_waits_for.len() == 0 && m.is_calm
+    // Whoever begins later knows it at once, here and on another node.
+    for i in 12..20 { assert pay(r, t.a, "till $i", 1) }
+    r.settle()
+    assert levels_of(r).len() == 20 && all_are(levels_of(r), 2)
+    r.close()
+}
+test "level: a program that does not fit has no actors" {
+    let r = lab(256)
+    let .Some(t) = trio_with(r, 8, { s: Settings => Settings { levels: Levels { newest: 2 }, ..s.clone() } }) else { assert false; return }
+    let _ = add(r, settings("n4", 3, 8), t.hub)
+    r.advance(secs(20))
+    assert news_of(r, "n4").contains(News.TooOld(2)) && !news_of(r, "n4").contains(News.Joined)
+    for i in 0..12 { assert pay(r, t.a, "till $i", 1) }
+    r.settle()
+    assert tills(r).len() == 12 && !homes(r).contains("n4")
+    r.close()
+}
+test "level: a full mailbox only makes it later" {
+    let r = kvasir.actor.Rehearsal.open<Labs, Ua, Um, Uf>(Labs {}, kvasir.actor.Config { max_actors: 64, mailbox: 8 })
+    let node = r.start(Ua.Node(Node { settings: Settings { slots: 1, note: .Some([]), levels: Levels { newest: 2, hold: 1 }, ..Settings.alone("n1") }, way: .Alone }))
+    r.advance(secs(2))
+    let .Some(t) = town_of(r, "n1") else { assert false; return }
+    assert pay(r, t, "anna", 0)
+    r.settle()
+    let who: Option<kvasir.actor.Id> = .None
+    let p = r.picture()
+    for id in p.ids() { if p.of(id) is .Some(s) { if s.state is .Some(.Till(_)) { who = .Some(id) } } }
+    let .Some(anna) = who else { assert false; return }
+    // Everybody else goes on, but not this one.
+    for i in 1..9 { assert pay(r, t, "anna", i); all_but(r, anna, 3) }
+    let _ = r.me().tell(node, Um.Free).is_ok()
+    for _ in 0..30 { all_but(r, anna, 20); let _ = r.tick() }
+    assert news_of(r, "n1").contains(News.Level(2)) && levels_of(r) == [1]
+    r.advance(secs(1))
+    assert till(r, "anna") is .Some(x) && x.level == 2 && x.got == [0, 1, 2, 3, 4, 5, 6, 7, 8] && backs(r).len() == 0
+    r.close()
+}
+test "level: the parts of the cluster fail while it rises" {
+    for k in 0..6u64 {
+        let r = lab(256)
+        let .Some(t) = trio_with(r, 8, { s: Settings => Settings { levels: Levels { newest: 2, hold: if s.node == "n1" { 1 } else { 0 } }, ..s.clone() } }) else { assert false; return }
+        for i in 0..12 { assert pay(r, t.a, "till $i", 1) }
+        r.advance(secs(1))
+        let _ = r.me().tell(t.nodes[0], Um.Free).is_ok()
+        for _ in 0..k * 8 { let all = r.ready(); if all.len() > 0 { let _ = r.turn(all[0]) } else { let _ = r.tick() } }
+        for x in [t.a.hall, t.b.hall, t.c.hall] { let one: kvasir.actor.Ref<Um> = x.widen(); let _ = r.me().tell(one, Um.Trip).is_ok() }
+        for i in 0..8 { let one: kvasir.actor.Ref<Um> = t.a.places.at(i).widen(); let _ = r.me().tell(one, Um.Trip).is_ok() }
+        r.advance(secs(25))
+        for i in 0..12 { assert pay(r, t.a, "till $i", 2) }
+        r.settle()
+        if levels_of(r).len() != 12 || !all_are(levels_of(r), 2) { std.test.fail_msg("$k ${levels_of(r)}") }
+        r.close()
+    }
+}
+
+/// One slot whose level rises while messages come, in every order.
+@derive(Copy) struct Ascent {}
+impl kvasir.testkit.Scene<Labs, Ua, Um, Uf> for Ascent {
+    fn app(_t: Self) -> Labs { Labs {} }
+    fn config(_t: Self) -> kvasir.actor.Config { .{ workers: 1, max_actors: 16, budget: 1, mailbox: 4 } }
+    fn begin(_t: Self, r: kvasir.actor.Rehearsal<Labs, Ua, Um, Uf>) {
+        let script: kvasir.actor.Ref<Say<Um>> = r.start(Ua.Script(Script { levels: [1, 2, 3] }))
+        let place: kvasir.actor.Ref<Say<Um>> = r.start(Ua.Part { node: "n1", part: Part<Um> { one: .Place(Box.new(place_new(0, script, Habits { rest: 0, end: 1000 * MS, wait: 1000 * MS, most: 10 }, []))) }, news: [] })
+        let town = Town<Um> { hall: script, places: kvasir.actor.Refs.of([place]) }
+        let _ = r.me().tell(place, Say<Um> { what: Box.new(What<Um>.Town(town.clone())) }).is_ok()
+        let to: Someone<Deal, Seen, Um> = town.find("till", "anna")
+        for d in [Deal.Pay { n: 1 }, .Pay { n: 2 }, .Pay { n: 3 }] { let _ = to.tell(r.me(), d.clone()).is_ok() }
+    }
+    fn time_passes(_t: Self, now: kvasir.actor.Picture<Ua, Um, Uf>) -> bool { !now.busy() && ascent_level(now) != 3 }
+    fn check(_t: Self, now: kvasir.actor.Picture<Ua, Um, Uf>, mut broken: Vec<str>) {
+        let (given, level) = (ascent_given(now), ascent_level(now))
+        if level > given { broken.push("it knows level $level, and nobody has more than $given") }
+        if !now.busy() && given == 3 && level != 3 && level != 0 && !now.waits() { broken.push("it never learns the level") }
+    }
+}
+fn ascent_level(now: kvasir.actor.Picture<Ua, Um, Uf>) -> u64 { for s in now.states() { if s is .Till(t) { return t.level } }; 0 }
+fn ascent_given(now: kvasir.actor.Picture<Ua, Um, Uf>) -> u64 { for s in now.states() { if s is .Script(x) { return x.given } }; 0 }
+@timeout(ms: 60000) test "every order: a level that rises while messages come" {
+    let f = kvasir.testkit.every_order<Ascent, Labs, Ua, Um, Uf>(Ascent {}, .{ name: "ascent" })
+    f.assert_proved()
+    assert f.reaches({ now => ascent_level(now) == 1 }) && f.reaches({ now => ascent_level(now) == 2 }) && f.reaches({ now => ascent_level(now) == 3 && !now.busy() })
+    if f.situations() < 50 { std.test.fail_msg("${f.situations()} situations") }
+}

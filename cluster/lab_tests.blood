@@ -17,8 +17,10 @@ impl kvasir.remote.Wire for Seen {
     Town(Say<Um>), Remote(kvasir.remote.Word<Um>), Till(kvasir.remote.Mail<Deal, Seen>), Seen(Seen), Rest,
     /// To an actor of the cluster itself: fail.
     Trip,
-    /// To a node: leave.
-    Go,
+    /// To a node: leave. Or do not hold the level any more.
+    Go, Free,
+    /// To an actor of the cluster: there is a new level.
+    Level(u64),
 }
 impl kvasir.actor.Protocol<Um> for Um { fn wrap(move m: Self) -> Um { move m } }
 impl kvasir.actor.Protocol<Um> for Seen { fn wrap(move m: Self) -> Um { .Seen(move m) } }
@@ -37,17 +39,34 @@ impl Settles for Um {
     fn settle(move s: Say<Self>) -> Self { .Town(move s) }
     fn unsettle(move m: Self) -> Option<Say<Self>> { match move m { .Town(s) => .Some(move s), _ => .None } }
     fn rest() -> Self { .Rest }
+    fn level(level: u64) -> Option<Self> { .Some(.Level(level)) }
     fn mail(m: Self, mut docket: kvasir.remote.Docket) { if m is .Till(x) { x.fill(mut docket) } }
 }
 impl Takes<Deal, Seen> for Um { fn take(move m: kvasir.remote.Mail<Deal, Seen>) -> Self { .Till(move m) } }
 
-@derive(Eq, Hash, Show) struct Till { node: str, kind: str, name: str, term: u64, got: Vec<u64> = [], kept: Vec<kvasir.remote.Answer<Seen>> = [] }
+@derive(Eq, Hash, Show) struct Till { node: str, kind: str, name: str, term: u64, level: u64 = 1, got: Vec<u64> = [], kept: Vec<kvasir.remote.Answer<Seen>> = [] }
 @derive(Eq, Hash, Show) struct Node { settings: Settings, way: Way<Um>, town: Option<Town<Um>> = .None }
-@derive(Show) enum Ua { Hub(kvasir.remote.Hub<Um>), Node(Node), Part { node: str, part: Part<Um>, news: Vec<News> }, Till(Till) }
+@derive(Show) enum Ua { Hub(kvasir.remote.Hub<Um>), Node(Node), Part { node: str, part: Part<Um>, news: Vec<News> }, Till(Till), Script(Script) }
+/// Stands for the hall of a node: each time it is asked, the slot has the next of these levels.
+@derive(Eq, Hash, Show) struct Script { levels: Vec<u64>, given: u64 = 0, last: Option<kvasir.actor.Reply<Say<Um>>> = .None }
+// Written by hand, because this is too much for `@derive`.
+impl std.Eq for Ua {
+    fn eq(a: Self, b: Self) -> bool {
+        match a {
+            .Hub(x) => if b is .Hub(y) { x == y } else { false }
+            .Node(x) => if b is .Node(y) { x == y } else { false }
+            .Part { node, part, news } => if b is .Part { node: n, part: p, news: w } { node == n && part == p && news == w } else { false }
+            .Till(x) => if b is .Till(y) { x == y } else { false }
+            .Script(x) => if b is .Script(y) { x == y } else { false }
+        }
+    }
+}
+impl std.Hash for Ua { fn hash(a: Self) -> u64 { match a { .Hub(x) => x.hash(), .Node(x) => x.hash(), .Part { part, news, .. } => part.hash() ^ news.hash(), .Till(x) => x.hash(), .Script(x) => x.hash() ^ 1 } } }
 @derive(Copy, Eq, Hash, Show) enum Uf { Trouble(Trouble), Asked, Lost(u64) }
 
 fn till_step(mut t: Till, move e: kvasir.actor.Event<Um, Uf>, c: kvasir.actor.Context<Ua, Um, Uf>) -> Result<kvasir.actor.Next, Uf> {
     match move e {
+        .Message(.Level(level)) => t.level = level
         .Message(.Rest) => if t.kind != "slow" { return .Ok(.Stop) }
         .Message(.Till(m)) => match m.msg {
             .Pay { n } => t.got.push(n)
@@ -62,7 +81,7 @@ fn till_step(mut t: Till, move e: kvasir.actor.Event<Um, Uf>, c: kvasir.actor.Co
     }
     .Ok(.Continue)
 }
-fn start_of(node: str, who: Called<Um>) -> Option<Ua> { if who.kind == "till" || who.kind == "slow" { .Some(.Till(Till { node: node.clone(), kind: who.kind.clone(), name: who.name.clone(), term: who.title.term })) } else { .None } }
+fn start_of(node: str, who: Called<Um>) -> Option<Ua> { if who.kind == "till" || who.kind == "slow" { .Some(.Till(Till { node: node.clone(), kind: who.kind.clone(), name: who.name.clone(), term: who.title.term, level: who.level })) } else { .None } }
 fn step(mut a: Ua, move e: kvasir.actor.Event<Um, Uf>, c: kvasir.actor.Context<Ua, Um, Uf>) -> Result<kvasir.actor.Next, Uf> needs { Notebook, kvasir.remote.Cable, std.sys.Clock } {
     if e is .Message(.Trip) { return .Err(.Asked) }
     match a {
@@ -72,7 +91,19 @@ fn step(mut a: Ua, move e: kvasir.actor.Event<Um, Uf>, c: kvasir.actor.Context<U
             let n = x.clone()
             if e is .Started { let name = n.settings.node.clone(); n.town = join(c, n.settings, n.way, { move p: Part<Um> => Ua.Part { node: name.clone(), part: move p, news: [] } }).ok() }
             if e is .Message(.Go) { if n.town is .Some(t) { let _ = t.leave(c) } }
+            if e is .Message(.Free) { if n.town is .Some(t) { let _ = t.release(c) } }
             a = .Node(move n)
+            .Ok(.Continue)
+        }
+        .Script(x) => {
+            let s = x.clone()
+            if move e is .Message(.Town(w)) { if move Box.into_inner(move w.what) is .Heed { number, reply, .. } {
+                if s.given < s.levels.len() {
+                    let _ = c.answer(move reply, Say<Um> { what: Box.new(What<Um>.Order { number: number + 1, order: Order<Um>.House { term: 1, level: s.levels[s.given] } }) })
+                    s.given += 1
+                } else { s.last = .Some(move reply) }
+            } }
+            a = .Script(move s)
             .Ok(.Continue)
         }
         .Part { node, part, news } => {
@@ -85,8 +116,11 @@ fn step(mut a: Ua, move e: kvasir.actor.Event<Um, Uf>, c: kvasir.actor.Context<U
     }
 }
 /// What a test outside of the nodes knows of everything that has happened.
-struct Book { alive: Vec<(str, str)> = [], latest: Vec<(str, str, u64)> = [], got: Vec<u64> = [], news: Vec<(str, News)> = [], log: str = "", wrong: Vec<str> = [], starts: u64 = 0, trips: u64 = 0 }
-fn Book.begins(mut b: Book, node: str, name: str, term: u64) {
+struct Book { alive: Vec<(str, str)> = [], latest: Vec<(str, str, u64)> = [], got: Vec<u64> = [], news: Vec<(str, News)> = [], log: str = "", wrong: Vec<str> = [], starts: u64 = 0, trips: u64 = 0,
+    /// The highest level of what each till has stored.
+    stored: Vec<(str, u64)> = [] }
+fn Book.begins(mut b: Book, node: str, name: str, term: u64, level: u64) {
+    for x in b.stored { if x.0 == name && x.1 > level { b.wrong.push("$name begins on $node with level $level, and finds something of level ${x.1}") } }
     for x in b.alive { if x.1 == name { b.wrong.push("$name lives on $node and on ${x.0}") } }
     b.alive.push((node.clone(), name.clone()))
     b.starts += 1
@@ -99,6 +133,8 @@ fn Book.begins(mut b: Book, node: str, name: str, term: u64) {
 }
 fn Book.ends(mut b: Book, node: str, name: str) { b.alive.retain { x => x.0 != node || x.1 != name } }
 fn Book.gets(mut b: Book, n: u64) { if b.got.contains(n) { b.wrong.push("$n was processed twice") }; b.got.push(n) }
+
+fn Book.writes(mut b: Book, name: str, level: u64) { for i in 0..b.stored.len() { if b.stored[i].0 == name { b.stored[i] = (name.clone(), std.num.max(level, b.stored[i].1)); return } }; b.stored.push((name.clone(), level)) }
 
 /// The disks of all nodes: the latest note of each, and those that cannot be written any more.
 struct Disks { notes: Vec<(str, Vec<u8>)> = [], broken: Vec<str> = [], refused: u64 = 0 }
@@ -121,8 +157,8 @@ impl kvasir.actor.App<Ua, Um, Uf> for Labs {
     fn handle(t: Self, now: u64, mut a: Ua, move e: kvasir.actor.Event<Um, Uf>, c: kvasir.actor.Context<Ua, Um, Uf>) -> Result<kvasir.actor.Next, Uf> {
         if t.at != 0 {
             if a is .Till(x) {
-                if e is .Started { std.hot.with_box_mut<Book, ()>(t.at) { mut b => b.begins(x.node, x.name, x.term) } }
-                if e is .Message(.Till(m)) { if m.msg is .Pay { n } { std.hot.with_box_mut<Book, ()>(t.at) { mut b => b.gets(n) } } }
+                if e is .Started { std.hot.with_box_mut<Book, ()>(t.at) { mut b => b.begins(x.node, x.name, x.term, x.level) } }
+                if e is .Message(.Till(m)) { if m.msg is .Pay { n } { std.hot.with_box_mut<Book, ()>(t.at) { mut b => b.gets(n); b.writes(x.name, x.level) } } }
             }
             if a is .Part { .. } { if t.fails != 0 && mixed(now ^ c.id().hash()) % t.fails == 0 { std.hot.with_box_mut<Book, ()>(t.at) { mut b => b.trips += 1 }; return .Err(.Asked) } }
         }
@@ -132,7 +168,7 @@ impl kvasir.actor.App<Ua, Um, Uf> for Labs {
         r
     }
     fn decide(_t: Self, a: Ua, _f: Uf, _p: kvasir.actor.Past) -> kvasir.actor.Directive { if a is .Till(_) { .Stop } else { .Restart { after: std.time.millis(1) } } }
-    fn renew(_t: Self, move a: Ua) -> Ua { match move a { .Part { node, part, news } => .Part { node: move node, part: part.renewed(), news: move news }, .Hub(h) => .Hub(move h), .Node(n) => .Node(Node { town: .None, ..n }), .Till(t) => .Till(move t) } }
+    fn renew(_t: Self, move a: Ua) -> Ua { match move a { .Part { node, part, news } => .Part { node: move node, part: part.renewed(), news: move news }, .Hub(h) => .Hub(move h), .Node(n) => .Node(Node { town: .None, ..n }), .Till(t) => .Till(move t), .Script(s) => .Script(move s) } }
     fn finish(t: Self, move a: Ua, _x: kvasir.actor.Exit<Uf>) -> Result<(), Uf> { if t.at != 0 { if a is .Till(x) { std.hot.with_box_mut<Book, ()>(t.at) { mut b => b.ends(x.node, x.name) } } }; .Ok(()) }
     fn discard(_t: Self, move _m: Um) {}
 }
