@@ -25,9 +25,9 @@ where it was.
 Package {
     name: "my.app"
     deps: [
-        Dep { name: "kvasir.actor", source: .Git { url: "https://github.com/sisekipp/kvasir-blood.git", tag: "v0.1.0", path: "actor" }, caps: [.Clock, .Scheduler] },
-        Dep { name: "kvasir.persist", source: .Git { url: "https://github.com/sisekipp/kvasir-blood.git", tag: "v0.1.0", path: "persist" }, caps: [.Clock, .Scheduler] },
-        Dep { name: "kvasir.persist.files", source: .Git { url: "https://github.com/sisekipp/kvasir-blood.git", tag: "v0.1.0", path: "persist_files" }, caps: [.Clock, .Fs, .Scheduler] },
+        Dep { name: "kvasir.actor", source: .Git { url: "https://github.com/sisekipp/kvasir-blood.git", tag: "v0.3.0", path: "actor" }, caps: [.Clock, .Scheduler] },
+        Dep { name: "kvasir.persist", source: .Git { url: "https://github.com/sisekipp/kvasir-blood.git", tag: "v0.3.0", path: "persist" }, caps: [.Clock, .Scheduler] },
+        Dep { name: "kvasir.persist.files", source: .Git { url: "https://github.com/sisekipp/kvasir-blood.git", tag: "v0.3.0", path: "persist_files" }, caps: [.Clock, .Fs, .Scheduler] },
     ]
     caps: [.Scheduler, .Clock, .Fs, .Stdio]
     grants: [Grant { via: ["kvasir.persist.files", "kv"], source: .Blood, caps: [.Fs] }]
@@ -44,9 +44,9 @@ With SQLite it looks like this:
 Package {
     name: "my.app"
     deps: [
-        Dep { name: "kvasir.actor", source: .Git { url: "https://github.com/sisekipp/kvasir-blood.git", tag: "v0.1.0", path: "actor" }, caps: [.Clock, .Scheduler] },
-        Dep { name: "kvasir.persist", source: .Git { url: "https://github.com/sisekipp/kvasir-blood.git", tag: "v0.1.0", path: "persist" }, caps: [.Clock, .Scheduler] },
-        Dep { name: "kvasir.persist.sqlite", source: .Git { url: "https://github.com/sisekipp/kvasir-blood.git", tag: "v0.1.0", path: "persist_sqlite" }, caps: [.Clock, .Fs, .Random, .Scheduler, .Stdio] },
+        Dep { name: "kvasir.actor", source: .Git { url: "https://github.com/sisekipp/kvasir-blood.git", tag: "v0.3.0", path: "actor" }, caps: [.Clock, .Scheduler] },
+        Dep { name: "kvasir.persist", source: .Git { url: "https://github.com/sisekipp/kvasir-blood.git", tag: "v0.3.0", path: "persist" }, caps: [.Clock, .Scheduler] },
+        Dep { name: "kvasir.persist.sqlite", source: .Git { url: "https://github.com/sisekipp/kvasir-blood.git", tag: "v0.3.0", path: "persist_sqlite" }, caps: [.Clock, .Fs, .Random, .Scheduler, .Stdio] },
     ]
     caps: [.Scheduler, .Clock, .Fs, .Random, .Stdio]
     grants: [Grant { via: ["kvasir.persist.sqlite", "bsqlite"], source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }]
@@ -59,9 +59,9 @@ And with PostgreSQL:
 Package {
     name: "my.app"
     deps: [
-        Dep { name: "kvasir.actor", source: .Git { url: "https://github.com/sisekipp/kvasir-blood.git", tag: "v0.1.0", path: "actor" }, caps: [.Clock, .Scheduler] },
-        Dep { name: "kvasir.persist", source: .Git { url: "https://github.com/sisekipp/kvasir-blood.git", tag: "v0.1.0", path: "persist" }, caps: [.Clock, .Scheduler] },
-        Dep { name: "kvasir.persist.postgres", source: .Git { url: "https://github.com/sisekipp/kvasir-blood.git", tag: "v0.1.0", path: "persist_postgres" }, caps: [.Clock, .Fs, .Net, .Random, .Scheduler] },
+        Dep { name: "kvasir.actor", source: .Git { url: "https://github.com/sisekipp/kvasir-blood.git", tag: "v0.3.0", path: "actor" }, caps: [.Clock, .Scheduler] },
+        Dep { name: "kvasir.persist", source: .Git { url: "https://github.com/sisekipp/kvasir-blood.git", tag: "v0.3.0", path: "persist" }, caps: [.Clock, .Scheduler] },
+        Dep { name: "kvasir.persist.postgres", source: .Git { url: "https://github.com/sisekipp/kvasir-blood.git", tag: "v0.3.0", path: "persist_postgres" }, caps: [.Clock, .Fs, .Net, .Random, .Scheduler] },
         Dep { name: "crypto", source: .Blood, caps: [] },
         Dep { name: "tls", source: .Blood, caps: [.Fs] },
     ]

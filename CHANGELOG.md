@@ -3,13 +3,13 @@
 While the first number is 0, a new second number can change the API. Blood itself is early pre-alpha, so each version works with the one
 version of Blood that is named here.
 
-## Next
+## 0.3.0
 
 - New: programs of a cluster can be replaced [one after the other](cluster/README.md#updating), also if the new ones store or send something that the old ones do not know. The cluster has a
   level for that, which rises when the last old program is gone. Your message type names it in `Settles.level`
 - The news `Calm` says when the next node can be replaced
 - `Samples` in `kvasir.persist` finds out in a test what an older version would not understand, or would lose
-- All programs of a cluster can have different versions of Kvasir now, if these follow each other. This was tried with 0.2.0
+- The programs of a cluster no longer need the same version of Kvasir. Two versions that follow each other work together. This was tried with 0.2.0 and this one
 - Fixed: a node that was started again and led at once needed up to 11 seconds until it had its actors back
 - `News` and `Map` have more in them, so a `match` without `_` over the news needs the new ones
 
