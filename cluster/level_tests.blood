@@ -1,0 +1,244 @@
+/// Clusters with programs of several levels, without actors. See `level_model_tests.blood` for the model.
+namespace kvasir.cluster
+
+/// What Kvasir 0.2.0 makes of a letter, or what it would have written. It keeps the fields that it does not know.
+fn unlevelled(body: Vec<u8>, wrote: bool) -> Vec<u8> {
+    let .Some(l) = (try Letter.decode(body.view_of(), proto.Options.standard())).ok() else { return [] }
+    match l.what {
+        // It does not know this kind of letter.
+        .Some(.Sealed(_)) => Letter { cluster: l.cluster }.encode()
+        .Some(.Asking(a)) if wrote => Letter { cluster: l.cluster, what: .Some(.Asking(Asking { who: if a.who is .Some(m) { .Some(Member { oldest: 0, newest: 0, hold: 0, inner: 0, ..m.clone() }) } else { .None }, ..a.clone() })) }.encode()
+        _ => body.clone()
+    }
+}
+/// The notebook as Kvasir 0.2.0 reads it.
+fn unsealed(note: Option<Vec<u8>>) -> Option<Vec<u8>> {
+    let .Some(bytes) = note else { return .None }
+    let .Some(n) = (try Note.decode(bytes.view_of(), proto.Options.standard())).ok() else { return .Some(bytes.clone()) }
+    .Some(Note { sealed: [], ..n }.encode())
+}
+fn Land.runs(mut l: Land, i: u64, levels: Levels) { l.kill(i); l.dens[i].deaf = false; l.dens[i].rules = Rules { levels, ..l.dens[i].rules.clone() }; l.start(i) }
+/// Kvasir 0.2.0, or a program that says nothing about levels.
+fn Land.runs_old(mut l: Land, i: u64) { l.runs(i, Levels {}); l.kill(i); l.dens[i].deaf = true; l.start(i) }
+fn Land.level(l: Land, i: u64) -> u64 { if l.dens[i].council is .Some(c) { c.level() } else { 0 } }
+fn Land.heard(l: Land, i: u64, n: News) -> bool { l.dens[i].news.contains(n) }
+fn Land.do(mut l: Land, i: u64, what: (mut Council, u64) -> ()) { if l.dens[i].council is .Some(c) { let d = c.clone(); what(mut d, l.clock(i)); l.dens[i].council = .Some(move d); l.settle(i) } }
+
+test "council: a node that is started again and leads at once has its slots back soon" {
+    let again = 0u64
+    for seed in 0..8 {
+        let l = land(["a", "b", "c", "d"], 3, 16, seed)
+        l.start_all()
+        let _ = l.assert_calm(15 * SEC)
+        for round in 0..6u64 {
+            let i = l.lead()
+            l.pass(round * SEC)
+            for _ in 0..2 + round % 2 * 2 { l.kill(i); l.start(i) }
+            // It used to ask the others first, which cannot pass the question on, and that took 11 seconds.
+            let t = l.assert_calm(20 * SEC)
+            if l.lead() == i { again += 1 }
+            if t > 7 * SEC { std.test.fail_msg("seed $seed $t ${l.show()}") }
+        }
+    }
+    if again < 8 { std.test.fail_msg("$again") }
+}
+
+/// Three founders with old programs, and a fourth node.
+fn old_land(seed: u64) -> Land needs { std.test.Asserts } {
+    let l = land(["a", "b", "c", "d"], 3, 16, seed)
+    for i in 0..4u64 { l.runs_old(i) }
+    let _ = l.assert_calm(15 * SEC)
+    l
+}
+
+test "levels: nothing said, nothing new" {
+    let l = old_land(1)
+    l.pass(60 * SEC)
+    for d in l.dens { assert d.council is .Some(c) && c.level() == 1 && c.page().level == 0; for n in d.news { assert !(n is .Level(_)) && !(n is .LevelWaitsFor(_)) } }
+}
+test "levels: it rises with the last old program" {
+    let l = old_land(2)
+    for i in 0..3u64 { l.runs(i, Levels { newest: 2 }); let _ = l.assert_calm(10 * SEC); l.pass(SEC); assert l.level(i) == 1 }
+    l.pass(20 * SEC)
+    assert l.level(0) == 1 && l.heard(0, .LevelWaitsFor(["d"])) && !l.heard(0, .Level(2))
+    l.runs(3, Levels { newest: 2 })
+    l.pass(2 * SEC)
+    for i in 0..4u64 { assert l.level(i) == 2 && l.heard(i, .Level(2)) }
+    let _ = l.assert_calm(5 * SEC)
+}
+test "levels: a voter that is away keeps it, and comes back with what it had" {
+    let l = old_land(3)
+    l.kill(2)
+    for i in [0u64, 1, 3] { l.runs(i, Levels { newest: 2 }) }
+    // Before its lease has ended, nobody takes its place.
+    l.pass(5 * SEC)
+    assert l.level(0) == 1
+    l.runs_old(2)
+    let _ = l.assert_calm(10 * SEC)
+    l.pass(20 * SEC)
+    assert l.level(0) == 1 && l.dens[2].holds
+    // The other one takes its place, and then nobody is missing any more.
+    l.kill(2)
+    l.pass(60 * SEC)
+    assert l.level(0) == 2
+}
+test "levels: without somebody who can vote instead, it waits" {
+    let l = land(["a", "b", "c"], 3, 16, 4)
+    for i in 0..3u64 { l.runs_old(i) }
+    let _ = l.assert_calm(15 * SEC)
+    l.kill(2)
+    for i in 0..2u64 { l.runs(i, Levels { newest: 2 }) }
+    l.pass(90 * SEC)
+    assert l.level(0) == 1 && l.heard(0, .LevelWaitsFor(["c"]))
+    l.runs(2, Levels { newest: 2 })
+    l.pass(5 * SEC)
+    assert l.level(0) == 2 && l.is_calm()
+}
+test "levels: a full stop" {
+    let l = land(["a", "b", "c"], 3, 16, 5)
+    for i in 0..3u64 { l.runs(i, Levels { newest: 2 }) }
+    let _ = l.assert_calm(15 * SEC)
+    l.pass(SEC)
+    for i in 0..3u64 { l.kill(i) }
+    for i in 0..3u64 { l.start(i) }
+    l.pass(20 * SEC)
+    for i in 0..3u64 { assert l.level(i) == 2 && l.dens[i].holds && l.heard(i, .Level(2)) }
+    assert l.is_calm()
+}
+test "levels: too old" {
+    for deaf in [false, true] {
+        let l = land(["a", "b", "c", "d"], 3, 16, 6)
+        for i in 0..3u64 { l.runs(i, Levels { newest: 2 }) }
+        let _ = l.assert_calm(15 * SEC)
+        l.pass(SEC)
+        // Somebody new, and somebody who votes.
+        l.runs(3, Levels {})
+        if deaf { l.runs_old(3) }
+        l.runs(2, Levels {})
+        if deaf { l.runs_old(2) }
+        l.pass(30 * SEC)
+        for i in 2..4u64 { assert !l.dens[i].holds && l.dens[i].open.len() == 0; if !deaf { assert l.heard(i, .TooOld(2)) } }
+        // 0.2.0 thinks that its notebook is damaged, and does not touch it.
+        if l.dens[2].council is .Some(c) { assert c.ballot is .None && c.mute == .Some(if deaf { Silence.Damaged } else { .TooOld }) }
+        assert l.dens[0].holds && l.dens[1].holds && l.level(0) == 2 && (l.heard(0, .Refuses("d")) || l.heard(1, .Refuses("d")))
+        // The notebook is as good as before.
+        l.runs(2, Levels { newest: 2 })
+        l.pass(5 * SEC)
+        assert l.dens[2].holds && l.dens[2].council is .Some(c) && c.ballot is .Some(_)
+    }
+}
+test "levels: two of three go back too late, and cannot decide anything" {
+    for deaf in [false, true] {
+        let l = land(["a", "b", "c"], 3, 16, 7)
+        for i in 0..3u64 { l.runs(i, Levels { newest: 2 }) }
+        let _ = l.assert_calm(15 * SEC)
+        l.pass(SEC)
+        for i in 0..2u64 { l.runs(i, Levels {}); if deaf { l.runs_old(i) } }
+        l.pass(120 * SEC)
+        for i in 0..3u64 { assert !l.dens[i].holds && l.dens[i].open.len() == 0 }
+        assert l.lead() == 99 && l.wrong is .None
+        for i in 0..2u64 { l.runs(i, Levels { newest: 2 }) }
+        let _ = l.assert_calm(20 * SEC)
+        assert l.level(0) == 2
+    }
+}
+test "levels: too new, until the level has risen" {
+    let l = old_land(8)
+    l.dens.push(Den { name: "e", ahead: 7, rules: rules("e", ["a", "b", "c"], 16) })
+    l.runs(4, Levels { oldest: 2, newest: 3 })
+    l.pass(20 * SEC)
+    assert !l.dens[4].holds && l.heard(4, .TooNew(1)) && !l.heard(4, .Refused(.OtherSlots))
+    for d in l.dens { assert !d.news.contains(News.In("e")) }
+    for i in 0..4u64 { l.runs(i, Levels { newest: 2 }) }
+    l.pass(25 * SEC)
+    assert l.dens[4].holds && l.level(4) == 2 && l.is_calm()
+}
+test "levels: a new cluster of programs that have left the first level behind" {
+    let l = land(["a", "b", "c"], 3, 16, 9)
+    for i in 0..3u64 { l.runs(i, Levels { oldest: 4, newest: 4 }) }
+    let _ = l.assert_calm(15 * SEC)
+    for i in 0..3u64 { assert l.level(i) == 4 && l.heard(i, .Level(4)) }
+    // Founders have to agree on it.
+    let m = land(["a", "b"], 2, 16, 10)
+    m.runs(0, Levels { oldest: 2, newest: 2 })
+    m.runs(1, Levels { newest: 2 })
+    m.pass(20 * SEC)
+    assert m.heard(0, .Differs("b")) && m.heard(1, .Differs("a")) && !m.dens[0].holds
+}
+test "levels: the way back" {
+    let l = old_land(11)
+    let held = Levels { newest: 2, hold: 1 }
+    for i in 0..4u64 { l.runs(i, held); let _ = l.assert_calm(10 * SEC) }
+    l.pass(30 * SEC)
+    assert l.level(0) == 1
+    for i in 0..4u64 { l.runs_old(i); let _ = l.assert_calm(10 * SEC) }
+    for i in 0..4u64 { l.runs(i, held); let _ = l.assert_calm(10 * SEC) }
+    for i in 0..4u64 {
+        l.pass(3 * SEC)
+        assert l.level(0) == 1
+        l.do(i) { mut c, now => c.release(now) }
+    }
+    l.pass(3 * SEC)
+    for i in 0..4u64 { assert l.level(i) == 2 }
+    // Whoever holds now is too late, and that does no harm.
+    l.runs(1, held)
+    l.pass(5 * SEC)
+    assert l.dens[1].holds && l.level(1) == 2
+}
+test "levels: an old leader keeps what the new ones say" {
+    let l = old_land(12)
+    let lead = l.lead()
+    for i in 0..4u64 { if i != lead { l.runs(i, Levels { newest: 2, hold: 1 }); let _ = l.assert_calm(10 * SEC) } }
+    assert l.lead() == lead
+    for i in 0..4u64 { if l.dens[i].council is .Some(c) { for m in c.page().members { assert m.newest == (if m.name == l.dens[lead].name { 1 } else { 2 }) } } }
+}
+/// The level rises after a release, and at any moment around it a voter is replaced by an old program, and
+/// an old one joins. Then the leader fails.
+fn around(seed: u64, late: u64, deaf: bool) -> Land needs { std.test.Asserts } {
+    let l = land(["a", "b", "c", "d"], 3, 8, seed)
+    for i in 0..3u64 { l.runs(i, Levels { newest: 2, hold: if i == 2 { 1 } else { 0 } }) }
+    let _ = l.assert_calm(15 * SEC)
+    l.pass(SEC)
+    l.slow = 400_000_000
+    l.do(2) { mut c, now => c.release(now) }
+    l.pass(late * STEP)
+    let (lead, i) = (l.lead(), l.lead() % 3 + 1)
+    i %= 3
+    l.runs(i, Levels {})
+    l.runs(3, Levels {})
+    if deaf { l.runs_old(i); l.runs_old(3) }
+    // One more voter hears nothing of it, so the old one may be the only one that has.
+    let last = 3 - lead % 3 - i
+    if seed % 2 == 1 { l.dens[last].side = 1 }
+    l.pass(if seed < 2 { 3 * SEC } else { seed * 2 * STEP })
+    if lead < 3 { l.kill(lead) }
+    l.dens[last].side = 0
+    l.pass(25 * SEC)
+    l
+}
+@timeout(ms: 110000) test "levels: old programs at any moment while it rises" {
+    let (kept, risen) = (0u64, 0u64)
+    for late in 0..50u64 { for deaf in [false, true] { for seed in 0..6u64 {
+        let l = around(seed, late, deaf)
+        if l.wrong is .Some(x) { std.test.fail_msg("seed $seed late $late $deaf $x ${l.show()}") }
+        let level = std.num.max(l.level(0), std.num.max(l.level(1), l.level(2)))
+        for d in l.dens { if d.holds && level == 2 { assert d.rules.newest() == 2 } }
+        if level == 2 { risen += 1 } else { kept += 1 }
+    } } }
+    if kept < 10 || risen < 50 { std.test.fail_msg("$kept $risen") }
+}
+test "levels: what the nodes say to each other has one as well" {
+    let l = old_land(13)
+    for i in 0..4u64 {
+        if l.dens[0].council is .Some(c) { assert c.page().inner == 0 }
+        l.dens[i].rules = Rules { inner: 2, ..l.dens[i].rules.clone() }
+        l.runs(i, Levels {})
+        let _ = l.assert_calm(10 * SEC)
+    }
+    l.pass(3 * SEC)
+    for d in l.dens { assert d.council is .Some(c) && c.page().inner == 2 && c.level() == 1 }
+    l.dens[3].rules = Rules { inner: 1, ..l.dens[3].rules.clone() }
+    l.runs(3, Levels {})
+    l.pass(5 * SEC)
+    assert !l.dens[3].holds && l.dens[0].holds
+}

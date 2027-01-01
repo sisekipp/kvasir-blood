@@ -105,6 +105,23 @@ pub fn Ballot.page(b: Ballot) -> Vec<u8> {
     let snap = (try pact.Storage.snapshot(b.node.raft.raft_log.storage)).ok() ?? pact.pb.Snapshot {}
     snap.data().to_vec()
 }
+/// Every page that this voter has written down: the one that holds, and those that the others may not have
+/// agreed on yet.
+pub fn Ballot.pages(b: Ballot) -> Vec<Vec<u8>> {
+    let all = [b.page()]
+    for e in b.entries() { if page_in(e) is .Some(p) { all.push(move p) } }
+    all
+}
+/// For the one that leads: whether every voter has everything that holds.
+pub fn Ballot.is_even(b: Ballot) -> bool {
+    let all = b.node.raft.trk.progress
+    for v in b.voters() {
+        let has = v == b.seat()
+        for i in 0..all.ids.len() { if all.ids[i] == v && all.vals[i].matched >= b.node.raft.raft_log.committed { has = true } }
+        if !has { return false }
+    }
+    true
+}
 /// Those who vote now. While somebody is being replaced these are both groups.
 pub fn Ballot.voters(b: Ballot) -> Vec<u64> {
     let all = b.voters.voters.clone()
@@ -256,17 +273,21 @@ pub fn Ballot.work(mut b: Ballot) -> Outcome {
     }
     out
 }
+/// The page that somebody has proposed with this entry.
+fn page_in(e: pact.pb.Entry) -> Option<Vec<u8>> {
+    let page = if e.kind() is .EntryNormal { e.data().to_vec() } else { change_in(e).context().to_vec() }
+    if page.len() == 0 { .None } else { .Some(move page) }
+}
+fn change_in(e: pact.pb.Entry) -> pact.pb.ConfChangeV2 { (try pact.pb.ConfChangeV2.decode(e.data(), proto.Options.standard())).ok() ?? pact.pb.ConfChangeV2 {} }
 /// Something was agreed on. The log ends here for this voter, because the page is all that counts.
 fn Ballot.apply(mut b: Ballot, e: pact.pb.Entry) -> bool {
-    let page = match e.kind() {
-        .EntryNormal => if e.data().len == 0 { Option<Vec<u8>>.None } else { Option<Vec<u8>>.Some(e.data().to_vec()) },
-        _ => {
-            let c = (try pact.pb.ConfChangeV2.decode(e.data(), proto.Options.standard())).ok() ?? pact.pb.ConfChangeV2 {}
-            let leaves = c.changes.len() == 0 && b.is_between()
-            // Everybody decides the same here, because everybody has the same voters at this place.
-            if leaves || b.can_replace(c) { b.voters = b.node.apply_conf_change(.V2(c.clone())) }
-            if leaves || c.context().len == 0 { Option<Vec<u8>>.None } else { Option<Vec<u8>>.Some(c.context().to_vec()) }
-        }
+    let page = page_in(e)
+    if !(e.kind() is .EntryNormal) {
+        let c = change_in(e)
+        let leaves = c.changes.len() == 0 && b.is_between()
+        // Everybody decides the same here, because everybody has the same voters at this place.
+        if leaves || b.can_replace(c) { b.voters = b.node.apply_conf_change(.V2(c.clone())) }
+        if leaves { page = .None }
     }
     let turned = page is .Some(_)
     let now = page ?? b.page()
