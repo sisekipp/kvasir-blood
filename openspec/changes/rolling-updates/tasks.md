@@ -27,14 +27,14 @@
 
 ## 5. Kvasir itself
 
-- [ ] 5.1 The greeting says which version a program speaks. Verify both directions with a program of version 0.2.0
+- [x] 5.1 The greeting says which version a program speaks. Verify both directions with a program of version 0.2.0
 - [x] 5.2 A level of Kvasir's own, next to that of the application
-- [ ] 5.3 `checks/town.py` with the last release: replace in both directions, with crashes, and in CI
-- [ ] 5.4 Fuzz pages and letters with unknown fields
+- [x] 5.3 `checks/roll.py` with the last release: replace in both directions, with crashes, and in CI
+- [x] 5.4 Fuzz pages and letters with unknown fields
 
 ## 6. Results
 
-- [ ] 6.1 The market gets a field that only level 2 writes. Verify with real programs that no fee gets lost, and that without the level some do
-- [ ] 6.2 Measure messages by name against the last release, and how long questions wait during an update
-- [ ] 6.3 The guide: how to raise a level, the check of samples, the way back, and a section about Kubernetes. Also the row in the README and the entry in the changelog
+- [x] 6.1 The market gets a field that only level 2 writes. Verify with real programs that no fee gets lost, and that without the level some do
+- [x] 6.2 Measure messages by name against the last release, and how long questions wait during an update
+- [x] 6.3 The guide: how to raise a level, the check of samples, the way back, and a section about Kubernetes. Also the row in the README and the entry in the changelog
 - [ ] 6.4 Run `blood check`, `blood lint`, all tests and all checks

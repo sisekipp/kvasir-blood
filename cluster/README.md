@@ -89,6 +89,8 @@ enum Msg {
     Told(kvasir.remote.Mail<ToBook, FromBook>), Heard(FromBook),
     /// For shops and accounts: nobody needs you, or you have to move.
     Rest,
+    /// The cluster has a higher level now.
+    Level(u64),
     /// For the first actor.
     News(kvasir.cluster.News), Leave,
     Town(kvasir.cluster.Say<Msg>), Link(kvasir.remote.Word<Msg>),
@@ -103,6 +105,7 @@ impl kvasir.cluster.Settles for Msg {
     fn settle(move s: kvasir.cluster.Say<Self>) -> Self { .Town(move s) }
     fn unsettle(move m: Self) -> Option<kvasir.cluster.Say<Self>> { match move m { .Town(s) => .Some(move s), _ => .None } }
     fn rest() -> Self { .Rest }
+    fn level(level: u64) -> Option<Self> { .Some(.Level(level)) }
     fn mail(m: Self, mut docket: kvasir.remote.Docket) { if m is .Told(x) { x.fill(mut docket) } }
 }
 ```
@@ -143,7 +146,7 @@ its largest variant counts. Derive only `Show` for a type that has a `Part` in i
 `Settings` says who this node is, and names the first voters, the **founders**. These are the same on every node, also on one that joins later:
 
 ```rust
-        kvasir.cluster.Settings { node: name.clone(), at: if name == "look" { "" } else { "127.0.0.1:$mine" }, key: kvasir.remote.Key.new("only for this example"), founders, owns: name != "look", lease, always }
+        kvasir.cluster.Settings { node: name.clone(), at: if name == "look" { "" } else { "127.0.0.1:$mine" }, key: kvasir.remote.Key.new("only for this example"), founders, owns: name != "look", lease, always, levels }
 ```
 
 A cluster is founded once, when **all** founders are there. After that more than half of them are enough. As long as somebody is missing, the news
@@ -185,7 +188,7 @@ comes back with `NoSuchName`. `who.town` finds others, and `who.title` is for ac
 fn hire(who: kvasir.cluster.Called<Msg>, crew: Crew) -> Option<Actor> {
     let name = "${who.kind}/${who.name}"
     match who.kind {
-        "shop" => .Some(.Shop(Shop { saved: kvasir.persist.Saved.new(STORE, name, crew.journal.narrow(), Purse { out: kvasir.delivery.Outbox.new() }, kvasir.persist.Saving {}, .Some(who.title.clone())), post: kvasir.delivery.Post.new(POST, name), account: who.town.find("account", who.name), plan: crew.plan }))
+        "shop" => .Some(.Shop(Shop { saved: kvasir.persist.Saved.new(STORE, name, crew.journal.narrow(), Purse { out: kvasir.delivery.Outbox.new() }, kvasir.persist.Saving {}, .Some(who.title.clone())), post: kvasir.delivery.Post.new(POST, name), account: who.town.find("account", who.name), plan: crew.plan, level: who.level }))
         "account" => .Some(.Account(Account { saved: kvasir.persist.Saved.new(STORE, name, crew.journal.narrow(), Book { seen: kvasir.delivery.Inbox.new() }, kvasir.persist.Saving {}, .Some(who.title.clone())), desk: kvasir.delivery.Desk.new() }))
         _ => .None
     }
@@ -273,8 +276,42 @@ For Ctrl-C and for `SIGTERM`, open the signals **at the very beginning** of `mai
     let signals = match try std.sys.Signals.open([.Int, .Term]) { .Ok(w) => move w, .Err(e) => { std.sys.Stdio.eprintln("cannot wait for signals: $e"); return 1 } }
 ```
 
-**A new version of your program:** end one node, start the new one, wait for its news `Joined`, and go on with the next one. Never end two of three founders at the same time. Both versions have to understand each
-other's messages, which Protobuf [makes easy](../remote/README.md#messages).
+## Updating
+
+To put a new version in place, end one node in an orderly way, start the new one, and go on with the next one **when it has said `Calm`**. Then every voter is there again and knows everything, every slot has
+its owner, and nothing is about to move. In our check with a lease of 3 seconds that took about 3 seconds for each node. `Joined` alone is too early: if you end the next founder then, two of three can be missing for a moment.
+
+Meanwhile old and new programs work side by side. Most versions need nothing else. But if the new one stores or sends something that the old one does not know, somebody has to say from when on that is allowed. An old
+program does not complain about a field that it does not know. It drops it, and the field is gone as soon as it stores the actor again.
+
+For that, the cluster has a **level**. Raise `newest` when your program begins to write something in a new way:
+
+```rust
+    let levels = kvasir.cluster.Levels { oldest: 1, newest: 2, hold: number("MARKET_HOLD", 0) }
+```
+
+The level is the smallest `newest` of all members and all voters. So it stays at 1 until the last old program is gone, and then rises by itself. It never falls. An actor knows it from `Called.level` when it starts, and gets the message that
+`Settles.level` names when it rises. The rule is: **read everything you can, and write in the way of the level.**
+
+```rust
+        if s.due && !s.rests && s.saved.state().made < s.plan.payments && s.saved.state().out.has_room() { s.saved.save(.Paid(Pay { cents: 1, fee: if s.level >= 2 { 1 } else { 0 } })) }
+```
+
+- An actor never finds something stored that is above its own level, also if its node crashes in the middle of it.
+- A program that is too old for the level is refused, and the news says `TooOld`. It starts no actors and does not vote.
+- A program that has dropped an old way of writing raises `oldest`. It joins when the level is high enough, and says `TooNew` until then.
+- If the level does not rise, `LevelWaitsFor` names those it waits for. A voter that has crashed is one of them. Start it with the new program, or let another node with a notebook take its place.
+- A message that does not wait for the level is safe if the receiver may miss the field. Protobuf keeps old and new ones [readable](../remote/README.md#messages).
+
+**A way back.** With `hold: 1` the program counts as level 1, although it can do more. So you can go back to the old version, one node after the other. When you are content, call `Town.release` on each node, or start them without `hold`.
+After that there is no way back.
+
+**Test it** with [samples](../persist/README.md#changing-your-types) of what the old version has stored. [`checks/roll.py`](../checks/roll.py) replaces real programs of the last release by those of today, back again and forward for good, and kills some of them. In the
+end no payment and no fee is missing. When the shops paid the fee without waiting for the level, 262 of 3,239 fees were lost.
+
+**Kvasir itself** may be updated in the same way from one released version to the next one. Nodes with 0.1 or 0.2 count as level 1. While one of them leads, nobody knows whether a voter is silent, so `Calm` only means that everything has its place. Wait a few seconds more then.
+
+How to do all this with Kubernetes is under [Running it](../docs/guide/running.md#with-kubernetes).
 
 ## News
 
@@ -285,6 +322,9 @@ other's messages, which Protobuf [makes easy](../remote/README.md#messages).
 | `WaitsFor`, `Differs` | The cluster is not founded yet, because these founders are missing or have other settings |
 | `Joined` | This node belongs to the cluster now |
 | `Refused` | It cannot join. `NameTaken` can mean that its last run crashed a moment ago, and then it goes away by itself. `OtherSlots` does not |
+| `Calm` | Everybody is there, and nothing is about to move. The [next node can be replaced](#updating). It comes again whenever that was not so in between |
+| `Level`, `LevelWaitsFor` | The cluster has this [level](#updating) now, or it cannot rise because of these |
+| `TooOld`, `TooNew`, `Refuses` | This program does not fit the level of the cluster, or this node has refused such a one |
 | `Lost` | It was cut off for too long, and all of its actors have been ended. It joins again by itself |
 | `In`, `Out`, `Leads` | Somebody else has joined, has left or failed, or leads now |
 | `CannotReach`, `Reaches` | There is no connection to another member, although both belong to the cluster |
@@ -292,7 +332,7 @@ other's messages, which Protobuf [makes easy](../remote/README.md#messages).
 | `OldStore` | The store knows newer owners than this cluster. See [founding anew](#founding-anew) |
 | `Back` | A message did not reach its actor |
 
-`Town.look` asks for the whole picture, and `kvasir.cluster.map_of` reads the answer: who belongs to the cluster, who votes, who leads, and who owns which part.
+`Town.look` asks for the whole picture, and `kvasir.cluster.map_of` reads the answer: who belongs to the cluster, who votes, who leads, who owns which part, which level holds and whether everything is calm.
 
 ## How many programs
 
@@ -373,6 +413,7 @@ travel together is in the [design](../openspec/changes/archive/2026-12-31-cluste
 | `end_within` | How long an actor can take to end if it has to move | 30 s |
 | `wait_for`, `most_waiting` | How long messages wait for an owner, and how many for each slot | 1 minute, 1,000 |
 | `lanes` | Connections between two nodes. The same everywhere | 2 |
+| `levels` | Which [levels](#updating) this program understands | 1 |
 
 ## Testing
 
@@ -380,8 +421,8 @@ A whole cluster fits into one [rehearsal](../actor/README.md#testing), without t
 `Way.Hub` instead of `Way.Net`, and `note: .Some([])` keeps the notebook in memory:
 
 ```rust
-    let settings = kvasir.cluster.Settings { node: "n${i + 1}", key: kvasir.remote.Key.new("only for this test"), founders: [("n1", ""), ("n2", ""), ("n3", "")], slots: 8, always, note: .Some([]) }
-    f.nodes[i] = .Some(f.r.start(Actor.Node(Node { settings: move settings, way: .Hub { hub: f.hub }, plan: PLAN })))
+    let settings = kvasir.cluster.Settings { node: "n${i + 1}", key: kvasir.remote.Key.new("only for this test"), founders: [("n1", ""), ("n2", ""), ("n3", "")], slots: 8, always, note: .Some([]), levels }
+    f.nodes[i] = .Some(f.r.start(Actor.Node(Node { settings: move settings, way: .Hub { hub: f.hub }, plan: f.plan })))
 ```
 
 To kill a program, stop its first actor. [`examples/market_tests.blood`](../examples/market_tests.blood) kills three programs one after the other, and in the end each account has every payment once.
@@ -390,6 +431,7 @@ To kill a program, stop its first actor. [`examples/market_tests.blood`](../exam
 ## Limits
 
 - **Nothing is encrypted**, as with [links](../remote/README.md#which-networks-are-safe-enough). Use a private network or a tunnel.
+- **Addresses are numbers, and not names.** The one of a founder must stay the same when it is started again, because others call it there.
 - **A cluster needs a majority.** Two halves that both go on would be the mistake that this package is there to prevent.
 - One very busy actor is as fast as one actor. Nothing divides it.
 - An actor stays where it is if it has much to do. Each node gets the same number of slots, and not the same amount of work.

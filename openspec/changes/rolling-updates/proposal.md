@@ -47,5 +47,5 @@ None. What the cluster promises about [leaving](../../specs/actor-cluster/spec.m
 - `remote`: the greeting says which versions of it a program understands. Programs with Kvasir 0.1.0 and 0.2.0 can still connect
 - `persist`: a check for tests
 - `examples/market`: gets a field that only a new version knows
-- `checks/town.py`: runs with the previous release as well
+- `checks/roll.py`: runs with the previous release as well
 - Existing programs do not change. Whoever says nothing understands level 1

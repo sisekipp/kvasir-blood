@@ -115,7 +115,7 @@ blood run kvasir.examples.account.main
 | [`cluster`](openspec/changes/archive/2026-12-31-cluster/proposal.md) | [Several machines share the actors](cluster/README.md), and take over for each other | Works |
 | **All three** | | |
 | [`insight`](openspec/changes/archive/2027-01-01-insight/proposal.md) | [See full mailboxes, stuck actors and constant restarts](insight/README.md) while the program runs, also in Prometheus | Works |
-| [`rolling-updates`](openspec/changes/rolling-updates/proposal.md) | Replace the programs of a cluster one after the other, with a way back | Planned |
+| [`rolling-updates`](openspec/changes/rolling-updates/proposal.md) | [Replace the programs of a cluster one after the other](cluster/README.md#updating), with a way back | Works |
 
 ## How fast
 

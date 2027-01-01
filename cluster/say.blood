@@ -71,23 +71,23 @@ impl kvasir.remote.Wire for Parcel {
     fn write(p: Self, mut out: std.bytes.Bytes) {
         out.reserve(p.encoded_len())
         push_head(mut out, p.to, p.term, p.body.view_of())
-        if p.within > 0 { push_varint(mut out, 32); push_varint(mut out, p.within) }
+        if p.within > 0 { out.push_byte(32); push_varint(mut out, p.within) }
         for x in p.more { push_piece(mut out, x.to, x.body.view_of()) }
     }
     fn read(b: [u8]) -> Option<Self> { (try Parcel.decode(b, proto.Options.standard())).ok() }
 }
 fn push_head(mut out: std.bytes.Bytes, to: str, term: u64, body: [u8]) {
-    if to.len() > 0 { push_varint(mut out, 10); push_varint(mut out, to.len()); out.push_str(to) }
-    if term > 0 { push_varint(mut out, 16); push_varint(mut out, term) }
-    if body.len > 0 { push_varint(mut out, 26); push_varint(mut out, body.len); out.push_bytes(body) }
+    if to.len() > 0 { out.push_byte(10); push_varint(mut out, to.len()); out.push_str(to) }
+    if term > 0 { out.push_byte(16); push_varint(mut out, term) }
+    if body.len > 0 { out.push_byte(26); push_varint(mut out, body.len); out.push_bytes(body) }
 }
 /// One more message at the end of a parcel.
 fn push_piece(mut out: std.bytes.Bytes, to: str, body: [u8]) {
     let n = (if to.len() > 0 { 1 + varint_len(to.len()) + to.len() } else { 0 }) + (if body.len > 0 { 1 + varint_len(body.len) + body.len } else { 0 })
-    push_varint(mut out, 42)
+    out.push_byte(42)
     push_varint(mut out, n)
-    if to.len() > 0 { push_varint(mut out, 10); push_varint(mut out, to.len()); out.push_str(to) }
-    if body.len > 0 { push_varint(mut out, 18); push_varint(mut out, body.len); out.push_bytes(body) }
+    if to.len() > 0 { out.push_byte(10); push_varint(mut out, to.len()); out.push_str(to) }
+    if body.len > 0 { out.push_byte(18); push_varint(mut out, body.len); out.push_bytes(body) }
 }
 fn varint_len(n: u64) -> u64 { let (left, k) = (n, 1u64); while left >= 128 { left /= 128; k += 1 }; k }
 /// Reads a parcel where it lies, because every message from another node passes here. A field, and where the next
@@ -116,7 +116,10 @@ fn varint_at(b: [u8], at: u64, end: u64) -> Option<(u64, u64)> {
     }
     .None
 }
-fn push_varint(mut out: std.bytes.Bytes, n: u64) {
+/// Nearly every number here has one byte.
+@inline
+fn push_varint(mut out: std.bytes.Bytes, n: u64) { if n < 128 { out.push_byte(n.to_u8()) } else { push_long(mut out, n) } }
+fn push_long(mut out: std.bytes.Bytes, n: u64) {
     let left = n
     while left >= 128 { out.push_byte((left % 128 + 128).to_u8()); left /= 128 }
     out.push_byte(left.to_u8())
