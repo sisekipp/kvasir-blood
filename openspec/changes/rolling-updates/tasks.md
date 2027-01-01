@@ -37,4 +37,4 @@
 - [x] 6.1 The market gets a field that only level 2 writes. Verify with real programs that no fee gets lost, and that without the level some do
 - [x] 6.2 Measure messages by name against the last release, and how long questions wait during an update
 - [x] 6.3 The guide: how to raise a level, the check of samples, the way back, and a section about Kubernetes. Also the row in the README and the entry in the changelog
-- [ ] 6.4 Run `blood check`, `blood lint`, all tests and all checks
+- [x] 6.4 Run `blood check`, `blood lint`, all tests and all checks
