@@ -119,9 +119,9 @@ pub fn Link.finish<M>(l: Link<M>) needs { Cable } {
         .Control(x) => {
             let l = x.view()
             if l.line.now is .Some(p) && p.stage == Stage.Proved && l.line.road is .Cable { .. } {
-                let w = p.w.clone()
-                loose(mut w.data, BYE, 0)
-                let _ = Cable.send(p.line, w.data, w.head)
+                let q = p.clone()
+                q.loose(BYE, 0)
+                let _ = Cable.send(q.line, q.w.data, q.w.head)
             }
             l.line.finish()
         }
@@ -226,7 +226,7 @@ fn Control.speak<A: ?Discard + std.Portable + std.Storable, M: std.Portable + st
     std.mem.swap(mut l.line.now, mut one)
     if move one is .Some(q) {
         let p = move q
-        loose(mut p.w.data, kind, 0)
+        p.loose(kind, 0)
         l.line.write(mut p, c)
         l.line.now = .Some(move p)
     }

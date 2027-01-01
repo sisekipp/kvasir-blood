@@ -65,6 +65,17 @@ jobs:
           KVASIR_POSTGRES="$SERVER/roll?sslmode=disable" python3 checks/roll.py
         if: ${{ !cancelled() }}
 
+  kubernetes:
+    name: A cluster in Kubernetes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - *blood
+      - run: python3 checks/kube.py
+
   guides:
     name: Guides and refused programs
     runs-on: ubuntu-24.04

@@ -4,7 +4,7 @@ namespace kvasir.remote
 
 /// How the two sides find each other. One of them calls, and the other one waits.
 @derive(Eq, Hash, Show)
-enum Road<M> { Cable { at: std.sys.SocketAddr }, Hub { to: kvasir.actor.Ref<Word<M>> } }
+enum Road<M> { Cable { at: Address }, Hub { to: kvasir.actor.Ref<Word<M>> } }
 
 @derive(Eq, Hash, Show)
 struct Line<M> {
@@ -31,11 +31,16 @@ struct Pipe {
     line: u64,
     inn: Spool = Spool {}, w: Spool = Spool {},
     stage: Stage = Stage.Silent,
-    /// What was said before the proof.
-    said: Vec<Vec<u8>> = [],
+    /// What was said before the proof, and the share of the other side.
+    said: Vec<Vec<u8>> = [], share: Vec<u8> = [],
     theirs: Life = Life { program: 0, count: 0 },
     /// The version that both sides speak.
     speaks: u32 = 1,
+    /// For keys of its own: the secret of this side until they are made, and then the keys.
+    secret: Option<Secret> = .None,
+    seal: Option<Seal> = .None,
+    /// What has come and is not opened yet, and what has to be sealed before it goes.
+    raw: Spool = Spool {}, plain: Spool = Spool {},
     since: u64,
     pull: Option<kvasir.actor.AskId> = .None,
     broken: bool = false,
@@ -68,9 +73,10 @@ const SIP: u64 = 8_192
 const GREET: u8 = 19
 const VERSION: u32 = 1
 /// The newest version of the language between links that this program speaks. To change the language, raise it
-/// and look at `Pipe.speaks`. 1 is Kvasir 0.1 and 0.2, which do not say it. 2 says it and is the same otherwise.
-/// `VERSION` stays as it is, because old programs refuse every other one.
-const SPEAKS: u32 = 2
+/// and look at `Pipe.speaks`. 1 is Kvasir 0.1 and 0.2, which do not say it. 2 is Kvasir 0.3, which says it and is
+/// the same otherwise. 3 seals everything after the greeting. `VERSION` stays as it is, because old programs
+/// refuse every other one.
+const SPEAKS: u32 = 3
 /// The timers of a link: something is due, there is something new on the network, and there was too
 /// little room somewhere.
 const TICK: u64 = 1
@@ -78,6 +84,8 @@ const BELL: u64 = 2
 /// Longer than any program runs.
 const FOREVER: std.time.Duration = std.time.Duration { ns: 4_000_000_000_000_000_000 }
 
+/// A hub is inside of one program, so nothing is sealed there.
+fn Line.speaks<M>(l: Line<M>) -> u32 { if l.road is .Hub { .. } { 2 } else { SPEAKS } }
 fn pipe_new(line: u64, now: u64) -> Pipe { Pipe { line, since: now } }
 fn Line.drop_now<M>(mut l: Line<M>) { if l.now is .Some(p) { l.stale.push(p.line) }; l.now = .None }
 fn Line.drop_guest<M>(mut l: Line<M>) { if l.guest is .Some(p) { l.stale.push(p.line) }; l.guest = .None }
@@ -126,7 +134,8 @@ fn Line.work<A: ?Discard + std.Portable + std.Storable, M: std.Portable + std.St
         match l.road {
             .Cable { at } => {
                 if l.door is .None {
-                    l.door = Cable.wait(at, l.label, c.bell(BELL))
+                    let .Number(here) = at else { return .CannotListen }
+                    l.door = Cable.wait(here, l.label, c.bell(BELL))
                     if l.door is .None { return .CannotListen }
                 }
                 while Cable.arrived(l.door ?? 0) is .Some(line) { l.drop_guest(); l.guest = .Some(pipe_new(line, now)) }
@@ -178,10 +187,22 @@ fn Line.plug_in<A: ?Discard + std.Portable + std.Storable, M: std.Portable + std
 fn Line.greet<M>(mut l: Line<M>, line: u64, me: Side, now: u64) needs { Cable } {
     let p = pipe_new(line, now)
     let to = me.to ?? Life { program: 0, count: 0 }
-    let hello = kvasir.remote.greeting.Greeting { version: VERSION, nonce: nonce(), program: me.mine.program, count: me.mine.count, lanes: me.lanes, to_program: to.program, to_count: to.count, speaks: SPEAKS }
+    let hello = kvasir.remote.greeting.Greeting { version: VERSION, nonce: nonce(), program: me.mine.program, count: me.mine.count, lanes: me.lanes, to_program: to.program, to_count: to.count, speaks: l.speaks() }
+    if l.speaks() >= 3 { hello.share = p.share_new() }
     p.say(hello)
     p.stage = .Greeted
     l.now = .Some(move p)
+}
+fn Pipe.share_new(mut p: Pipe) -> Vec<u8> needs { Cable } { let s = secret_new(); p.secret = .Some(s); s.share() }
+/// After the proof: the keys for this connection, if both sides seal. Both have to know the same by now, and
+/// the proofs have covered it. False if the other side has sent no proper share.
+fn Line.seal<M>(l: Line<M>, mut p: Pipe) -> bool {
+    if p.speaks < 3 { return true }
+    let .Some(s) = p.secret else { return false }
+    p.secret = .None
+    let seal = seal_of(l.key, l.label, p.all_said().view_of(), s, p.share.view_of(), l.calls)
+    if seal is .Some(x) { p.seal_with(x); return true }
+    false
 }
 fn nonce() -> Vec<u8> needs { Cable } {
     let n = std.bytes.Bytes.with_capacity(16)
@@ -211,7 +232,7 @@ fn Line.listen<M>(mut l: Line<M>, mut p: Pipe, me: Side) -> Seen needs { Cable }
         if g.version != VERSION { return .Refused(.Version) }
         if me.to is .Some(t) { if t != life || (!l.calls && Life { program: g.to_program, count: g.to_count } != me.mine) { p.broken = true; return .Nothing } }
     }
-    if p.stage == Stage.Silent || l.calls { p.speaks = std.num.max(1, std.num.min(g.speaks, SPEAKS)) }
+    if p.stage == Stage.Silent || l.calls { p.speaks = std.num.max(1, std.num.min(g.speaks, l.speaks())); p.share = g.share.clone() }
     let core = kvasir.remote.greeting.Greeting { proof: [], ..g.clone() }
     if l.calls {
         if !std.crypto.ct_eq(l.vouch(87, p, core).view_of(), g.proof.view_of()) {
@@ -223,6 +244,8 @@ fn Line.listen<M>(mut l: Line<M>, mut p: Pipe, me: Side) -> Seen needs { Cable }
         p.said.push(g.encode())
         let last = kvasir.remote.greeting.Greeting { version: VERSION, got: me.got }
         last.proof = l.vouch(67, p, last)
+        // The keys cover what both sides have said before this, and this still goes open.
+        if !l.seal(mut p) { p.broken = true; return .Nothing }
         p.say(last)
         p.stage = .Proved
         return .Proved { theirs: life, got: .None }
@@ -230,7 +253,8 @@ fn Line.listen<M>(mut l: Line<M>, mut p: Pipe, me: Side) -> Seen needs { Cable }
     if p.stage == Stage.Silent {
         p.said.push(g.encode())
         p.theirs = life
-        let reply = kvasir.remote.greeting.Greeting { version: VERSION, nonce: nonce(), program: me.mine.program, count: me.mine.count, lanes: me.lanes, speaks: SPEAKS }
+        let reply = kvasir.remote.greeting.Greeting { version: VERSION, nonce: nonce(), program: me.mine.program, count: me.mine.count, lanes: me.lanes, speaks: l.speaks() }
+        if p.speaks >= 3 { reply.share = p.share_new() }
         reply.proof = l.vouch(87, p, reply)
         p.say(reply)
         p.stage = .Greeted
@@ -238,14 +262,19 @@ fn Line.listen<M>(mut l: Line<M>, mut p: Pipe, me: Side) -> Seen needs { Cable }
         return if g.lanes == me.lanes { .Nothing } else { .Refused(.Lanes) }
     }
     if !std.crypto.ct_eq(l.vouch(67, p, core).view_of(), g.proof.view_of()) { return .Refused(.Key) }
+    if !l.seal(mut p) { p.broken = true; return .Nothing }
     p.stage = .Proved
     .Proved { theirs: p.theirs, got: .Some(g.got) }
 }
 fn Line.vouch<M>(l: Line<M>, side: u8, p: Pipe, g: kvasir.remote.greeting.Greeting) -> Vec<u8> {
+    let last = g.encode()
+    prove(l.key, side, l.label, p.all_said().view_of(), last.view_of())
+}
+/// Each part has its length in front of it.
+fn Pipe.all_said(p: Pipe) -> Vec<u8> {
     let all: Vec<u8> = []
     for s in p.said { let n = std.bytes.Bytes.with_capacity(8); n.push_u64_le(s.len()); all.push_bytes(n.view_of()); all.push_bytes(s.view_of()) }
-    let last = g.encode()
-    prove(l.key, side, l.label, all.view_of(), last.view_of())
+    all
 }
 
 /// Reads what is there, but not more than a gulp.
@@ -255,12 +284,15 @@ fn Line.read<A: ?Discard + std.Portable + std.Storable, M: std.Portable + std.St
     match l.road {
         .Cable { .. } => {
             let read: u64 = 0
+            let sealed = p.seal is .Some(_)
             while read < GULP {
                 // Room is made for as much as is asked for, and mostly little comes.
                 let most = std.num.min(std.num.max(SIP, read), GULP - read)
-                match Cable.receive(p.line, mut p.inn.data, most) { .Some(n) => { if n == 0 { return }; read += n }, .None => { p.broken = true; return } }
+                let got = if sealed { Cable.receive(p.line, mut p.raw.data, most) } else { Cable.receive(p.line, mut p.inn.data, most) }
+                match got { .Some(n) => { if n == 0 { break }; read += n }, .None => { p.broken = true; break } }
             }
-            p.more = true
+            p.more = read >= GULP
+            p.unseal()
         }
         .Hub { to } => if p.pull is .None { let line = p.line; p.pull = c.ask(to, FOREVER, { move r: kvasir.actor.Reply<Word<M>> => Word<M> { what: .Pull { line, reply: move r } } }).ok() }
     }

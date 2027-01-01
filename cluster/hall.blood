@@ -317,8 +317,8 @@ fn Gate.open<A: std.Portable + std.Storable, M: std.Portable + std.Storable + Se
     let (gate, name): (kvasir.actor.Ref<Say<M>>, str) = (c.self_ref(), w.name.clone())
     let got: Result<kvasir.remote.Peer<M>, kvasir.actor.SpawnRefused<A>> = match g.way {
         .Hub { hub } => kvasir.remote.plug(c, setup, hub, w.calls, offers, { move l: kvasir.remote.Link<M> => part(cord(move l, gate, name)) }),
-        .Net { listen } => if w.calls { match try std.sys.SocketAddr.parse(w.at) { .Ok(at) => kvasir.remote.call(c, setup, at, offers, { move l: kvasir.remote.Link<M> => part(cord(move l, gate, name)) }), .Err(_) => { return false } } } else { kvasir.remote.wait(c, setup, listen, offers, { move l: kvasir.remote.Link<M> => part(cord(move l, gate, name)) }) }
-        .Alone => match try std.sys.SocketAddr.parse(w.at) { .Ok(at) if w.calls => kvasir.remote.call(c, setup, at, offers, { move l: kvasir.remote.Link<M> => part(cord(move l, gate, name)) }), _ => { return false } }
+        .Net { listen } => if w.calls { match kvasir.remote.Address.parse(w.at) { .Some(at) => kvasir.remote.call_at(c, setup, at, offers, { move l: kvasir.remote.Link<M> => part(cord(move l, gate, name)) }), .None => { return false } } } else { kvasir.remote.wait(c, setup, listen, offers, { move l: kvasir.remote.Link<M> => part(cord(move l, gate, name)) }) }
+        .Alone => match kvasir.remote.Address.parse(w.at) { .Some(at) if w.calls => kvasir.remote.call_at(c, setup, at, offers, { move l: kvasir.remote.Link<M> => part(cord(move l, gate, name)) }), _ => { return false } }
     }
     match move got { .Ok(peer) => { g.links.push(Tie<M> { want: w.clone(), peer: move peer, until }); true }, .Err(_) => { g.again = 0; false } }
 }

@@ -22,4 +22,7 @@ message Greeting {
   // Which version of this language the program speaks. Both use the smaller one. Nothing, which means 1,
   // before Kvasir 0.3.
   uint32 speaks = 10;
+  // For this connection only: the public half of an X25519 key. Both sides send one if they speak 3, and
+  // everything after the greeting is sealed.
+  bytes share = 11;
 }

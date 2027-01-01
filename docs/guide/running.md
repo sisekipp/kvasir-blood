@@ -97,22 +97,26 @@ In a cluster you replace one node after the other, and nobody notices. Wait for 
 
 ## With Kubernetes
 
-> [!NOTE]
-> We have tried updates with real programs, but not yet inside Kubernetes. Try this in a test cluster first.
+[`examples/kubernetes`](../../examples/kubernetes/market.yaml) has an image and a manifest for the market. For each change, [a check](../../checks/kube.py) starts a small real Kubernetes with it,
+kills pods, and replaces all of them while shops pay. Each payment arrives once. We have tried one machine with three pods, and no large cluster.
 
-A [StatefulSet](https://kubernetes.io/docs/concepts/workloads/controllers/statefulset/) fits: each node keeps its name and its volume, and an update replaces one after the other, as soon as the one before is ready. So let
-`Calm` decide what ready means:
+Take the manifest as a beginning. It consists of these parts:
 
-- **Readiness probe:** say yes from the first `Calm` on, and do not take it back. A node that is not calm for a moment because another one is being replaced can still work. Leave the liveness probe to something simpler, or a cluster that waits for somebody is killed for it.
+- **A [StatefulSet](https://kubernetes.io/docs/concepts/workloads/controllers/statefulset/).** Each node keeps its name and its volume, and an update replaces one after the other, as soon as the one before is ready.
+- **A [headless Service](https://kubernetes.io/docs/concepts/services-networking/service/#headless-services)**, so that each pod has a name, such as `market-0.market`. Use these names for `at` and in `founders`, and let the node listen at `0.0.0.0`.
+  A pod gets a new address each time, and the others find it by its name. `publishNotReadyAddresses: true` is needed, because the founders have to find each other before they are ready.
 - **`podManagementPolicy: Parallel`**. Otherwise Kubernetes starts the second founder when the first one is ready, and the first one waits for the second. Updates still go one after the other.
-- **A Service for each founder**, which selects its pod by the label [`statefulset.kubernetes.io/pod-name`](https://kubernetes.io/docs/reference/labels-annotations-taints/). A pod gets a new address each time, and the address of a founder must not change.
-  Use the address of the Service for `at` and in `founders`, and let the node listen at `0.0.0.0`. Set `publishNotReadyAddresses: true`, because the founders have to find each other before they are ready.
+- **A readiness probe** that says yes from the first `Calm` on, and does not take it back. The market writes a file then. A node that is not calm for a moment because another one is being replaced can still work.
+  Leave the liveness probe to something simpler, or a cluster that waits for somebody is killed for it.
 - **A volume for the notebook**, so that a voter that comes back is the same one.
-- **`terminationGracePeriodSeconds`** longer than `end_within`, for example 60. Kubernetes sends `SIGTERM`, and your program [leaves](../../cluster/README.md#leaving).
+- **`terminationGracePeriodSeconds`** longer than `end_within`, here 60. Kubernetes sends `SIGTERM`, and your program [leaves](../../cluster/README.md#leaving).
 - **A [PodDisruptionBudget](https://kubernetes.io/docs/tasks/run-application/configure-pdb/)** with `maxUnavailable: 1`, so that nobody empties two machines at the same time.
+- **A [Secret](https://kubernetes.io/docs/concepts/configuration/secret/)** with the key of the cluster and the address of the database.
+
+Build the program with [`BLOOD_CPU=generic`](https://github.com/anomalyco/blood/blob/v0.0.28/docs/blood-defaults.md#cpu) if you do not know on which machines it runs.
 
 ## Safety
 
-- Links and clusters are **not encrypted**. Keep them in a private network or a tunnel, and read the key from a file or a variable, and not from the program.
+- Links and clusters [encrypt what they send](../../remote/README.md#which-networks-are-safe-enough), but nobody has audited that yet. So keep them in a private network or a tunnel all the same. Take a long random key, and read it from a file or a variable, and not from the program.
 - A program only gets what is in its `caps`. If it needs no network, do not give it one.
 - Check what comes from outside before an actor uses it. One trap is enough to end everything.

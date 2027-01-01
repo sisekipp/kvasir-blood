@@ -23,6 +23,11 @@
 ///
 ///     blood run kvasir.examples.market.main -- alone
 ///
+/// It also runs on several machines. Then `MARKET_AT` is the address of this program, as the others call it, and
+/// `MARKET_FOUNDERS` has the first ones, such as `a=a.example:7700,b=b.example:7700,c=c.example:7700`. All of them
+/// need the same `MARKET_KEY`. `examples/kubernetes` does that, and there `MARKET_READY` names a file that exists
+/// as soon as the next program can be replaced.
+///
 /// `market.proto` has made `market_proto.blood`, see `town.blood`.
 namespace kvasir.examples.market
 
@@ -183,6 +188,12 @@ enum Actor {
     /// Connects several nodes in one test.
     Hub(kvasir.remote.Hub<Msg>), Gone,
 }
+/// Tells whoever replaces programs that this one is ready.
+pub shareable service Sign { fn ready() }
+layer NoSign: Sign { fn ready() {} }
+/// A file that somebody can look for.
+layer FileSign(path: str): Sign needs { std.sys.Fs, std.sys.Stdio } { fn ready() { if (try std.sys.Fs.write(path, [])).is_err() { std.sys.Stdio.eprintln("cannot write $path, so nobody sees that this program is ready") } } }
+
 /// What every part of the cluster needs so that it can start shops and accounts.
 @derive(Copy) struct Crew { node: kvasir.actor.Ref<Msg>, journal: kvasir.actor.Ref<Msg>, plan: Plan }
 fn part_of(move part: kvasir.cluster.Part<Msg>, crew: Crew) -> Actor { .Part { part: move part, crew } }
@@ -195,7 +206,7 @@ fn hire(who: kvasir.cluster.Called<Msg>, crew: Crew) -> Option<Actor> {
         _ => .None
     }
 }
-fn Node.handle(mut n: Node, move e: kvasir.actor.Event<Msg, Wrong>, c: kvasir.actor.Context<Actor, Msg, Wrong>) -> Result<kvasir.actor.Next, Wrong> needs { std.sys.Clock, std.sys.Stdio } {
+fn Node.handle(mut n: Node, move e: kvasir.actor.Event<Msg, Wrong>, c: kvasir.actor.Context<Actor, Msg, Wrong>) -> Result<kvasir.actor.Next, Wrong> needs { Sign, std.sys.Clock, std.sys.Stdio } {
     match move e {
         .Started => {
             let got: Result<kvasir.actor.Ref<Msg>, kvasir.actor.SpawnRefused<Actor>> = c.spawn(Actor.Journal(kvasir.persist.Journal.new()))
@@ -206,6 +217,8 @@ fn Node.handle(mut n: Node, move e: kvasir.actor.Event<Msg, Wrong>, c: kvasir.ac
         }
         .Message(.News(x)) => {
             std.sys.Stdio.eprintln("${n.settings.node}: $x")
+            // It stays ready when somebody else is replaced.
+            if x is .Calm { Sign.ready() }
             if x is .Left { return .Ok(.Stop) }
             if x is .Joined && n.looks { for i in 0..n.plan.shops { n.look(i, c) } }
         }
@@ -236,7 +249,7 @@ fn Node.saw(mut n: Node, ask: kvasir.actor.AskId, has: Option<(u64, u64)>, c: kv
     if n.found == n.plan.shops && n.looks { n.looks = false; std.sys.Stdio.eprintln("all together ${n.sum} cents"); if n.town is .Some(t) { let _ = t.leave(c) } }
 }
 
-fn step(mut a: Actor, move e: kvasir.actor.Event<Msg, Wrong>, c: kvasir.actor.Context<Actor, Msg, Wrong>) -> Result<kvasir.actor.Next, Wrong> needs { kvasir.remote.Cable, kvasir.persist.Store, kvasir.cluster.Notebook, std.sys.Clock, std.sys.Stdio } {
+fn step(mut a: Actor, move e: kvasir.actor.Event<Msg, Wrong>, c: kvasir.actor.Context<Actor, Msg, Wrong>) -> Result<kvasir.actor.Next, Wrong> needs { Sign, kvasir.remote.Cable, kvasir.persist.Store, kvasir.cluster.Notebook, std.sys.Clock, std.sys.Stdio } {
     let me = Actor.Gone
     std.mem.swap(mut a, mut me)
     match move me {
@@ -277,7 +290,7 @@ fn renew(move a: Actor) -> Actor {
     }
 }
 
-fn play(move first: Node, leaves: std.sync.WaitFlag) -> kvasir.actor.Exit<Wrong> needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, kvasir.remote.Cable, kvasir.remote.Exchange, kvasir.persist.Store, kvasir.cluster.Notebook } {
+fn play(move first: Node, leaves: std.sync.WaitFlag) -> kvasir.actor.Exit<Wrong> needs { Sign, std.tasks.Tasks, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, kvasir.remote.Cable, kvasir.remote.Exchange, kvasir.persist.Store, kvasir.cluster.Notebook } {
     let actors = kvasir.cluster.actors_for(first.settings.slots, 8) + 2 * first.plan.shops + 8
     kvasir.actor.run_supervised<Actor, Msg, Wrong>(Actor.Node(move first), .{ workers: 4, max_actors: kvasir.actor.MaxActors(std.num.max(1024, actors)) },
         { (mut a: Actor, move e: kvasir.actor.Event<Msg, Wrong>, c: kvasir.actor.Context<Actor, Msg, Wrong>) -> Result<kvasir.actor.Next, Wrong> => step(mut a, move e, c) },
@@ -287,12 +300,12 @@ fn play(move first: Node, leaves: std.sync.WaitFlag) -> kvasir.actor.Exit<Wrong>
         { move _m: Msg => () },
         { sys: kvasir.actor.System<Actor, Msg, Wrong> => let _ = all { network(sys), farewell(sys, leaves) } }).exit
 }
-fn network(sys: kvasir.actor.System<Actor, Msg, Wrong>) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, kvasir.remote.Exchange } { let _ = try kvasir.remote.serve(sys) }
+fn network(sys: kvasir.actor.System<Actor, Msg, Wrong>) needs { std.tasks.Tasks, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, kvasir.remote.Exchange } { let _ = try kvasir.remote.serve(sys) }
 fn farewell(sys: kvasir.actor.System<Actor, Msg, Wrong>, leaves: std.sync.WaitFlag) {
     while sys.is_running() { if leaves.wait_timeout(200_000_000) { let _ = sys.tell(sys.root<Actor, Msg, Wrong, Msg>(), Msg.Leave); break } }
 }
 /// Runs the program, and waits for Ctrl-C meanwhile. Then the node leaves the cluster in an orderly way.
-fn watch(first: Node, signals: std.sys.SignalWatcher) -> kvasir.actor.Exit<Wrong> needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, kvasir.remote.Cable, kvasir.remote.Exchange, kvasir.persist.Store, kvasir.cluster.Notebook } {
+fn watch(first: Node, signals: std.sys.SignalWatcher) -> kvasir.actor.Exit<Wrong> needs { Sign, std.tasks.Tasks, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Signals, kvasir.remote.Cable, kvasir.remote.Exchange, kvasir.persist.Store, kvasir.cluster.Notebook } {
     let leaves = std.sync.WaitFlag.new()
     let end = scope {
         let t = fork { play(first.clone(), leaves) }
@@ -303,6 +316,13 @@ fn watch(first: Node, signals: std.sys.SignalWatcher) -> kvasir.actor.Exit<Wrong
     end
 }
 
+fn refuse(move signals: std.sys.SignalWatcher, why: str) -> u8 needs { std.sys.Signals, std.sys.Stdio } { std.sys.Stdio.eprintln(why); let _ = try std.sys.Signals.close(move signals); 1 }
+/// Reads `a=address,b=address`.
+fn founders_of(text: str) -> Vec<(str, str)> {
+    let all: Vec<(str, str)> = []
+    for one in text.split(",") { let two = one.split("="); if two.len() == 2 { all.push((two[0].clone(), two[1].clone())) } }
+    all
+}
 fn number(name: str, other: u64) -> u64 needs { std.sys.Env } { (try std.num.parse_u64(std.sys.Env.var(name) ?? "")).ok() ?? other }
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Signals, std.sys.TlsRoots } {
     // Before anything else, because a thread that is there already would be ended by the signal.
@@ -311,26 +331,36 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.D
     let plan = Plan { shops: number("MARKET_SHOPS", 4), payments: number("MARKET_PAYMENTS", 100), pause: number("MARKET_PAUSE", 250).to_i64() }
     // Where the first three are. n4 has the next port, and so on.
     let port = number("MARKET_PORT", 7710)
-    let founders: Vec<(str, str)> = []
-    for i in 1..4 { founders.push(("n$i", "127.0.0.1:${port + i}")) }
+    let founders = founders_of(std.sys.Env.var("MARKET_FOUNDERS") ?? "n1=127.0.0.1:${port + 1},n2=127.0.0.1:${port + 2},n3=127.0.0.1:${port + 3}")
     let place = if name.len() == 2 { (name.byte(1) - 48).to_u64() } else { 0 }
-    let mine = port + place
     // Behind a proxy it listens somewhere else than the others call.
-    let door = number("MARKET_LISTEN", port) + place
+    let door = std.sys.SocketAddr.localhost((number("MARKET_LISTEN", port) + place).to_u16())
+    let at = "127.0.0.1:${port + place}"
+    if std.sys.Env.var("MARKET_AT") is .Some(x) {
+        let .Some(.Name { port: here, .. } | .Number(.V4 { port: here, .. })) = kvasir.remote.Address.parse(x) else { return refuse(move signals, "$x is no address") }
+        at = x.clone()
+        door = std.sys.SocketAddr.unspecified(here)
+    }
     let lease = std.time.millis(number("MARKET_LEASE", 15_000).to_i64())
     let always: Vec<(str, str)> = []
     for i in 0..plan.shops { always.push(("shop", "$i")) }
     // Level 2 has the fee.
     let levels = kvasir.cluster.Levels { oldest: 1, newest: 2, hold: number("MARKET_HOLD", 0) }
-    // A real program reads the key from a file or a variable.
+    // `checks/roll.py` acts as if there were something new again.
+    if number("MARKET_NEWEST", 2) > 2 { levels.newest = kvasir.cluster.Level(3) }
+    let key = std.sys.Env.var("MARKET_KEY") ?? "only for this example"
+    if key.len() < kvasir.remote.MIN_KEY { return refuse(move signals, "the key is too short") }
     let settings = if name == "alone" { kvasir.cluster.Settings { always, levels, ..kvasir.cluster.Settings.alone("alone") } } else {
-        kvasir.cluster.Settings { node: name.clone(), at: if name == "look" { "" } else { "127.0.0.1:$mine" }, key: kvasir.remote.Key.new("only for this example"), founders, owns: name != "look", lease, always, levels }
+        kvasir.cluster.Settings { node: name.clone(), at: if name == "look" { "" } else { at.clone() }, key: kvasir.remote.Key.new(key), founders, owns: name != "look", lease, always, levels }
     }
-    let way: kvasir.cluster.Way<Msg> = if name == "alone" || name == "look" { .Alone } else { .Net { listen: std.sys.SocketAddr.localhost(door.to_u16()) } }
+    let way: kvasir.cluster.Way<Msg> = if name == "alone" || name == "look" { .Alone } else { .Net { listen: door } }
     let first = Node { settings: move settings, way: move way, plan, looks: name == "look" }
     let end = provide { std.tasks.PoolTasks, kvasir.remote.Switch, kvasir.remote.Sockets, kvasir.cluster.files.Folder(std.sys.Env.var("MARKET_NOTES") ?? "market_$name") } {
-        if name == "alone" { provide { kvasir.persist.files.Files("market_store") } { watch(first, signals) } }
-        else { provide { crypto.Unaudited, tls.Unaudited, kvasir.persist.postgres.Shared(std.sys.Env.var("MARKET_STORE") ?? "postgres://postgres@localhost/market") } { watch(first, signals) } }
+        if name == "alone" { provide { kvasir.persist.files.Files("market_store"), NoSign } { watch(first, signals) } }
+        else { provide { crypto.Unaudited, tls.Unaudited, kvasir.persist.postgres.Shared(std.sys.Env.var("MARKET_STORE") ?? "postgres://postgres@localhost/market") } {
+            let sign = std.sys.Env.var("MARKET_READY")
+            if sign is .Some(path) && name != "look" { let _ = try std.sys.Fs.remove(path); provide { FileSign(path) } { watch(first, signals) } } else { provide { NoSign } { watch(first, signals) } }
+        } }
     }
     let _ = try std.sys.Signals.close(move signals)
     if end is .Failed(w) { std.sys.Stdio.eprintln("ended with $w"); return 1 }

@@ -146,8 +146,11 @@ its largest variant counts. Derive only `Show` for a type that has a `Part` in i
 `Settings` says who this node is, and names the first voters, the **founders**. These are the same on every node, also on one that joins later:
 
 ```rust
-        kvasir.cluster.Settings { node: name.clone(), at: if name == "look" { "" } else { "127.0.0.1:$mine" }, key: kvasir.remote.Key.new("only for this example"), founders, owns: name != "look", lease, always, levels }
+        kvasir.cluster.Settings { node: name.clone(), at: if name == "look" { "" } else { at.clone() }, key: kvasir.remote.Key.new(key), founders, owns: name != "look", lease, always, levels }
 ```
+
+`at` is the address that the others call, and `founders` has one for each of them. An address can be a name, such as `market-0.market:7700`. Then a node can come back at
+another place, and the others find it. Without an `at`, nobody can call this node, and it calls the others.
 
 A cluster is founded once, when **all** founders are there. After that more than half of them are enough. As long as somebody is missing, the news
 says who. A node that is its own only founder begins at once: `Settings.alone("n1")`.
@@ -430,8 +433,8 @@ To kill a program, stop its first actor. [`examples/market_tests.blood`](../exam
 
 ## Limits
 
-- **Nothing is encrypted**, as with [links](../remote/README.md#which-networks-are-safe-enough). Use a private network or a tunnel.
-- **Addresses are numbers, and not names.** The one of a founder must stay the same when it is started again, because others call it there.
+- **The encryption is unaudited**, as with [links](../remote/README.md#which-networks-are-safe-enough). Everybody who has the key belongs to the cluster, and changing it needs a full stop.
+- The list of the founders stays the same, and so does the name or the address of each of them. Behind a name, a founder can [move](#joining).
 - **A cluster needs a majority.** Two halves that both go on would be the mistake that this package is there to prevent.
 - One very busy actor is as fast as one actor. Nothing divides it.
 - An actor stays where it is if it has much to do. Each node gets the same number of slots, and not the same amount of work.

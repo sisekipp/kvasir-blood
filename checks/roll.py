@@ -2,7 +2,7 @@
 """Puts a new version in place while everything goes on, with real programs and one PostgreSQL. A cluster of the
 last release gets the program of today, one node after the other, goes back to the release, and then forward for
 good. Meanwhile nodes are killed. In the end every payment has arrived once, no fee is lost, and the release is
-refused, because it does not know fees.
+refused, because the level of the cluster is higher than what it knows.
 
     KVASIR_POSTGRES=... checks/roll.py [SEED]
 
@@ -13,26 +13,25 @@ import io, os, pathlib, random, re, shutil, signal, subprocess, sys, tarfile, te
 import cut
 from town import Failed, LEASE, NODES, SHOPS, Town
 
-RELEASE = os.environ.get("RELEASE", "v0.2.0")
+RELEASE = os.environ.get("RELEASE", "v0.3.0")
+# The highest level that the release knows. The program of today acts as if it knew one more.
+KNOWS = 2
 SECONDS = 50
 
 
 class Roll(Town):
     def __init__(self, old, new, where, seed):
         super().__init__(old, where, SECONDS, seed)
-        self.old, self.new, self.runs_new, self.hold, self.waits = old, new, set(), True, []
+        self.old, self.new, self.hold, self.waits = old, new, True, []
 
-    def env(self, notes): return {**super().env(notes), "MARKET_HOLD": "1" if self.hold else "0"}
+    def env(self, notes): return {**super().env(notes), "MARKET_HOLD": str(KNOWS) if self.hold else "0", "MARKET_NEWEST": str(KNOWS + 1)}
 
     def ready(self, n, since):
-        """Until the next one can go. The release does not say when everything is calm."""
-        self.wait(since, n.name, n.starts, "Joined", LEASE * 6)
-        if n.name in self.runs_new: self.wait(since, n.name, n.starts, "Calm", LEASE * 6)
-        else: time.sleep(1)
+        """Until the next one can go."""
+        self.wait(since, n.name, n.starts, "Calm", LEASE * 6)
 
     def start(self, n, program):
         self.program = program
-        (self.runs_new.add if program == self.new else self.runs_new.discard)(n.name)
         n.start()
 
     def replace(self, n, program):
@@ -54,7 +53,7 @@ class Roll(Town):
         for x in self.nodes:
             if not x.runs(): raise Failed(f"{x.name} has ended with {x.p.returncode}")
 
-    def risen(self): return any("Level { 0: 2 }" in l for _, _, _, l in self.said)
+    def risen(self): return any(f"Level {{ 0: {KNOWS + 1} }}" in l for _, _, _, l in self.said)
 
     def one_by_one(self, program):
         for n in self.rng.sample(self.nodes, len(self.nodes)): self.replace(n, program)
@@ -95,7 +94,6 @@ class Roll(Town):
         n = self.rng.choice(self.nodes)
         since = time.time(); n.kill(); self.start(n, self.new); self.ready(n, since)
         self.note("killed")
-        # Only the program of today knows what the accounts have got in fees.
         self.program, self.seconds = self.new, 0
 
     def fees(self):

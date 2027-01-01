@@ -1,0 +1,372 @@
+/// Sealed connections: the keys, the records, somebody in between who listens or changes something, and older
+/// programs. The numbers come from a second implementation, Python's `cryptography`.
+namespace kvasir.remote
+
+fn hexed(b: [u8]) -> str { let s = ""; for x in b { for d in [x >> 4, x & 15] { s.push_byte(std.enc.hex_digit_lower(d.to_u64())) } }; s }
+fn counted(n: u64, from: u64) -> Vec<u8> { let v: Vec<u8> = []; for i in 0..n { v.push(((from + i) % 251).to_u8()) }; v }
+/// The keys of both sides, as in the script that has made the numbers.
+fn sealed_pair() -> Option<(Seal, Seal)> {
+    let key = Key.new("a key only for the vectors")
+    let (a, b) = (Secret { bytes: array_of(counted(32, 0).view_of()) }, Secret { bytes: array_of(counted(32, 100).view_of()) })
+    let said = std.bytes.of_str("everything that was said")
+    let x = seal_of(key, "shop\ntown\n1", said, a, b.share().view_of(), true)?
+    let y = seal_of(key, "shop\ntown\n1", said, b, a.share().view_of(), false)?
+    .Some((x, y))
+}
+
+test "seal: the same bytes as another implementation" {
+    let b = Secret { bytes: array_of(counted(32, 100).view_of()) }
+    assert hexed(b.share().view_of()) == "7d9c24316539825c1896e57f28197746793ce60cbee3ad47da9d07b85fa55e2a"
+    let .Some((x, y)) = sealed_pair() else { assert false; return }
+    assert hexed(x.mine) == "4df3783ebc8b063ff81704d08e5380e3f706f6776867b43d0e3a9bb595bf18d6"
+    assert hexed(x.theirs) == "8ef068b28327efb76a8ab4d66a709dfe9651e8cf9e4a60f07a7842f3a47fe885"
+    assert x.mine == y.theirs && x.theirs == y.mine
+    let out = std.bytes.Bytes.new()
+    x.close(std.bytes.of_str("hello"), mut out)
+    assert hexed(out.view_of()) == "150000007b13f0e677980f6ae45cf9b1a081c271e90d85a424"
+    // Longer than a record.
+    let long = counted(20_000, 0)
+    x.close(long.view_of(), mut out)
+    assert hexed(std.crypto.sha256(out.view_of())) == "fc0f87da929bd663b90dd32eb734a73625ffcd9ce3c197531e25c23a6afb7250"
+    let back = std.bytes.Bytes.new()
+    assert y.open(out.view_of(), mut back) == .Some(out.len())
+    assert back.len() == 20_005 && back.view_range(5, 20_005) == long.view_of()
+}
+
+test "seal: in pieces of any size, what goes in comes out" (seed: u64, mut tape: std.Tape) {
+    let .Some((x, y)) = sealed_pair() else { assert false; return }
+    let (said, heard) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    let wire = Spool {}
+    for _ in 0..12 {
+        let b = counted(match tape.pick(4) { 0 => 1, 1 => tape.pick(60), 2 => RECORD - 1 + tape.pick(3), _ => tape.pick(40_000) }, tape.pick(251))
+        said.push_bytes(b.view_of())
+        let whole = std.bytes.Bytes.new()
+        x.close(b.view_of(), mut whole)
+        let at: u64 = 0
+        while at < whole.len() {
+            let n = std.num.min(1 + tape.pick(30_000), whole.len() - at)
+            wire.data.push_bytes(whole.view_range(at, at + n))
+            at += n
+            match y.open(wire.view(), mut heard) { .Some(k) => wire.drop(k), .None => { assert false; return } }
+        }
+        assert wire.len() == 0 && heard.view_of() == said.view_of()
+    }
+}
+
+/// What somebody in between can do with the records `all`.
+fn meddle(mut tape: std.Tape, all: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    let v = all.clone()
+    let i = tape.pick(v.len())
+    match tape.pick(6) {
+        0 => { let k = tape.pick(v[i].len()); v[i][k] = v[i][k] ^ (1u8 << tape.pick(8).to_u8()) }
+        1 => { let _ = try v.remove(i) }
+        2 => { let one = v[i].clone(); let _ = try v.insert(i, one) }
+        3 => { let k = tape.pick(v.len()); let (a, b) = (v[i].clone(), v[k].clone()); v[i] = b; v[k] = a }
+        4 => { let k = tape.pick(v[i].len()); let _ = try v[i].remove(k) }
+        _ => { let k = tape.pick(v[i].len()); let _ = try v[i].insert(k, tape.pick(256).to_u8()) }
+    }
+    v
+}
+/// `None` if everything is as it should be. `caught` counts what was noticed at once.
+fn changed(mut tape: std.Tape, mut caught: u64) -> Option<str> {
+    let (x, y) = sealed_pair()?
+    let (plain, wire): (Vec<Vec<u8>>, Vec<Vec<u8>>) = ([], [])
+    for i: u64 in 0..6 {
+        let b = counted(1 + tape.pick(40), 50 * i)
+        let w = std.bytes.Bytes.new()
+        x.close(b.view_of(), mut w)
+        plain.push(move b)
+        wire.push(w.into_vec())
+    }
+    let odd = meddle(mut tape, wire)
+    if odd == wire { return .None }
+    let (all, heard, truth) = (std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    for w in odd { all.push_bytes(w.view_of()) }
+    for b in plain { truth.push_bytes(b.view_of()) }
+    let went = y.open(all.view_of(), mut heard)
+    // At the end a record can be missing, or wait for the rest of it. Nothing else may go unnoticed.
+    if heard.len() > truth.len() || heard.view_of() != truth.view_range(0, heard.len()) { return .Some("${heard.len()} bytes came out, of ${truth.len()}") }
+    match went { .None => caught += 1, .Some(n) => if n == all.len() && odd.len() == wire.len() { return .Some("nobody has noticed") } }
+    .None
+}
+test "seal: whatever somebody changes on the way, only a true beginning comes out" {
+    let caught: u64 = 0
+    for seed: u64 in 0..3_000 { let tape = std.tape.fresh(seed); if changed(mut tape, mut caught) is .Some(w) { std.test.fail_msg("seed $seed: $w"); return } }
+    assert caught > 2_000
+}
+test "seal: nobody gets through with a record of his own" (seed: u64, mut tape: std.Tape) {
+    let .Some((x, y)) = sealed_pair() else { assert false; return }
+    let b: Vec<u8> = []
+    for _ in 0..tape.pick(200) { b.push(tape.pick(256).to_u8()) }
+    let framed = std.bytes.Bytes.new()
+    if tape.pick(2) == 0 { framed.push_u32_le(b.len().to_u32()) }
+    framed.push_bytes(b.view_of())
+    let out = std.bytes.Bytes.new()
+    let _ = y.open(framed.view_of(), mut out)
+    assert out.len() == 0
+    // The own words, sent back.
+    let mine = std.bytes.Bytes.new()
+    x.close(b.view_of(), mut mine)
+    if b.len() > 0 { assert x.open(mine.view_of(), mut out) is .None && out.len() == 0 }
+}
+
+/// Two sides that greet each other, as over the network.
+fn street(r: kvasir.actor.Rehearsal<Labs, Ta, Tm, Tf>) -> Hall {
+    let h = hall(r)
+    h.shop.road = .Cable { at: .Number(std.sys.SocketAddr.localhost(7000)) }
+    h.town.road = h.shop.road.clone()
+    h
+}
+/// Both sides of a connection after the greeting, and every byte of it.
+fn Hall.meet(mut h: Hall, mut wire: std.bytes.Bytes) -> Option<(Pipe, Pipe)> needs { Cable } {
+    let p = h.call()
+    let q = pipe_new(2, 0)
+    for _ in 0..2 {
+        let a = p.words()
+        wire.push_bytes(a.view_of())
+        q.hears(a)
+        let _ = h.town.listen(mut q, h.you)
+        let b = q.words()
+        wire.push_bytes(b.view_of())
+        p.hears(b)
+        if p.stage != Stage.Proved { let _ = h.shop.listen(mut p, h.me) }
+    }
+    if p.stage == Stage.Proved && q.stage == Stage.Proved { .Some((move p, move q)) } else { .None }
+}
+fn contains(b: [u8], what: str) -> bool {
+    let w = std.bytes.of_str(what)
+    if b.len < w.len() { return false }
+    for i in 0..b.len - w.len() + 1 { if b[i..i + w.len()] == w { return true } }
+    false
+}
+
+test "seal: nothing can be read on the way, and nothing looks the same twice" {
+    let r = stage(room())
+    provide { Numbers(1) } {
+        let h = street(r)
+        let seen: Vec<Vec<u8>> = []
+        for _ in 0..2 {
+            let wire = std.bytes.Bytes.new()
+            let .Some((p, q)) = h.meet(mut wire) else { assert false; return }
+            assert p.speaks == 3 && q.speaks == 3 && p.seal is .Some(_) && q.seal is .Some(_)
+            assert p.secret is .None && q.secret is .None
+            // The names of the programs are no secret, but the key is.
+            assert !contains(wire.view_of(), "only for tests")
+            for _ in 0..2 {
+                let t = Track { open: true }
+                let at = t.begin(TELL)
+                t.out.data.push_str("account-4711 gets 900 cents")
+                t.close(at)
+                let (pp, qq) = (p.clone(), q.clone())
+                pp.fill(mut t)
+                let w = pp.words()
+                assert !contains(w.view_of(), "4711") && !contains(w.view_of(), "cents")
+                for s in seen { assert s != w }
+                qq.raw.data.push_bytes(w.view_of())
+                qq.unseal()
+                assert contains(qq.inn.view(), "account-4711 gets 900 cents") && !qq.broken
+                // And back.
+                qq.loose(PING, 0)
+                pp.raw.data.push_bytes(qq.words().view_of())
+                pp.unseal()
+                assert pp.inn.len() == 13 && !pp.broken
+                pp.inn.drop(13)
+                qq.inn.drop(qq.inn.len())
+                seen.push(w)
+                p = pp
+                q = qq
+            }
+        }
+    }
+    r.close()
+}
+
+test "seal: what comes right behind the greeting is opened as well" {
+    let r = stage(room())
+    provide { Numbers(1) } {
+        let h = street(r)
+        let p = h.call()
+        let q = pipe_new(2, 0)
+        q.hears(p.words())
+        let _ = h.town.listen(mut q, h.you)
+        p.hears(q.words())
+        assert h.shop.listen(mut p, h.me) is .Proved { .. }
+        p.loose(PING, 0)
+        q.hears(p.words())
+        assert h.town.listen(mut q, h.you) is .Proved { .. }
+        assert q.inn.len() == 13 && q.inn.view()[4] == PING && q.raw.len() == 0
+    }
+    r.close()
+}
+
+test "seal: the keys do not show themselves" {
+    let r = stage(room())
+    provide { Numbers(1) } {
+        let h = street(r)
+        let first = h.call()
+        let wire = std.bytes.Bytes.new()
+        let .Some((p, _)) = h.meet(mut wire) else { assert false; return }
+        let text = "${first} ${p}"
+        assert contains(std.bytes.of_str(text), "a secret") && contains(std.bytes.of_str(text), "a seal after 0 and 0")
+        if p.seal is .Some(s) { let k = "${s.mine[0]}, ${s.mine[1]}, ${s.mine[2]}"; assert !contains(std.bytes.of_str(text), k) }
+        if first.secret is .Some(s) { let k = "${s.bytes[0]}, ${s.bytes[1]}, ${s.bytes[2]}"; assert !contains(std.bytes.of_str(text), k) }
+    }
+    r.close()
+}
+
+/// The first whole greeting in `b`, changed by somebody in between.
+fn rewritten(b: Vec<u8>, how: u64) -> Vec<u8> {
+    let n = frame_len(b.view_of(), 0)
+    let .Ok(g) = try kvasir.remote.greeting.Greeting.decode(b.view_of()[HEAD..n], proto.Options.standard()) else { return b.clone() }
+    let p = pipe_new(0, 0)
+    p.say(match how {
+        0 => kvasir.remote.greeting.Greeting { speaks: 2, share: [], ..g.clone() }
+        1 => kvasir.remote.greeting.Greeting { speaks: 0, ..g.clone() }
+        2 => kvasir.remote.greeting.Greeting { share: [], ..g.clone() }
+        3 => kvasir.remote.greeting.Greeting { share: Secret { bytes: [9u8; 32] }.share(), ..g.clone() }
+        _ => g.clone()
+    })
+    let out = p.words()
+    out.push_bytes(b.view_of()[n..])
+    out
+}
+test "seal: nobody in between can bring two sides to go without it" {
+    let r = stage(room())
+    provide { Numbers(1) } {
+        for side: u64 in 0..2 {
+            for how: u64 in 0..5 {
+                let h = street(r)
+                let p = h.call()
+                let q = pipe_new(2, 0)
+                let hello = p.words()
+                q.hears(if side == 0 { rewritten(hello, how) } else { hello })
+                let _ = h.town.listen(mut q, h.you)
+                let welcome = q.words()
+                p.hears(if side == 1 { rewritten(welcome, how) } else { welcome })
+                let a = h.shop.listen(mut p, h.me)
+                let proof = p.words()
+                q.hears(proof)
+                let b = h.town.listen(mut q, h.you)
+                if how == 4 { assert a is .Proved { .. } && b is .Proved { .. } }
+                else { assert !(a is .Proved { .. }) && !(b is .Proved { .. }) && p.seal is .None && q.seal is .None }
+            }
+        }
+    }
+    r.close()
+}
+
+test "seal: a program of Kvasir 0.3 or before goes without it" {
+    let r = stage(room())
+    provide { Numbers(1) } {
+        for old: u32 in 0..3 {
+            let h = street(r)
+            // It calls.
+            let (p, q) = (pipe_new(1, 0), pipe_new(2, 0))
+            let hello = kvasir.remote.greeting.Greeting { version: 1, nonce: nonce(), program: 5, count: 1, lanes: 2, to_program: 6, to_count: 1, speaks: old }
+            p.say(hello)
+            p.stage = .Greeted
+            q.hears(p.words())
+            let _ = h.town.listen(mut q, h.you)
+            let w = q.words()
+            let g = try kvasir.remote.greeting.Greeting.decode(w.view_of()[HEAD..], proto.Options.standard())
+            assert g is .Ok(x) && x.share.len() == 0
+            p.hears(w)
+            // The old program does not know version 3. Nor does a side of a hub.
+            h.shop.road = .Hub { to: r.me().self_ref() }
+            assert h.shop.listen(mut p, h.me) is .Proved { .. }
+            q.hears(p.words())
+            assert h.town.listen(mut q, h.you) is .Proved { .. }
+            assert p.seal is .None && q.seal is .None
+            q.loose(PING, 0)
+            assert q.w.view()[4] == PING
+            // It waits. It keeps the share that it does not know among the unknown fields.
+            h.shop.road = h.town.road.clone()
+            let c = h.call()
+            let said = c.words()
+            let s = pipe_new(2, 0)
+            s.said.push(said.view_of()[HEAD..].to_vec())
+            let reply = kvasir.remote.greeting.Greeting { version: 1, nonce: nonce(), program: 6, count: 1, lanes: 2, speaks: old }
+            reply.proof = h.town.vouch(87, s, reply)
+            s.say(reply)
+            c.hears(s.words())
+            assert h.shop.listen(mut c, h.me) is .Proved { .. } && c.seal is .None && !c.broken
+        }
+    }
+    r.close()
+}
+
+/// Somebody in between: listens to everything, and changes a byte now and then while `mean` is not 0.
+pub shareable service Spy { fn heard() -> Vec<u8>; fn be(mean: u64); fn changed() -> u64 }
+linear struct Ear_ { all: Vec<u8>, mean: u64, count: u64, changed: u64 }
+fn ear_drop(move m: std.sync.Mutex<Ear_>) { let Ear_ { .. } = m.into_inner() }
+layer Between: Cable, Spy needs { Exchange, std.sys.Net, std.sys.Random } {
+    let ear: std.sync.Mutex<Ear_> = std.sync.Mutex.new(Ear_ { all: [], mean: 0, count: 0, changed: 0 })
+    defer ear_drop(move ear)
+    fn heard() -> Vec<u8> { ear.with { mut e => e.all.clone() } }
+    fn be(mean: u64) { ear.with { mut e => e.mean = mean } }
+    fn changed() -> u64 { ear.with { mut e => e.changed } }
+    fn number() -> u64 { provide { Sockets } { Cable.number() } }
+    fn call(to: Address, label: str, bell: kvasir.actor.Bell) -> u64 { provide { Sockets } { Cable.call(to, label, bell) } }
+    fn wait(at: std.sys.SocketAddr, label: str, bell: kvasir.actor.Bell) -> Option<u64> { provide { Sockets } { Cable.wait(at, label, bell) } }
+    fn arrived(door: u64) -> Option<u64> { provide { Sockets } { Cable.arrived(door) } }
+    fn strangers(door: u64) -> Vec<str> { provide { Sockets } { Cable.strangers(door) } }
+    fn send(line: u64, bytes: std.bytes.Bytes, from: u64) -> Option<u64> { provide { Sockets } { Cable.send(line, bytes, from) } }
+    fn receive(line: u64, mut into: std.bytes.Bytes, most: u64) -> Option<u64> {
+        let at = into.len()
+        let n = provide { Sockets } { Cable.receive(line, mut into, most) }
+        ear.with { mut e =>
+            e.all.push_bytes(into.view_range(at, into.len()))
+            e.count += 1
+            if e.mean > 0 && e.count % e.mean == 0 && into.len() > at { let i = at + e.count * 7_919 % (into.len() - at); into.set(i, into.byte(i) ^ 16); e.changed += 1 }
+        }
+        n
+    }
+    fn hang_up(line: u64) { provide { Sockets } { Cable.hang_up(line) } }
+    fn close(door: u64) { provide { Sockets } { Cable.close(door) } }
+}
+test "seal: over the network, somebody in between learns nothing and changes nothing" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimRandom, std.sim.NetEnv, Switch, Between } {
+        std.sim.Env.seed(3)
+        let p = std.sys.Poll.open()?
+        let r = stage(room())
+        let who: Vec<kvasir.actor.Context<Ta, Tm, Tf>> = []
+        let n = net_of(r, mut who, setup("shop", "town"), setup("town", "shop"))
+        let next: u64 = 1
+        for round: u64 in 0..40 {
+            Spy.be(if round % 4 == 3 { 0 } else { 5 + round % 7 })
+            for _ in 0..3 { assert n.pay(r, next); next += 1 }
+            n.wait(r, who, mut p, 60)
+        }
+        Spy.be(0)
+        n.wait(r, who, mut p, 8_000)
+        assert Spy.changed() > 20
+        // A greeting that was changed is refused. But the session goes on.
+        for near in [true, false] { let met: u64 = 0; for x in n.notes(near) { if x is .Met { met += 1 } else { assert x is .Refused(.Key) } }; assert met == 1 }
+        assert bank_of(r).got == upto(next - 1)
+        let all = Spy.heard()
+        assert !contains(all.view_of(), "PaidIn") && !contains(all.view_of(), "cents") && !contains(all.view_of(), "bank")
+        // The names of the programs are to be seen.
+        assert all.len() > 10_000
+        n.finish(mut p)
+        close_poller(mut p)
+        r.close()
+    }
+}
+test "seal: whoever speaks version 3 has to send a share" {
+    let r = stage(room())
+    provide { Numbers(1) } {
+        let h = street(r)
+        let (p, q) = (pipe_new(1, 0), pipe_new(2, 0))
+        p.say(kvasir.remote.greeting.Greeting { version: 1, nonce: nonce(), program: 5, count: 1, lanes: 2, to_program: 6, to_count: 1, speaks: 3 })
+        q.hears(p.words())
+        let _ = h.town.listen(mut q, h.you)
+        // It knows the key, and its proof is right.
+        p.said.push(q.words().view_of()[HEAD..].to_vec())
+        let last = kvasir.remote.greeting.Greeting { version: 1, got: 0 }
+        last.proof = h.shop.vouch(67, p, last)
+        p.say(last)
+        q.hears(p.words())
+        assert h.town.listen(mut q, h.you) is .Nothing && q.broken && q.stage != Stage.Proved
+    }
+    r.close()
+}

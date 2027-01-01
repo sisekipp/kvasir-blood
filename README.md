@@ -116,6 +116,7 @@ blood run kvasir.examples.account.main
 | **All three** | | |
 | [`insight`](openspec/changes/archive/2027-01-01-insight/proposal.md) | [See full mailboxes, stuck actors and constant restarts](insight/README.md) while the program runs, also in Prometheus | Works |
 | [`rolling-updates`](openspec/changes/archive/2027-01-01-rolling-updates/proposal.md) | [Replace the programs of a cluster one after the other](cluster/README.md#updating), with a way back | Works |
+| [`safe-links-and-names`](openspec/changes/archive/2027-01-01-safe-links-and-names/proposal.md) | [Encryption between programs](remote/README.md#which-networks-are-safe-enough), names as addresses, and a cluster [in Kubernetes](docs/guide/running.md#with-kubernetes) | Works |
 
 ## How fast
 
@@ -215,6 +216,8 @@ checks/kill.py                                  # programs that are killed while
 checks/cut.py                                   # two programs whose connection breaks
 checks/deliver.py                               # two programs that both store and are both killed
 checks/town.py                                  # a cluster whose programs are killed, stopped and cut off
+checks/roll.py                                  # the last release and this version in one cluster
+checks/kube.py                                  # a cluster in a small real Kubernetes, which needs Docker
 checks/run.sh                                   # programs that must not compile, or must end in a certain way
 python3 checks/docs.py                          # the code in the documentation is the code of the examples
 python3 checks/use.py                           # every package can be added to a new project, as the guides say

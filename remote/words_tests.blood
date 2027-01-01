@@ -5,7 +5,7 @@ namespace kvasir.remote
 layer Numbers(first: u64): Cable {
     let next: std.sync.Atomic<u64> = std.sync.Atomic.new(first)
     fn number() -> u64 { next.fetch_add(7_919, .SeqCst) }
-    fn call(_to: std.sys.SocketAddr, _label: str, _bell: kvasir.actor.Bell) -> u64 { 0 }
+    fn call(_to: Address, _label: str, _bell: kvasir.actor.Bell) -> u64 { 0 }
     fn wait(_at: std.sys.SocketAddr, _label: str, _bell: kvasir.actor.Bell) -> Option<u64> { .None }
     fn arrived(_door: u64) -> Option<u64> { .None }
     fn strangers(_door: u64) -> Vec<str> { [] }
