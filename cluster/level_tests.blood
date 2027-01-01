@@ -1,13 +1,14 @@
 /// Clusters with programs of several levels, without actors. See `level_model_tests.blood` for the model.
 namespace kvasir.cluster
 
-/// What Kvasir 0.2.0 makes of a letter, or what it would have written. It keeps the fields that it does not know.
-fn unlevelled(body: Vec<u8>, wrote: bool) -> Vec<u8> {
+/// What Kvasir 0.2.0 makes of a letter, or what it would have written if it is `wrote`. It keeps the fields that it
+/// does not know, also in the question of somebody else that it passes on.
+fn unlevelled(body: Vec<u8>, wrote: str) -> Vec<u8> {
     let .Some(l) = (try Letter.decode(body.view_of(), proto.Options.standard())).ok() else { return [] }
     match l.what {
         // It does not know this kind of letter.
         .Some(.Sealed(_)) => Letter { cluster: l.cluster }.encode()
-        .Some(.Asking(a)) if wrote => Letter { cluster: l.cluster, what: .Some(.Asking(Asking { who: if a.who is .Some(m) { .Some(Member { oldest: 0, newest: 0, hold: 0, inner: 0, ..m.clone() }) } else { .None }, ..a.clone() })) }.encode()
+        .Some(.Asking(a)) if a.who is .Some(w) && w.name == wrote => Letter { cluster: l.cluster, what: .Some(.Asking(Asking { who: if a.who is .Some(m) { .Some(Member { oldest: 0, newest: 0, hold: 0, inner: 0, ..m.clone() }) } else { .None }, ..a.clone() })) }.encode()
         _ => body.clone()
     }
 }

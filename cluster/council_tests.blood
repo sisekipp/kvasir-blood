@@ -77,7 +77,7 @@ fn Land.settle(mut l: Land, i: u64) {
             // Links keep the order between two.
             let at = l.now + l.tape.pick(l.slow + 1)
             for f in l.sky { if f.from == i && f.to == k { at = std.num.max(at, f.at) } }
-            l.sky.push(Flying { from: i, to: k, at, body: if l.dens[i].later { with_extras(body, l.dens[i].name) } else if l.dens[i].deaf || l.dens[k].deaf { unlevelled(body, l.dens[i].deaf) } else { body.clone() } })
+            l.sky.push(Flying { from: i, to: k, at, body: if l.dens[i].later { with_extras(body, l.dens[i].name) } else if l.dens[i].deaf || l.dens[k].deaf { unlevelled(body, if l.dens[i].deaf { l.dens[i].name } else { "" }) } else { body.clone() } })
         }
     }
     let was = l.dens[i].holds
