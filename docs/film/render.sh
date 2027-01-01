@@ -17,8 +17,22 @@ if [ ! -d "$studio" ]; then
     (cd "$studio" && ./scripts/bloodshot setup)
 fi
 # Bloodshot builds only films that are inside its own tree.
-mkdir -p "$studio/src/examples/flagship/kvasir"
-cp main.blood logo.blood jetbrains-mono-bold.ttf "$studio/src/examples/flagship/kvasir/"
-(cd "$studio" && ./scripts/bloodshot verify kvasir && ./scripts/bloodshot render kvasir "$assets/kvasir.mp4")
-ffmpeg -v error -y -i "$assets/kvasir.mp4" -an -vf "fps=25,scale=960:-1:flags=lanczos:in_color_matrix=bt709:in_range=tv,format=bgra" \
-    -c:v libwebp_anim -quality 80 -compression_level 6 -loop 0 "$assets/kvasir.webp"
+film=$studio/src/examples/flagship/kvasir
+mkdir -p "$film"
+cp main.blood logo.blood jetbrains-mono-bold.ttf "$film/"
+# The batteries are recorded from the website, with the actors running in it. This takes about ten minutes, so it is
+# done once: delete .grid/ after a change of the website. It needs Node with Playwright and its Chromium.
+if [ ! -f .grid/grid.mp4 ]; then
+    ../../site/build.sh
+    python3 -m http.server 8127 --bind 127.0.0.1 --directory ../../site/dist >/dev/null 2>&1 &
+    server=$!
+    trap 'kill $server' EXIT
+    sleep 1
+    node grid.js http://127.0.0.1:8127/ .grid
+fi
+cp .grid/grid.mp4 .grid/grid.txt "$film/"
+(cd "$studio" && ./scripts/bloodshot verify kvasir && ./scripts/bloodshot render kvasir target/kvasir.mp4)
+# Thousands of moving points need many bytes, so both files are smaller than what comes out of the studio.
+ffmpeg -v error -y -i "$studio/target/kvasir.mp4" -c:v libx264 -preset slow -crf 30 -pix_fmt yuv420p -movflags +faststart -c:a copy "$assets/kvasir.mp4"
+ffmpeg -v error -y -i "$studio/target/kvasir.mp4" -an -vf "fps=20,scale=800:-1:flags=lanczos:in_color_matrix=bt709:in_range=tv,format=bgra" \
+    -c:v libwebp_anim -quality 35 -compression_level 4 -loop 0 "$assets/kvasir.webp"
