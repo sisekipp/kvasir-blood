@@ -1,0 +1,106 @@
+namespace kvasir.persist
+
+@derive(Eq, Show, std.Json) struct Wallet1 { cents: i64, owner: str = "", notes: Vec<Note1> = [], limits: std.Map<str, u64> = std.Map.new(), until: Option<u64> = .None }
+@derive(Eq, Show, std.Json) struct Note1 { text: str, kind: Kind1 = Kind1.Plain }
+@derive(Copy, Eq, Show, std.Json) enum Kind1 { Plain, Loud }
+/// Two releases later: new fields, a new variant, and one field less.
+@derive(Eq, Show, std.Json) struct Wallet2 { cents: i64, owner: str = "", notes: Vec<Note2> = [], limits: std.Map<str, u64> = std.Map.new(), until: Option<u64> = .None, fee: u64 = 0, tags: Vec<str> = [] }
+@derive(Eq, Show, std.Json) struct Note2 { text: str, kind: Kind2 = Kind2.Plain, by: Option<str> = .None }
+@derive(Copy, Eq, Show, std.Json) enum Kind2 { Plain, Loud, Secret }
+@derive(Eq, Show, std.Json) struct WalletRenamed { amount: i64 = 0, owner: str = "" }
+@derive(Eq, Show, std.Json) struct WalletAlias { @std.Json(alias: "cents") amount: i64, owner: str = "", notes: Vec<Note1> = [], limits: std.Map<str, u64> = std.Map.new(), until: Option<u64> = .None }
+@derive(Copy, Eq, Show, std.Json) enum Paid1 { In { cents: u64 }, Out(u64), Closed }
+@derive(Copy, Eq, Show, std.Json) enum Paid2 { In { cents: u64, fee: u64 = 0 }, Out(u64), Closed, Frozen, Back { cents: u64 } }
+
+fn wallets() -> Samples {
+    let s = Samples.new()
+    let limits: std.Map<str, u64> = std.Map.new()
+    limits.insert("day", 500)
+    s.add(Wallet1 { cents: 5 })
+    s.add(Wallet1 { cents: 7, owner: "anna", notes: [Note1 { text: "hi" }, Note1 { text: "ho", kind: .Loud }], limits: limits.clone(), until: .Some(3) })
+    s
+}
+fn payments() -> Samples { let s = Samples.new(); for p in [Paid1.In { cents: 5 }, .Out(3), .Closed, .In { cents: 9 }] { s.add(p) }; s }
+fn misfit_fields(all: Vec<Misfit>) -> Vec<str> { let out: Vec<str> = []; for m in all { out.push(match m.loss { .Forgets(f) => f.clone(), .Unreadable(_) => "!" }) }; out }
+
+test "samples: only what is new is kept" {
+    let s = wallets()
+    assert s.len() == 2 && Samples.read(s.text()) == s
+    s.add(Wallet1 { cents: 99, owner: "berta", notes: [Note1 { text: "x", kind: .Loud }] })
+    assert s.len() == 2 && payments().len() == 3
+    // Names in a map are data.
+    let limits: std.Map<str, u64> = std.Map.new()
+    limits.insert("month", 3)
+    assert s.loses(Wallet1 { cents: 1, limits: limits.clone() }) == []
+}
+test "samples: the type of that time fits, and one with more as well" {
+    assert wallets().misfits<Wallet1>() == [] && wallets().misfits<Wallet2>() == []
+    assert payments().misfits<Paid1>() == [] && payments().misfits<Paid2>() == []
+}
+test "samples: a field was renamed or is gone" {
+    let all = wallets().misfits<WalletRenamed>()
+    assert misfit_fields(all) == ["cents", "cents", "notes", "limits", "until"] && all[0].sample.contains("\"cents\":5")
+    // With the old name as well, nothing is lost.
+    assert wallets().misfits<WalletAlias>() == []
+    assert misfit_fields(payments().misfits<Wallet1>()) == ["!", "!", "!"]
+}
+test "samples: what the earlier version would lose" {
+    let s = wallets()
+    assert s.loses(Wallet2 { cents: 5 }) == [] && s.loses(Wallet2 { cents: 5, owner: "x", until: .Some(9) }) == []
+    assert s.loses(Wallet2 { cents: 5, fee: 2 }) == ["fee"]
+    assert s.loses(Wallet2 { cents: 5, tags: ["a"], fee: 1 }) == ["fee", "tags"]
+    assert s.loses(Wallet2 { cents: 5, notes: [Note2 { text: "x", by: .Some("me") }] }) == ["notes[].by"]
+    assert s.loses(Wallet2 { cents: 5, notes: [Note2 { text: "x", kind: .Secret }] }) == ["notes[].kind.Secret"]
+    let p = payments()
+    assert p.loses(Paid2.In { cents: 7 }) == [] && p.loses(Paid2.Closed) == [] && p.loses(Paid2.Out(8)) == []
+    assert p.loses(Paid2.In { cents: 7, fee: 1 }) == ["In.fee"] && p.loses(Paid2.Frozen) == ["Frozen"] && p.loses(Paid2.Back { cents: 1 }) == ["Back"]
+    assert Samples.new().loses(Paid2.Closed).len() == 1
+}
+
+fn word_of(mut t: std.Tape) -> str { ["", "a", "Loud", "0", "fee", "x y", "day"][t.pick(7)].clone() }
+fn note_of(mut t: std.Tape) -> Note2 { Note2 { text: word_of(mut t), kind: [Kind2.Plain, .Loud, .Plain, .Secret][t.pick(4)].clone(), by: if t.pick(5) == 0 { .Some("me") } else { .None } } }
+fn wallet_of(mut t: std.Tape) -> Wallet2 {
+    let w = Wallet2 { cents: t.pick(4).to_i64() - 1, owner: word_of(mut t), until: if t.pick(2) == 0 { .Some(t.pick(3)) } else { .None }, fee: if t.pick(4) == 0 { t.pick(3) } else { 0 } }
+    for _ in 0..t.pick(3) { w.notes.push(note_of(mut t)) }
+    for _ in 0..t.pick(3) { w.limits.insert(word_of(mut t), t.pick(3)) }
+    if t.pick(6) == 0 { w.tags.push(word_of(mut t)) }
+    w
+}
+fn paid_of(mut t: std.Tape) -> Paid2 { match t.pick(6) { 0 | 1 => .In { cents: t.pick(3), fee: t.pick(2) }, 2 => .Out(t.pick(3)), 3 => .Closed, 4 => .Frozen, _ => .Back { cents: t.pick(3) } } }
+@derive(Eq, Show, std.Json) struct Wide { wallet: Option<Wallet2> = .None, all: Vec<Paid2> = [], by_name: std.Map<str, Paid2> = std.Map.new(), once: Paid2 = Paid2.Closed }
+@derive(Eq, Show, std.Json) struct Slim { wallet: Option<Wallet1> = .None, all: Vec<Paid1> = [], by_name: std.Map<str, Paid1> = std.Map.new(), once: Paid1 = Paid1.Closed }
+fn wide_of(mut t: std.Tape) -> Wide {
+    let w = Wide { wallet: if t.pick(2) == 0 { .Some(wallet_of(mut t)) } else { .None }, once: if t.pick(2) == 0 { paid_of(mut t) } else { .Closed } }
+    for _ in 0..t.pick(3) { w.all.push(paid_of(mut t)) }
+    for _ in 0..t.pick(3) { w.by_name.insert(word_of(mut t), paid_of(mut t)) }
+    w
+}
+/// Whether the real old type keeps everything: what it writes is the same value for the new one.
+fn keeps<Old: std.Json, New: std.Json + std.Eq>(x: New) -> bool {
+    match try std.json.decode<Old>(std.json.encode(x)) { .Ok(o) => match try std.json.decode<New>(std.json.encode(o)) { .Ok(y) => x == y, .Err(_) => false }, .Err(_) => false }
+}
+/// Both checks have to say the same as the old type itself.
+fn right<Old: std.Json, New: std.Json + std.Eq>(full: Samples, x: New) -> bool needs { std.test.Asserts } {
+    let fine = keeps<Old, New>(x)
+    let one = Samples.new()
+    one.add(x)
+    if (full.loses(x).len() == 0) != fine || (one.misfits<Old>().len() == 0) != fine || one.misfits<New>().len() != 0 { std.test.fail_msg("$fine ${std.json.encode(x)} ${full.loses(x)} ${one.misfits<Old>()} ${one.misfits<New>()}") }
+    (full.loses(x).len() == 0) == fine && (one.misfits<Old>().len() == 0) == fine && one.misfits<New>().len() == 0
+}
+test "samples: they say the same as the type of that time, for random values" {
+    let (w, p, s) = (wallets(), payments(), Samples.new())
+    let many = Slim { wallet: (try std.json.decode<Wallet1>(w.lines[1])).ok(), all: [Paid1.In { cents: 5 }, .Out(3), .Closed], once: .Out(1) }
+    for x in many.all { many.by_name.insert("n${many.by_name.len()}", x.clone()) }
+    for x in [Paid1.In { cents: 5 }, .Out(3), .Closed] { s.add(Slim { once: x.clone(), ..many.clone() }) }
+    s.add(Slim { wallet: (try std.json.decode<Wallet1>(w.lines[0])).ok() })
+    s.add(Slim {})
+    let rt = verify.ReachTracker.new()
+    verify.property(.{ name: "samples", trials: 400 }) { mut t =>
+        let (a, b, c) = (wallet_of(mut t), paid_of(mut t), wide_of(mut t))
+        let _ = rt.sometimes("a wallet fits", keeps<Wallet1, Wallet2>(a))
+        let _ = rt.sometimes("a wallet does not", !keeps<Wallet1, Wallet2>(a))
+        let _ = rt.sometimes("a big one fits", keeps<Slim, Wide>(c) && c.all.len() + c.by_name.len() > 2)
+        right<Wallet1, Wallet2>(w, a) && right<Paid1, Paid2>(p, b) && right<Slim, Wide>(s, c)
+    }
+    rt.assert_all()
+}

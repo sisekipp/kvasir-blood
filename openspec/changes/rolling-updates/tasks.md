@@ -22,13 +22,13 @@
 
 ## 4. What was stored
 
-- [ ] 4.1 Samples: collect, write and read. Verify renamed, removed and new fields, lists, options and kinds of events
-- [ ] 4.2 Verify with random types that the answer is that of the real old type
+- [x] 4.1 Samples: collect, write and read. Verify renamed, removed and new fields, lists, options and kinds of events
+- [x] 4.2 Verify with random values of several types that the answer is that of the real old type
 
 ## 5. Kvasir itself
 
 - [ ] 5.1 The greeting says which version a program speaks. Verify both directions with a program of version 0.2.0
-- [ ] 5.2 A level of Kvasir's own, next to that of the application
+- [x] 5.2 A level of Kvasir's own, next to that of the application
 - [ ] 5.3 `checks/town.py` with the last release: replace in both directions, with crashes, and in CI
 - [ ] 5.4 Fuzz pages and letters with unknown fields
 

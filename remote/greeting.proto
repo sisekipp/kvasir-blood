@@ -4,6 +4,7 @@ syntax = "proto3";
 package kvasir.remote.greeting;
 
 message Greeting {
+  // This is 1 and stays 1 for ever, because a program of Kvasir 0.1 or 0.2 refuses every other number.
   uint32 version = 1;
   // A new random number each time.
   bytes nonce = 2;
@@ -18,4 +19,7 @@ message Greeting {
   bytes proof = 8;
   // How much of the stream of the other side has been dealt with.
   uint64 got = 9;
+  // Which version of this language the program speaks. Both use the smaller one. Nothing, which means 1,
+  // before Kvasir 0.3.
+  uint32 speaks = 10;
 }
