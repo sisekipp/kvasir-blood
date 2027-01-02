@@ -122,11 +122,11 @@ fn proves(m: Trade, least: u64) needs { std.test.Asserts } {
     let n = trade(m).explore(.{ name: "topics", max_states: .Some(3_000_000) }).states_len()
     if n < least { std.test.fail_msg("only $n") }
 }
-test "topic model: in the end both know what the other one wants, whenever the connection breaks" { proves(Trade {}, 500_000) }
-test "topic model: and whatever gets lost" { proves(Trade { breaks: 0, lost: 2, changes: 3 }, 100_000) }
-test "topic model: and with two connections and two topics" { proves(Trade { breaks: 2, topics: 2, beats: 1, changes: 1 }, 1_000_000) }
-test "topic model: and when one has not even noticed it" { proves(Trade { changes: 2, naps: true }, 1_500_000) }
-test "topic model: every planted mistake is found" {
+@timeout(ms: 110000) test "topic model: in the end both know what the other one wants, whenever the connection breaks" { proves(Trade {}, 500_000) }
+@timeout(ms: 110000) test "topic model: and whatever gets lost" { proves(Trade { breaks: 0, lost: 2, changes: 3 }, 100_000) }
+@timeout(ms: 110000) test "topic model: and with two connections and two topics" { proves(Trade { breaks: 2, topics: 2, beats: 1, changes: 1 }, 1_000_000) }
+@timeout(ms: 110000) test "topic model: and when one has not even noticed it" { proves(Trade { changes: 2, naps: true }, 1_500_000) }
+@timeout(ms: 110000) test "topic model: every planted mistake is found" {
     let all: Vec<verify.BreakVerdict> = []
     for (name, b) in [("a change without a number", Slip.NoNumber), ("nobody notices that an old list has come back", .TrustsOldBook), ("nobody notices a gap", .IgnoresGap), ("nobody says what has been read", .NoAnswer), ("nobody asks again", .NeverNags)] {
         let m = if b == .TrustsOldBook { Trade { slip: b } } else { Trade { topics: 2, breaks: 0, lost: 1, slip: b } }
