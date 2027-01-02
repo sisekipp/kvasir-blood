@@ -161,3 +161,106 @@ test "postgres: whoever claims waits for a batch that is just being stored" {
     pg.Conn.close(move other)
     }
 }
+
+fn next(body: str) -> kvasir.persist.Change { .Next { name: LOG, body: body.clone() } }
+/// The name that the journal uses.
+const LOG: str = "\u{1}log"
+priv fn writes(url: str, w: u64, wrong: std.sync.Mutex<Vec<str>>, writing: std.sync.Atomic<u64>) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, crypto.Crypto, tls.Tls } {
+    provide { Shared(url) } {
+        if (try kvasir.persist.Store.reopen()).is_err() { wrong.with { mut v => v.push("writer $w") } }
+        for i in 0..200u64 {
+            let batch: Vec<kvasir.persist.Change> = [put("w$w", i + 1), next("[$w,$i]")]
+            // Some bring more than one page.
+            if i % 7 == 0 { batch.push(next("[$w,more]")) }
+            if (try kvasir.persist.Store.append(batch[0..])).is_err() { wrong.with { mut v => v.push("writer $w failed at $i") }; break }
+        }
+    }
+    let _ = writing.fetch_sub(1, .AcqRel)
+}
+priv fn looks(url: str, r: u64, wrong: std.sync.Mutex<Vec<str>>, writing: std.sync.Atomic<u64>) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, crypto.Crypto, tls.Tls } {
+    provide { Shared(url) } {
+        if (try kvasir.persist.Store.reopen()).is_err() { wrong.with { mut v => v.push("reader $r") } }
+        let (at, last) = (1u64, false)
+        let seen: Vec<u64> = [0, 0, 0, 0]
+        while true {
+            let some = kvasir.persist.Store.read(LOG, at, 50) catch { _ => [] }
+            for x in some {
+                if x.number != at { wrong.with { mut v => v.push("reader $r is at $at and gets ${x.number}") } }
+                at = x.number + 1
+                // The events of each program come in its order.
+                for w in 0..4u64 { if x.body == "[$w,${seen[w]}]" { seen[w] += 1 } }
+            }
+            if some.len() == 0 { if last { break }; last = writing.load(.Acquire) == 0 }
+        }
+        if at != 917 || seen != [200, 200, 200, 200] { wrong.with { mut v => v.push("reader $r ends at $at with $seen") } }
+    }
+}
+test "postgres: many programs write one log, and every reader sees the same one without a gap" {
+    provide { std.sys.Host, std.tasks.PoolTasks, crypto.Unaudited, tls.Unaudited } {
+    let .Some(url) = place("queue") else { return }
+    provide { Shared(url) } { kvasir.persist.Store.reopen()? }
+    let wrong: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    let writing: std.sync.Atomic<u64> = std.sync.Atomic.new(4u64)
+    scope {
+        let a = fork { writes(url, 0, wrong, writing) }
+        let b = fork { writes(url, 1, wrong, writing) }
+        let c = fork { writes(url, 2, wrong, writing) }
+        let d = fork { writes(url, 3, wrong, writing) }
+        let x = fork { looks(url, 0, wrong, writing) }
+        let y = fork { looks(url, 1, wrong, writing) }
+        a.join_ok(); b.join_ok(); c.join_ok(); d.join_ok(); x.join_ok(); y.join_ok()
+    }
+    let all = wrong.into_inner()
+    if all.len() > 0 { std.test.fail_msg("$all") }
+    }
+}
+
+test "postgres: an older program keeps a log from beginning, and cannot store once there is one" {
+    provide { std.sys.Host, std.tasks.PoolTasks, crypto.Unaudited, tls.Unaudited } {
+    let .Some(url) = place("older") else { return }
+    provide { Shared(url) } {
+        kvasir.persist.Store.reopen()?
+        // What Kvasir 0.4 does when it opens a store.
+        let c = pg.Config.from_url(url)?
+        let old = pg.connect(c)?
+        assert (try old.simple_query(LOCK_SHARED)).is_ok()
+        let begin: [kvasir.persist.Change; 2] = [.Claim { group: "\u{1}log", term: 2 }, put("x", 1)]
+        assert (try kvasir.persist.Store.append(begin[0..])) == .Err(.Older)
+        // The older one is not disturbed.
+        pg.Conn.close(move old)
+        assert (try kvasir.persist.Store.append([put("y", 1)])).is_ok()
+        let late = pg.connect(c)?
+        assert (try late.simple_query("INSERT INTO kvasir_record VALUES ('o', 1, false, '')")).is_ok()
+        assert (try kvasir.persist.Store.append(begin[0..])).is_ok()
+        // One that comes later, or that was not noticed.
+        assert (try late.simple_query("INSERT INTO kvasir_record VALUES ('o', 2, false, '')")).is_err()
+        pg.Conn.close(move late)
+        // Everybody else goes on, and a change of the list does not need all of that again.
+        assert (try kvasir.persist.Store.append([.Under { group: "\u{1}log", term: 2 }, put("x", 2), next("[]")])).is_ok()
+        assert (try kvasir.persist.Store.append([.Claim { group: "\u{1}log", term: 3 }])).is_ok()
+        assert kvasir.persist.Store.read("x", 0, 9)?.len() == 2 && kvasir.persist.Store.read("o", 0, 9)?.len() == 1
+    }
+    provide { Postgres(url) } { kvasir.persist.Store.reopen()?; kvasir.persist.Store.append([put("x", 3)])? }
+    }
+}
+
+test "postgres: whoever freezes in the middle of a batch holds up nobody who writes the log" {
+    provide { std.sys.Host, std.tasks.PoolTasks, crypto.Unaudited, tls.Unaudited } {
+    let .Some(url) = place("frozen") else { return }
+    provide { Shared(url) } {
+        kvasir.persist.Store.reopen()?
+        assert (try kvasir.persist.Store.append([.Claim { group: "a", term: 1 }, .Claim { group: "b", term: 1 }])).is_ok()
+        let c = pg.Config.from_url(url)?
+        let other = pg.connect(c)?
+        // Everything up to the last message, which takes the turn and commits at once.
+        assert (try other.simple_query("$HOLDS; BEGIN; ${under("'${kvasir.persist.term_name("a")}'", "1")} INSERT INTO kvasir_record VALUES ('a1', 1, false, 'late')")).is_ok()
+        assert (try kvasir.persist.Store.append([.Under { group: "b", term: 1 }, put("b1", 1), next("[1]")])).is_ok()
+        assert (try kvasir.persist.Store.read(LOG, 0, 9)) is .Ok(r) && r.len() == 1
+        assert (try other.simple_query("$TURN EXECUTE kvasir_next('$LOG', '[2]'); COMMIT; $SETTLE")).is_ok()
+        assert (try kvasir.persist.Store.append([.Under { group: "b", term: 1 }, next("[3]")])).is_ok()
+        let all = kvasir.persist.Store.read(LOG, 0, 9) catch { _ => [] }
+        assert all.len() == 3 && all[1].body == "[2]" && all[2].number == 3
+        pg.Conn.close(move other)
+    }
+    }
+}

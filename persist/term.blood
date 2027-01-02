@@ -14,6 +14,18 @@ pub struct Title {
 /// No actor can have such a name, see `is_name`.
 pub fn term_name(group: str) -> str { "\u{1}term $group" }
 
+/// The group of the log in a store that several programs share. Its term is 1 as long as there is no log. It grows
+/// when the log begins, and when the list of its readers changes.
+const WRITERS: str = "\u{1}log"
+/// For a store of your own that `shares`: whether this batch turns on the log. From then on the store must refuse
+/// every program that does not know this, or the log would have gaps.
+pub fn begins_log(changes: [Change]) -> bool {
+    for c in changes { if c is .Claim { group, term } { if group == WRITERS && term > 1 { return true } } }
+    false
+}
+/// For a store of your own that `shares`: whether the records of this name have come with `Change.Next`.
+pub fn is_log(name: str) -> bool { name == LOG }
+
 /// For a store of your own: the names whose first record it has to look up before a batch, because
 /// there is a `Claim` or an `Under` in it. In the same order they go to `claims`.
 pub fn groups_in(changes: [Change]) -> Vec<str> {
@@ -51,7 +63,7 @@ pub fn claims(changes: [Change], latest: Vec<u64>) -> Option<Vec<Change>> {
                 let _ = now.replace(move name, term)
             }
             .Under { group, term } => { if now.lookup_str(term_name(group)) != .Some(term) { return .None } }
-            .Put { .. } | .Drop { .. } => {}
+            .Put { .. } | .Drop { .. } | .Next { .. } => {}
         }
     }
     .Some(move out)

@@ -91,7 +91,7 @@ priv fn Cabinet.claims(mut c: Cabinet, changes: [kvasir.persist.Change]) -> Resu
 priv fn Cabinet.append(mut c: Cabinet, changes: [kvasir.persist.Change]) -> Option<kvasir.persist.StoreError> needs { std.sys.Fs } {
     let terms = match move c.claims(changes) { .Ok(v) => move v, .Err(e) => { return .Some(e) } }
     let size: u64 = 64
-    for x in changes { if x is .Put { name, record } { size += name.len() + record.body.len() + 32 } }
+    for x in changes { match x { .Put { name, record } => size += name.len() + record.body.len() + 32, .Next { .. } => { return .Some(.Failed) }, _ => {} } }
     let all = kv.WriteBatch.with_capacity(size)
     let value: Vec<u8> = []
     for x in terms { add(mut all, mut value, x) }
@@ -119,7 +119,7 @@ priv fn add(mut all: kv.WriteBatch, mut value: Vec<u8>, x: kvasir.persist.Change
             all.put(key_of(name, record.number).view_of(), value.view_of())
         }
         .Drop { name, first, last } => for n in first..last + 1 { all.delete(key_of(name, n).view_of()) }
-        .Claim { .. } | .Under { .. } => {}
+        .Claim { .. } | .Under { .. } | .Next { .. } => {}
     }
 }
 priv fn Cabinet.put_back(mut c: Cabinet, move db: kv.KvDb) needs { std.sys.Fs } {

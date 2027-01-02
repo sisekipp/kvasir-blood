@@ -24,6 +24,10 @@ pub enum Change {
     Claim { group: str, term: u64 },
     /// If this is not the term of the group, the batch fails with `Outdated`.
     Under { group: str, term: u64 },
+    /// Stores an event under the next number of this name, which is 1 if there is none. Only a store
+    /// that `shares` gets this, always at the end of a batch. Whoever sees a record of this name has to
+    /// see all with smaller numbers as well, also if several programs store at once.
+    Next { name: str, body: str },
 }
 
 /// Why a store could not do something.
@@ -45,8 +49,11 @@ pub enum StoreError {
     /// stored, and the store can still be used.
     Outdated,
     /// Not from a store, but from a journal with a log: several programs use this store, and the log
-    /// would only have the events of one.
+    /// would only have the events of one. No journal says this any more.
     Shared,
+    /// A log was asked for while a program is running that uses this store and does not know how to
+    /// write one together with others. Its version of Kvasir is older.
+    Older,
 }
 
 /// Where the data is. The application chooses one with `provide`. A store of your own needs these
@@ -58,7 +65,8 @@ pub shareable service Store {
     /// crash of the machine. A crash or a failure may leave all of them or none.
     fn append(changes: [Change]) fails { StoreError }
     /// Up to `most` records of this name with the number `from` or a larger one, the smallest first.
-    /// Fewer than `most` mean that there are no more.
+    /// Fewer than `most` mean that there are no more. What another program has stored is only shown
+    /// when it is safe.
     fn read(name: str, from: u64, most: u64) -> Vec<Record> from {} fails { StoreError }
     /// Opens the store again after a failure. What it shows then stays.
     fn reopen() fails { StoreError }

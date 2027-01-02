@@ -10,6 +10,12 @@ pub struct Logging {
     /// Allows the log to begin now if there may be events that are not in it, because the store was
     /// used without a log before. Otherwise the journal fails with `Incomplete`.
     pub may_begin_now: bool = false,
+    /// Only for a store that several programs share. There the names in `until` belong to the store: a program
+    /// adds its own to them, and removes these.
+    pub without: Vec<str> = [],
+    /// Only for a store that several programs share: how often a reader that waits looks for events of other
+    /// programs. Those of its own program it hears at once.
+    pub look_every: std.time.Duration = std.time.Duration { ns: 100_000_000 },
 }
 
 /// A place between two events of a log. Later ones are larger, and a place stays the same for ever.
@@ -58,6 +64,13 @@ const RECENT: u64 = 64
 @derive(Eq, Hash, Show)
 struct Diary<M> {
     logging: Logging,
+    /// Whether the application has asked for it. Otherwise the store has.
+    wanted: bool,
+    /// Only with other programs: the term of `WRITERS`, and which part of the next batch is from whom.
+    term: u64,
+    scraps: Vec<Scrap>,
+    /// Where the last reader was when old records were removed.
+    tidied: u64,
     /// The first record of all, the first one that is still there, and the next one.
     origin: u64,
     first: u64,
@@ -73,15 +86,18 @@ struct Diary<M> {
     /// Where the readers in `logging.until` are, in the same order.
     places: Vec<u64>,
 }
-@derive(Eq, Hash, Show) struct Held<M> { who: Asker, reply: kvasir.actor.Reply<Told<M>> }
+/// A part of a page, in bytes, and the group it is from. The last page has the number of all full ones.
+@derive(Copy, Eq, Hash, Show) struct Scrap { team: u64, page: u64, from: u64, to: u64 }
+/// Readers that wait, and the record they wait for.
+@derive(Eq, Hash, Show) struct Held<M> { who: Asker, at: u64, reply: kvasir.actor.Reply<Told<M>> }
 /// One reader of one actor.
 @derive(Copy, Eq, Hash, Show) struct Asker { id: kvasir.actor.Id, key: u64 }
 
-fn diary_new<M>(logging: Logging) -> Diary<M> { Diary { logging: logging.clone(), origin: 1, first: 1, next: 1, full: [], page: "", held: [], recent: [], size: 0, places: [] } }
+fn diary_new<M>(logging: Logging, wanted: bool = true) -> Diary<M> { Diary { logging: logging.clone(), wanted, term: 0, scraps: [], tidied: 0, origin: 1, first: 1, next: 1, full: [], page: "", held: [], recent: [], size: 0, places: [] } }
 
 /// Somebody who asks again does not wait for the first answer any more.
-fn Diary.hold<M>(mut d: Diary<M>, who: Asker, move reply: kvasir.actor.Reply<Told<M>>) {
-    let h = Held<M> { who, reply }
+fn Diary.hold<M>(mut d: Diary<M>, who: Asker, at: u64, move reply: kvasir.actor.Reply<Told<M>>) {
+    let h = Held<M> { who, at, reply }
     for i in 0..d.held.len() { if d.held[i].who == who { d.held[i] = h; return } }
     d.held.push(h)
 }
@@ -99,6 +115,39 @@ fn Diary.write<M>(mut d: Diary<M>, name: str, number: u64, body: Option<view str
     if body is .Some(b) { d.page.push(","); d.page.push(b) }
     d.page.push("]")
 }
+/// The same for a store with other programs, where somebody may have to be taken out again.
+fn Diary.write_for<M>(mut d: Diary<M>, team: u64, name: str, number: u64, body: Option<view str>) {
+    let (full, had) = (d.full.len(), d.page.len())
+    d.write(name, number, body)
+    let from = if d.full.len() == full { had } else { 0 }
+    let n = d.scraps.len()
+    if n > 0 && d.scraps[n - 1].team == team && d.scraps[n - 1].page == d.full.len() { d.scraps[n - 1].to = d.page.len() }
+    else { d.scraps.push(Scrap { team, page: d.full.len(), from, to: d.page.len() }) }
+}
+/// Takes out what comes from these groups.
+fn Diary.without<M>(mut d: Diary<M>, gone: Vec<u64>) {
+    d.full.push(std.mem.take(mut d.page))
+    let old = std.mem.take(mut d.full)
+    let scraps = std.mem.take(mut d.scraps)
+    for s in scraps {
+        if gone.contains(s.team) { continue }
+        if d.page.len() > 0 && d.page.len() + s.to - s.from > LONG { d.turn() }
+        let from = d.page.len()
+        // What was the first one in its page may not be now, and the other way round.
+        d.page.push(if from == 0 { "[" } else { "," })
+        if std.text.get_view(old[s.page], s.from + 1, s.to) is .Some(v) { d.page.push(v) }
+        d.scraps.push(Scrap { team: s.team, page: d.full.len(), from, to: d.page.len() })
+    }
+}
+/// What the next batch brings into a log that several programs write.
+fn Diary.bodies<M>(d: Diary<M>) -> Vec<str> {
+    let out = d.full.clone()
+    if d.page.len() > 0 { out.push("${d.page}]") }
+    out
+}
+/// The next batch is safe, or given up.
+fn Diary.blank<M>(mut d: Diary<M>) { d.full.clear(); d.page = ""; d.scraps.clear() }
+
 /// Begins the next record.
 priv fn Diary.turn<M>(mut d: Diary<M>) {
     if d.page.len() == 0 { return }

@@ -1,0 +1,144 @@
+/// How a store with several writers gives out the numbers of a log, as a model of what PostgreSQL does for
+/// `Change.Next`: a program takes its turn, takes the next number, commits, lets go and waits for the disk. The
+/// server can crash at every moment, and then only what has reached the disk is left. Readers look as well.
+namespace kvasir.persist
+
+/// Where a program is with its batch.
+@derive(Copy, Eq, Hash, Show) enum Leg {
+    Idle,
+    /// It has the turn.
+    Turn,
+    /// It has a number, which nobody else can see.
+    Number(u8),
+    /// It can be seen, and the turn may be given back already.
+    Seen(u8),
+    Done,
+}
+@derive(Copy, Eq, Hash, Show) enum Step { Take(u8), Count(u8), Commit(u8), Flush, Confirm(u8), Give(u8), Dies(u8), Crash, Look(u8), Show(u8) }
+/// What one reader has been shown, and what it has found but not shown yet.
+@derive(Eq, Hash, Show) struct Eyes { shown: Vec<(u8, u8)> = [], found: Vec<(u8, u8)> = [] }
+@derive(Eq, Hash, Show) struct Queue {
+    legs: Vec<Leg>,
+    turn: Option<u8> = .None,
+    /// Which program has stored which number, in the order of the commits, and how many of them are on the disk.
+    log: Vec<(u8, u8)> = [], safe: u64 = 0,
+    told: Vec<(u8, u8)> = [],
+    eyes: Vec<Eyes>,
+    crashes: u8 = 0,
+}
+/// The mistakes that are planted.
+@derive(Copy, Eq) enum Blunder { None, NumberBeforeTurn, TurnEndsEarly, ShowsAtOnce, ConfirmsAtOnce }
+@derive(Copy) struct Turnstile { programs: u8 = 3, readers: u8 = 1, crashes: u8 = 1, blunder: Blunder = Blunder.None }
+fn highest(q: Queue) -> u8 { let n: u8 = 0; for (_, k) in q.log { n = std.num.max(n, k) }; n }
+/// What a reader finds behind what it has seen.
+fn behind_it(q: Queue, e: Eyes) -> Vec<(u8, u8)> {
+    let last: u8 = 0
+    for (_, k) in e.shown { last = std.num.max(last, k) }
+    let out: Vec<(u8, u8)> = []
+    for (p, k) in q.log { if k > last { out.push((p, k)) } }
+    out.sort_by { (a: (u8, u8), b: (u8, u8)) -> std.Ordering => a.1.cmp(b.1) }
+    out
+}
+impl verify.Named<Step> for Turnstile { fn action_name(_m: Self, a: Step) -> str { "$a" } }
+impl verify.Model<Queue, Step> for Turnstile {
+    fn init(m: Self, mut out: Vec<Queue>) {
+        let q = Queue { legs: [], eyes: [] }
+        for _ in 0..m.programs { q.legs.push(.Idle) }
+        for _ in 0..m.readers { q.eyes.push(Eyes {}) }
+        out.push(move q)
+    }
+    fn actions(m: Self, q: Queue, mut out: Vec<Step>) {
+        let some: Vec<Step> = [.Flush, .Crash]
+        for i in 0..m.programs { for s in [Step.Take(i), .Count(i), .Commit(i), .Confirm(i), .Give(i), .Dies(i)] { some.push(s) } }
+        for i in 0..m.readers { some.push(.Look(i)); some.push(.Show(i)) }
+        for s in some { if verify.Model.step(m, q, s) is .Some(_) { out.push(s) } }
+    }
+    fn step(m: Self, old: Queue, a: Step) -> Option<Queue> {
+        let q = old.clone()
+        match a {
+            .Take(i) => {
+                let early = m.blunder == .NumberBeforeTurn && q.legs[i.to_u64()] is .Number(_)
+                if q.turn is .Some(_) || !(q.legs[i.to_u64()] == .Idle && m.blunder != .NumberBeforeTurn || early) { return .None }
+                q.turn = .Some(i)
+                if !early { q.legs[i.to_u64()] = .Turn }
+            }
+            .Count(i) => {
+                let free = m.blunder == .NumberBeforeTurn && q.legs[i.to_u64()] == .Idle
+                if q.legs[i.to_u64()] != .Turn && !free { return .None }
+                // A sequence gives every number once, also to those who are not done.
+                let n = highest(q)
+                if free { for l in q.legs { if l is .Number(k) { n = std.num.max(n, k) } } }
+                q.legs[i.to_u64()] = .Number(n + 1)
+                if m.blunder == .TurnEndsEarly { q.turn = .None }
+            }
+            .Commit(i) => {
+                let .Number(k) = q.legs[i.to_u64()] else { return .None }
+                // Without the turn nobody commits, except for the one who gave it back too early.
+                if q.turn != .Some(i) && m.blunder != .TurnEndsEarly { return .None }
+                q.log.push((i, k))
+                q.legs[i.to_u64()] = .Seen(k)
+            }
+            .Give(i) => { if q.turn != .Some(i) || !(q.legs[i.to_u64()] is .Seen(_)) { return .None }; q.turn = .None }
+            .Flush => { if q.safe == q.log.len() { return .None }; q.safe += 1 }
+            .Confirm(i) => {
+                let .Seen(k) = q.legs[i.to_u64()] else { return .None }
+                if q.turn == .Some(i) { return .None }
+                let there = m.blunder == .ConfirmsAtOnce
+                for n in 0..q.safe { if q.log[n] == (i, k) { there = true } }
+                if !there { return .None }
+                q.told.push((i, k))
+                q.legs[i.to_u64()] = .Done
+            }
+            // The program ends, or its connection does. The server takes back what was not committed.
+            .Dies(i) => {
+                let l = q.legs[i.to_u64()]
+                if l == .Idle || l == .Done { return .None }
+                if q.turn == .Some(i) { q.turn = .None }
+                q.legs[i.to_u64()] = .Done
+            }
+            .Crash => {
+                if q.crashes == m.crashes { return .None }
+                q.crashes += 1
+                q.turn = .None
+                while q.log.len() > q.safe { let _ = try q.log.pop() }
+                // Everybody has lost the connection, also the readers, and begins again.
+                for i in 0..q.legs.len() { if q.legs[i] != .Idle && q.legs[i] != .Done { q.legs[i] = .Done } }
+                for i in 0..q.eyes.len() { q.eyes[i].found.clear() }
+            }
+            .Look(i) => {
+                let e = q.eyes[i.to_u64()].clone()
+                if e.found.len() > 0 { return .None }
+                let some = behind_it(q, e)
+                if some.len() == 0 { return .None }
+                if m.blunder == .ShowsAtOnce { for x in some { q.eyes[i.to_u64()].shown.push(x) } } else { q.eyes[i.to_u64()].found = some }
+            }
+            .Show(i) => {
+                let some = q.eyes[i.to_u64()].found.clone()
+                if some.len() == 0 { return .None }
+                // Its own small commit is safe, and so is everything that was committed before.
+                for x in some { let at: u64 = 0; while at < q.log.len() && q.log[at] != x { at += 1 }; if at >= q.safe { return .None } }
+                for x in some { q.eyes[i.to_u64()].shown.push(x) }
+                q.eyes[i.to_u64()].found.clear()
+            }
+        }
+        .Some(move q)
+    }
+    fn check(_m: Self, q: Queue, mut broken: Vec<verify.FailureId>) {
+        for x in q.told { if !q.log.contains(x) { broken.push(verify.FailureId.invariant("order", .Custom("what was confirmed is gone"))) } }
+        for i in 0..q.log.len() { if q.log[i].1 != i.to_u8() + 1 { broken.push(verify.FailureId.invariant("order", .Custom("a number is missing or comes twice"))) } }
+        // Whoever reads has the beginning of the log, and nothing else.
+        for e in q.eyes { for i in 0..e.shown.len() { if i >= q.log.len() || e.shown[i] != q.log[i] { broken.push(verify.FailureId.invariant("order", .Custom("a reader has seen something else"))) } } }
+    }
+}
+fn turnstile(m: Turnstile) -> verify.Spec<Turnstile, Queue, Step, verify.Exact<Turnstile, Queue>> { verify.spec<Turnstile, Queue, Step>(m) }
+test "order model: no reader misses anything, and nothing that was confirmed or shown is lost" {
+    assert turnstile(Turnstile {}).explore(.{ name: "order", max_states: .Some(400_000) }).states_len() > 1_000
+    assert turnstile(Turnstile { programs: 2, readers: 2 }).explore(.{ name: "order", max_states: .Some(400_000) }).states_len() > 1_000
+}
+test "order model: every planted mistake is found" {
+    let all: Vec<verify.BreakVerdict> = []
+    for (name, b) in [("the number comes before the turn", Blunder.NumberBeforeTurn), ("the turn ends before the commit", .TurnEndsEarly), ("a reader does not wait for the disk", .ShowsAtOnce), ("confirmed before it is safe", .ConfirmsAtOnce)] {
+        all.push(verify.breaks(name, turnstile(Turnstile { blunder: b }).try_explore(.{ name: "order", max_states: .Some(400_000) }).verdict, .{}))
+    }
+    verify.assert_all_break(all)
+}

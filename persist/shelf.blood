@@ -71,6 +71,11 @@ priv fn Shelf.change(mut s: Shelf, c: Change, mut undo: Vec<Change>) -> bool {
             }
             if kept.len() == 0 { let _ = try s.boxes.remove(at) } else { s.boxes[at].records = move kept }
         }
+        .Next { name, body } => {
+            let (at, there) = s.place(name)
+            let n = if there { s.boxes[at].records[s.boxes[at].records.len() - 1].number + 1 } else { 1 }
+            return s.change(.Put { name: name.clone(), record: Record { number: n, whole: false, body: body.clone() } }, mut undo)
+        }
         .Claim { .. } | .Under { .. } => {}
     }
     true

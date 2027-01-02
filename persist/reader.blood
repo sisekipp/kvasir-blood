@@ -18,6 +18,8 @@ pub struct Reader<M> {
     priv most: u64,
     /// Whether the last answer had everything.
     priv end: bool,
+    /// How long to wait for news before asking again, in nanoseconds.
+    priv every: i64,
     priv asked: Option<kvasir.actor.AskId>,
     /// Whether to be quiet until the timer rings.
     priv quiet: bool,
@@ -42,12 +44,14 @@ priv const PAUSE: i64 = 10_000_000
 
 /// Begins after `from`. `key` is the number of a timer that nothing else in this actor uses.
 pub fn Reader.new<M>(key: u64, journal: kvasir.actor.Ref<Call<M>>, from: Position = Position.first()) -> Reader<M> {
-    Reader { key, journal, from, at: from, records: [], byte: 0, most: 1, end: false, asked: .None, quiet: false, trouble: .None, mark: [] }
+    Reader { key, journal, from, at: from, records: [], byte: 0, most: 1, end: false, every: WATCH.ns, asked: .None, quiet: false, trouble: .None, mark: [] }
 }
 /// Goes on where `done` was called last under this name, which no actor and no other reader uses.
 /// The first time it begins after `from`.
-pub fn Reader.named<M>(key: u64, name: str, journal: kvasir.actor.Ref<Call<M>>, from: Position = Position.first()) -> Reader<M> {
-    Reader { mark: [Saved.new(key, name, journal, Bookmark<u8> { place: from.number, state: 0 })], ..Reader.new(key, journal, from) }
+///
+/// If several programs share the store, it needs a `title`, as every actor that stores.
+pub fn Reader.named<M>(key: u64, name: str, journal: kvasir.actor.Ref<Call<M>>, from: Position = Position.first(), title: Option<Title> = .None) -> Reader<M> {
+    Reader { mark: [Saved.new(key, name, journal, Bookmark<u8> { place: from.number, state: 0 }, Saving {}, title)], ..Reader.new(key, journal, from) }
 }
 /// For `renew`: with a name it goes on after the last `done`, and otherwise where it began.
 pub fn Reader.renewed<M>(r: Reader<M>) -> Reader<M> {
@@ -123,7 +127,7 @@ pub fn Reader.heard<M>(mut r: Reader<M>, ask: kvasir.actor.AskId, move told: Tol
     r.asked = .None
     let Told { what } = move told
     match move what {
-        .News { records, next, end } => r.take(move records, next, end)
+        .News { records, next, end, every } => { if every > 0 { r.every = every }; r.take(move records, next, end) }
         .Later => r.quiet = true
         .NoLog => r.trouble = .Some(.NoLog)
         .Missing => r.trouble = .Some(.Missing)
@@ -187,7 +191,7 @@ priv fn Reader.ask<A: ?Discard + std.Portable + std.Storable, M: std.Portable + 
     }
     let who = Asker { id: c.id(), key: r.key }
     let (from, most, waits) = (r.at.number, r.most, r.end)
-    match move c.ask(r.journal, if waits { WATCH } else { PATIENCE }, { move x: kvasir.actor.Reply<Told<M>> => Call<M> { what: .Follow { who, from, most, waits }, reply: .Some(move x) } }) {
+    match move c.ask(r.journal, if waits { std.time.Duration { ns: r.every } } else { PATIENCE }, { move x: kvasir.actor.Reply<Told<M>> => Call<M> { what: .Follow { who, from, most, waits }, reply: .Some(move x) } }) {
         .Ok(id) => r.asked = .Some(id)
         .Err(.Stopped { .. }) => r.trouble = .Some(.NoJournal)
         .Err(.Full { .. }) | .Err(.Busy { .. }) => if c.set_timer(r.key, std.time.Duration { ns: AGAIN }) is .Err(.TooMany) { r.trouble = .Some(.TooManyTimers) }

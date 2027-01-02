@@ -1,0 +1,344 @@
+/// One log for several programs: what every reader sees, who writes it, who needs it, and views that move.
+namespace kvasir.persist
+
+/// The same in one of two programs, as `Twins.open`.
+fn Twins.sums(t: Twins, node: u64, name: str, title: Option<Title>, viewing: Viewing = Viewing {}) -> kvasir.actor.Ref<Bm> {
+    t.r.start(Bank.Sum(Sum { view: View.new(KEY, name, t.books[node].narrow(), Ledger {}, viewing, title) }))
+}
+fn Twins.reads(t: Twins, node: u64, from: Position = Position.first()) -> kvasir.actor.Ref<Bm> { t.r.start(Bank.Post(Post { reader: Reader.new(KEY, t.books[node].narrow(), from) })) }
+fn Twins.sent(t: Twins, who: kvasir.actor.Ref<Bm>) -> Vec<(u64, str, u64)> { let p = t.r.picture(); if p.of(who.id()) is .Some(s) { if s.state is .Some(.Post(x)) { return x.sent.clone() } }; [] }
+fn Twins.ledger(t: Twins, who: kvasir.actor.Ref<Bm>) -> Option<Ledger> { let p = t.r.picture(); if p.of(who.id()) is .Some(s) { if s.state is .Some(.Sum(x)) { return .Some(x.view.state().to_owned()) } }; .None }
+fn Twins.stored(t: Twins, name: str) -> Vec<Record> { std.hot.with_box_mut<Shelf, Vec<Record>>(t.at) { mut s => s.read(name, 0, 1_000_000) } }
+/// Starts the journal of a program again, as a new version of it would.
+fn Twins.begin(mut t: Twins, node: u64, logging: Option<Logging>) {
+    let _ = t.r.me().stop(t.books[node].id())
+    t.books[node] = t.r.start(new_book(logging))
+}
+fn pair(logging: Logging = Logging {}) -> Twins needs { std.test.Asserts } { let t = twins(.Some(logging.clone())); t.calm(); t }
+/// Lets everybody work until nothing is left to do.
+fn Twins.calm(t: Twins) needs { std.test.Asserts } { let _ = t.heard(); if !t.r.settle_within(50_000) { std.test.fail_msg("somebody never comes to rest") } }
+/// Lets time pass in small steps, in which a waiting reader looks again and again.
+fn Twins.wait(t: Twins, millis: i64) needs { std.test.Asserts } { for _ in 0..millis / 10 { t.calm(); t.r.advance(std.time.millis(10)) }; t.calm() }
+/// What the log has of each account, in its order: the numbers of the events.
+fn Twins.log_of(t: Twins, name: str) -> Vec<u64> {
+    let v: Reader<Bm> = Reader.new(KEY, nobody())
+    let out: Vec<u64> = []
+    for r in t.stored(LOG) { v.at = Position { number: place_of(r.number, 0) }; if r.body == "[]" { continue }; v.take([r.clone()], r.number + 1, true); while move v.next() is .Some(e) { if e.name == name { out.push(e.number) } } }
+    out
+}
+fn up_to(n: u64) -> Vec<u64> { let out: Vec<u64> = []; for i in 0..n { out.push(i + 1) }; out }
+
+test "together: readers of both programs get the same order, their own at once and others a moment later" {
+    let t = pair()
+    let (a, b) = (t.open(0, "a", title("g", 1)), t.open(1, "b", title("h", 1)))
+    let (x, y) = (t.reads(0), t.reads(1))
+    t.calm()
+    let _ = t.pay(a)
+    t.calm()
+    assert t.sent(x).len() == 1 && t.sent(y).len() == 0
+    t.r.advance(std.time.millis(100))
+    t.calm()
+    assert t.sent(y) == t.sent(x)
+    for i in 0..50u64 { let _ = t.pay(if i % 3 == 0 { a } else { b }); if i % 7 == 0 { t.calm() } }
+    t.wait(300)
+    let all = t.sent(x)
+    assert all.len() == 51 && t.sent(y) == all && t.log_of("a") == up_to(18) && t.log_of("b") == up_to(33)
+    // Somebody who begins later, and somebody who begins in the middle.
+    let (z, w) = (t.reads(0), t.reads(1, Position { number: all[20].0 }))
+    t.wait(300)
+    assert t.sent(z) == all && t.sent(w).len() == 30 && t.sent(w)[0] == all[21]
+    twins_close(move t)
+}
+
+test "together: an actor that moves goes on behind its old events" {
+    let t = pair()
+    let a = t.open(0, "a", title("g", 1))
+    for _ in 0..3 { let _ = t.pay(a) }
+    t.calm()
+    let b = t.open(1, "a", title("g", 2))
+    t.calm()
+    // The old one does not know it yet.
+    let _ = t.pay(a); let _ = t.pay(b)
+    t.wait(200)
+    assert !t.lives(a) && t.log_of("a") == up_to(4) && t.has("a") == 4
+    twins_close(move t)
+}
+
+test "together: whoever is replaced is taken out of a batch, also in the log" {
+    let t = pair()
+    let (a, b, c) = (t.open(0, "a", title("g", 1)), t.open(0, "b", title("h", 1)), t.open(0, "c", title("i", 1)))
+    t.calm()
+    let _ = t.open(1, "b", title("h", 2))
+    t.calm()
+    for _ in 0..2 { let _ = t.pay(b); let _ = t.pay(a); let _ = t.pay(c) }
+    t.calm()
+    assert t.log_of("a") == up_to(2) && t.log_of("b") == [] && t.log_of("c") == up_to(2)
+    twins_close(move t)
+}
+test "together: pages without some groups are still pages" (seed: u64, mut tape: std.Tape) {
+    let (d, want) = (diary_new<Bm>(Logging {}), diary_new<Bm>(Logging {}))
+    for i in 0..tape.pick(40) {
+        let (team, size) = (tape.pick(3), if tape.pick(8) == 0 { 400_000u64 } else { 10 })
+        let body = "\"${"x".repeat(size)}\""
+        d.write_for(team, "n$team", i + 1, .Some(body))
+        if team != 1 { want.write_for(team, "n$team", i + 1, .Some(body)) }
+    }
+    d.without([1])
+    let got: [Vec<u64>; 2] = [[], []]
+    for k in 0..2u64 {
+        for b in (if k == 0 { d.bodies() } else { want.bodies() }) {
+            let v: Reader<Bm> = Reader.new(KEY, nobody())
+            v.take([Record { number: 1, whole: false, body: b.clone() }], 2, true)
+            while move v.next() is .Some(e) { got[k].push(e.number) }
+            if v.trouble is .Some(x) { std.test.fail_msg("seed $seed: $x") }
+        }
+    }
+    assert got[0] == got[1]
+}
+
+test "together: one program turns it on, and the other one writes it as well" {
+    let t = twins()
+    let (a, b) = (t.open(0, "a", title("g", 1)), t.open(1, "b", title("h", 1)))
+    for _ in 0..2 { let _ = t.pay(a); let _ = t.pay(b) }
+    t.calm()
+    let _ = t.heard()
+    assert t.stored(LOG).len() == 0
+    // Without permission it is refused, because these four are missing.
+    t.begin(0, .Some(Logging {}))
+    t.calm()
+    assert t.stored(LOG).len() == 0
+    t.begin(0, .Some(Logging { may_begin_now: true }))
+    t.calm()
+    // The other one has not heard of it, and nobody there notices.
+    for _ in 0..3 { let _ = t.pay(b) }
+    t.calm()
+    assert t.heard() == [] || t.has("b") == 5
+    assert t.has("b") == 5 && t.lives(b) && t.log_of("b") == [3, 4, 5]
+    // A reader there finds it, although nobody has asked for it in this program.
+    let x = t.reads(1)
+    t.calm()
+    assert t.sent(x).len() == 3
+    // It stays on when a program comes that does not ask for it.
+    t.begin(0, .None); t.begin(1, .None)
+    let c = t.open(0, "c", title("i", 1))
+    let _ = t.pay(c)
+    t.calm()
+    assert t.log_of("c") == [1]
+    twins_close(move t)
+}
+
+test "together: nobody removes what a new view needs" {
+    let t = pair(Logging { until: ["old"] })
+    let a = t.open(0, "a", title("g", 1))
+    let old = t.sums(0, "old", title("v", 1), Viewing { store_after: 1 })
+    t.calm()
+    // The new version has one more view, and its program does not do anything yet.
+    t.begin(1, .Some(Logging { until: ["new"] }))
+    t.calm()
+    assert t.stored(READERS)[0].body == "[\"old\",\"new\"]"
+    for _ in 0..60 { let _ = t.pay(a); t.calm() }
+    assert t.stored(LOG).len() == 60 && t.ledger(old) is .Some(l) && l.cents() == 60
+    let new = t.sums(1, "new", title("w", 1), Viewing { store_after: 1 })
+    t.calm()
+    assert t.ledger(new) is .Some(l) && l.cents() == 60
+    // Now both have read it. It goes in steps.
+    for _ in 0..20 { let _ = t.pay(a); t.calm(); t.r.advance(std.time.millis(100)) }
+    t.calm()
+    assert t.stored(LOG).len() <= 2 * TIDY
+    // The view goes, and the next version says so.
+    let _ = t.r.me().stop(new.id())
+    for _ in 0..60 { let _ = t.pay(a); t.calm() }
+    assert t.stored(LOG).len() >= 60
+    t.begin(1, .Some(Logging { until: ["old"], without: ["new"] }))
+    t.calm()
+    for _ in 0..2 * TIDY { let _ = t.pay(a); t.calm() }
+    assert t.stored(LOG).len() <= 2 * TIDY && t.ledger(old) is .Some(l) && l.cents() == 172 && l.wrong == 0
+    twins_close(move t)
+}
+
+test "together: a view that was replaced cannot store any more" {
+    let t = pair()
+    let a = t.open(0, "a", title("g", 1))
+    let x = t.sums(0, "sum", title("v", 1), Viewing { store_after: 3 })
+    for _ in 0..4 { let _ = t.pay(a); t.calm() }
+    let y = t.sums(1, "sum", title("v", 2), Viewing { store_after: 3 })
+    t.calm()
+    assert t.ledger(y) is .Some(l) && l.cents() == 4
+    for _ in 0..5 { let _ = t.pay(a); t.wait(100) }
+    assert !t.lives(x) && t.ledger(y) is .Some(l) && l.cents() == 9 && l.wrong == 0 && l.payments == 9
+    // Without a title it does not begin at all.
+    let z = t.sums(0, "other", .None)
+    t.calm()
+    assert !t.lives(z)
+    twins_close(move t)
+}
+
+/// What a journal of a third program says to a reader at this record.
+fn Twins.says(t: Twins, at: u64, waits: bool = false) -> str {
+    provide { Common(t.at) } {
+        let b = new_book(.None)
+        let .Book(x) = move b else { return "" }
+        let j = move x
+        let _ = j.flow()
+        match try j.pages_shared(place_of(at, 0), 1, waits) {
+            .Ok(.Some(.News { records, next, .. })) => "${records.len()} until $next"
+            .Ok(a) => if a is .None { "waits" } else if a is .Some(.Missing) { "missing" } else { "$a" }
+            .Err(e) => "$e"
+        }
+    }
+}
+test "together: a place in an old log is none in the new one" {
+    let t = twins()
+    let old = paid_alone(Shelf.new(), 3)
+    // For a while there is no log.
+    let _ = old.append([.Drop { name: "", first: 1, last: 1 }, .Put { name: "", record: Record { number: 2, whole: true, body: std.json.encode(Marker { kvasir: 1, from: 1, logs: false }) } }])
+    std.hot.with_box_mut<Shelf, ()>(t.at) { mut s => s = old.clone() }
+    for i in 0..2u64 { t.begin(i, .Some(Logging { may_begin_now: true })) }
+    t.calm()
+    let a = t.open(0, "a", title("g", 1))
+    t.calm()
+    let _ = t.pay(a)
+    t.calm()
+    // The old one had the records 1 to 3, so its readers were at 4.
+    for at in 1..5u64 { assert t.says(at) == "missing" }
+    assert t.says(0) == "1 until 6" && t.says(5) == "1 until 6" && t.says(6) == "0 until 6" && t.says(6, true) == "waits"
+    let x = t.reads(1)
+    t.calm()
+    assert t.sent(x).len() == 1
+    twins_close(move t)
+}
+test "together: a place that is gone, and one that is not there yet" {
+    let t = pair(Logging { until: ["x"] })
+    let a = t.open(0, "a", title("g", 1))
+    let _ = t.sums(0, "x", title("v", 1), Viewing { store_after: 1 })
+    for _ in 0..40 { let _ = t.pay(a); t.calm() }
+    let first = t.stored(LOG)[0].number
+    assert first > 1
+    assert t.says(0) == "missing" && t.says(first - 1) == "missing" && t.says(first) == "1 until ${first + 1}" && t.says(41) == "0 until 41" && t.says(42) == "missing"
+    for (at, missing) in [(0u64, true), (first - 1, true), (first, false), (41, false), (42, true), (50, true)] {
+        let r = t.reads(1, Position { number: place_of(at, 0) })
+        for _ in 0..4 { let _ = t.r.turn(r.id()); let _ = t.r.turn(t.books[1].id()); let _ = t.r.turn(r.id()) }
+        let p = t.r.picture()
+        let fails = if p.of(r.id()) is .Some(s) { s.state is .Some(.Post(x)) && x.sent.len() == 0 && at != 41 } else { true }
+        if fails != missing { std.test.fail_msg("$at: $fails") }
+        let _ = t.r.me().stop(r.id())
+        t.calm()
+    }
+    twins_close(move t)
+}
+
+/// Somebody alone pays in, and its journal keeps a log.
+fn paid_alone(s: Shelf, n: u64) -> Shelf {
+    let t = log_town(s)
+    let a = t.open("a")
+    for _ in 0..n { let _ = t.pay(a, 1); t.r.settle() }
+    let out = t.shelf()
+    let Town { r, .. } = move t
+    r.close()
+    out
+}
+test "together: from one program to several and back" {
+    let one = paid_alone(Shelf.new(), 3)
+    let t = twins()
+    std.hot.with_box_mut<Shelf, ()>(t.at) { mut s => s = one.clone() }
+    // Nobody asks for the log, but it has one.
+    for i in 0..2u64 { t.begin(i, .None) }
+    t.calm()
+    let b = t.open(1, "a", title("g", 1))
+    for _ in 0..2 { let _ = t.pay(b) }
+    t.calm()
+    assert t.log_of("a") == up_to(5)
+    let two = std.hot.with_box_mut<Shelf, Shelf>(t.at) { mut s => s.clone() }
+    twins_close(move t)
+    // Alone again.
+    let three = paid_alone(two, 2)
+    let u = twins()
+    std.hot.with_box_mut<Shelf, ()>(u.at) { mut s => s = three.clone() }
+    assert u.log_of("a") == up_to(7)
+    twins_close(move u)
+}
+
+/// How often the interesting situations came up.
+struct Scores { moves: u64 = 0, views: u64 = 0, counted: u64 = 0, trimmed: u64 = 0, turned: u64 = 0 }
+/// The first three are accounts, and the other two are views.
+fn Twins.start(t: Twins, i: u64, node: u64, term: u64) -> kvasir.actor.Ref<Bm> {
+    if i < 3 { t.open(node, "a$i", title("g$i", term)) } else { t.sums(node, "v${i - 3}", title("g$i", term), Viewing { store_after: 1 + 2 * (i - 3) }) }
+}
+/// Accounts and two views that move between two programs, whose journals fail and are replaced, and a log that
+/// begins at some moment.
+fn market_days(mut tape: std.Tape, mut n: Scores) -> Option<str> needs { std.test.Asserts } {
+    let t = twins()
+    let keeps = tape.pick(2) == 0
+    let logging = Logging { may_begin_now: true, until: if keeps { [] } else { ["v0", "v1"] } }
+    let on = tape.pick(2) == 0
+    if on { for i in 0..2u64 { t.begin(i, .Some(logging.clone())) } }
+    // Three accounts and two views, each in a group of its own.
+    let terms: Vec<u64> = [1, 1, 1, 1, 1]
+    let all: Vec<(kvasir.actor.Ref<Bm>, u64)> = []
+    for i in 0..3u64 { all.push((t.start(i, i % 2, 1), i)) }
+    t.calm()
+    if on { for i in 3..5u64 { all.push((t.start(i, i % 2, 1), i)) } }
+    for _ in 0..80 {
+        match tape.pick(16) {
+            0 | 1 => {
+                let i = tape.pick(if on { 5 } else { 3 })
+                terms[i] += 1
+                n.moves += 1
+                all.push((t.start(i, tape.pick(2), terms[i]), i))
+            }
+            2 => { let _ = t.r.me().tell(all[tape.pick(all.len())].0, Bm.Fail) }
+            3 => { let _ = t.r.me().tell(t.books[tape.pick(2)], Bm.Fail) }
+            4 if !on => {
+                // One of them is replaced by one that wants a log, and everything that was there starts again.
+                on = true
+                n.turned += 1
+                let node = tape.pick(2)
+                t.begin(node, .Some(logging.clone()))
+                for i in 0..5u64 { terms[i] += 1; all.push((t.start(i, if i < 3 { tape.pick(2) } else { node }, terms[i]), i)) }
+            }
+            5 => t.wait(100)
+            // Enough for old records to go.
+            6 => { let (to, i) = all[tape.pick(all.len())]; if i < 3 { for _ in 0..12 { let _ = t.pay(to); t.wait(10) } } }
+            7 | 8 | 9 => { let who = t.books[tape.pick(2)].id(); for _ in 0..tape.pick(4) { let _ = t.r.turn(who) } }
+            10 | 11 => { let who = all[tape.pick(all.len())].0.id(); for _ in 0..tape.pick(4) { let _ = t.r.turn(who) } }
+            _ => { let (to, i) = all[tape.pick(all.len())]; if i < 3 { let _ = t.pay(to) } }
+        }
+    }
+    if on { for i in 3..5u64 { terms[i] += 1; all.push((t.start(i, tape.pick(2), terms[i]), i)) } }
+    // Whoever has waited for an answer in vain begins again.
+    t.r.advance(std.time.seconds(200))
+    t.wait(500)
+    let wrong: Option<str> = .None
+    let logged: Vec<(str, Vec<u64>)> = []
+    for i in 0..3u64 {
+        let some = t.log_of("a$i")
+        for k in 1..some.len() { if some[k] != some[k - 1] + 1 { wrong = .Some("a$i: $some") } }
+        if on && some.len() > 0 && some[some.len() - 1] != t.has("a$i") { wrong = .Some("a$i has ${t.has("a$i")}, and the log $some") }
+        logged.push(("a$i", move some))
+    }
+    if on {
+        for i in all.len() - 2..all.len() {
+            let .Some(l) = t.ledger(all[i].0) else { wrong = .Some("no view v${all[i].1 - 3}"); continue }
+            n.views += 1
+            n.counted += l.payments
+            for (name, some) in logged {
+                // All of it was read and removed.
+                if !keeps && some.len() == 0 { continue }
+                let (last, cents) = (if some.len() > 0 { some[some.len() - 1] } else { 0 }, 0u64)
+                let first: u64 = if some.len() > 0 { some[0] } else { 0 }
+                for s in l.shares { if s.name == name { cents = s.cents; if s.number != last { wrong = .Some("$name: the view is at ${s.number}, the log at $last") } } }
+                if cents < last + 1 - first && last > 0 { wrong = .Some("$name: the view has $cents of $some") }
+                if keeps && last > 0 && cents != last + 1 - first { wrong = .Some("$name: the view has $cents of $some") }
+            }
+        }
+        if !keeps && t.stored(LOG).len() > 0 && t.stored(LOG)[0].number > 1 { n.trimmed += 1 }
+    }
+    twins_close(move t)
+    wrong
+}
+test "together: one course" (seed: u64, mut tape: std.Tape) { let n = Scores {}; if market_days(mut tape, mut n) is .Some(x) { std.test.fail_msg("seed $seed: $x") } }
+test "together: random courses with views that move" {
+    let n = Scores {}
+    for seed in 0..300u64 { let tape = std.tape.fresh(seed); if market_days(mut tape, mut n) is .Some(x) { std.test.fail_msg("seed $seed: $x") } }
+    if n.moves < 500 || n.views < 200 || n.counted < 1000 || n.trimmed < 20 || n.turned < 50 { std.test.fail_msg("moves ${n.moves} views ${n.views} counted ${n.counted} trimmed ${n.trimmed} turned ${n.turned}") }
+}
