@@ -4,7 +4,7 @@ Several programs that work as one, also on different machines. This is the guide
 explains why it is built this way. You should know [actors](../actor/README.md) and [messages between programs](../remote/README.md#messages) first.
 
 [What holds](#what-holds) · [Try it](#try-it) · [Add it](#add-it) · [Messages](#messages) · [Joining](#joining) · [Starting actors](#starting-actors) ·
-[Telling and asking](#telling-and-asking) · [Rest](#rest) · [Always there](#always-there) · [Actors that store](#actors-that-store) · [Leaving](#leaving) · [News](#news) ·
+[Telling and asking](#telling-and-asking) · [Topics](#topics) · [Rest](#rest) · [Always there](#always-there) · [Actors that store](#actors-that-store) · [Leaving](#leaving) · [News](#news) ·
 [How many programs](#how-many-programs) · [When something fails](#when-something-fails) · [Founding anew](#founding-anew) · [How fast](#how-fast) · [Settings](#settings) ·
 [Testing](#testing) · [Limits](#limits) · [Licenses](#licenses)
 
@@ -30,6 +30,7 @@ not run yet, it is started. If its program is killed, another program starts it 
 | A question has exactly one outcome | Yes | Yes |
 | What was stored is there after a crash | Yes | Yes, in whichever program the actor goes on |
 | Every message counts exactly once | With [reliable delivery](../delivery/README.md) | With reliable delivery, through any number of crashes and moves |
+| A message in a [topic](#topics) | Once for every subscriber that has room | At most once, and in order from each publisher. Lost in silence if a program or a connection fails |
 | Two actors with one name | Never | Never, unless a program stood still for longer than its lease. When it wakes up it can answer from memory for a moment, but it cannot store anything |
 
 > [!IMPORTANT]
@@ -87,6 +88,8 @@ asks an actor to end, and one for each kind of actor:
 enum Msg {
     /// For an account, from anywhere in the cluster, and what it answers.
     Told(kvasir.remote.Mail<ToBook, FromBook>), Heard(FromBook),
+    /// From the topic.
+    Ticks(Tick),
     /// For shops and accounts: nobody needs you, or you have to move.
     Rest,
     /// The cluster has a higher level now.
@@ -125,6 +128,7 @@ impl kvasir.remote.Carries for Msg {
     fn read(name: str, body: [u8], reply: Option<kvasir.actor.Reply<kvasir.remote.Raw>>) -> Option<Self> {
         let ours: Option<kvasir.cluster.Say<Msg>> = kvasir.cluster.mail(name, body, if reply is .Some(r) { .Some(r.clone()) } else { .None })
         if move ours is .Some(s) { return .Some(.Town(move s)) }
+        if name == "tick" { let t: Option<Tick> = kvasir.remote.Wire.read(body); return match move t { .Some(x) => .Some(.Ticks(move x)), .None => .None } }
         if name != "account" && name != TURNOVER.0 { return .None }
         let m: Option<kvasir.remote.Mail<ToBook, FromBook>> = kvasir.remote.mail(body, reply)
         match move m { .Some(x) => .Some(.Told(move x)), .None => .None }
@@ -192,7 +196,7 @@ fn hire(who: kvasir.cluster.Called<Msg>, crew: Crew) -> Option<Actor> {
     let name = "${who.kind}/${who.name}"
     match who.kind {
         "shop" => .Some(.Shop(Shop { saved: kvasir.persist.Saved.new(STORE, name, crew.journal.narrow(), Purse { out: kvasir.delivery.Outbox.new() }, kvasir.persist.Saving {}, .Some(who.title.clone())), post: kvasir.delivery.Post.new(POST, name), account: who.town.find("account", who.name), plan: crew.plan, level: who.level }))
-        "account" => .Some(.Account(Account { saved: kvasir.persist.Saved.new(STORE, name, crew.journal.narrow(), Book { seen: kvasir.delivery.Inbox.new() }, kvasir.persist.Saving {}, .Some(who.title.clone())), desk: kvasir.delivery.Desk.new() }))
+        "account" => .Some(.Account(Account { saved: kvasir.persist.Saved.new(STORE, name, crew.journal.narrow(), Book { seen: kvasir.delivery.Inbox.new() }, kvasir.persist.Saving {}, .Some(who.title.clone())), desk: kvasir.delivery.Desk.new(), ticks: if crew.plan.ticks { .Some(ticks_of(who.town)) } else { .None }, number: (try std.num.parse_u64(who.name)).ok() ?? 0, node: crew.name.clone() }))
         "turnover" => .Some(.Turnover(Turnover { view: kvasir.persist.View.new(STORE, name, crew.journal.narrow(), Sum {}, kvasir.persist.Viewing { store_after: 1000 }, .Some(who.title.clone())) }))
         _ => .None
     }
@@ -228,6 +232,53 @@ fn decide(a: Actor, f: Wrong, past: kvasir.actor.Past) -> kvasir.actor.Directive
   have waited too long with `Moved`. Neither was processed, so you can send them again.
 - A message that was told and did not arrive is the news `Back`, with its reason and its kind and name. `Unknown` means that it may have arrived all the same.
 - With `kvasir.delivery`, hand `ask` to the outbox, as the [shop](../examples/market.blood) does.
+
+## Topics
+
+Sometimes the sender does not know who wants to hear something: prices, a balance on a screen, a setting that has changed. Then somebody **publishes** it in a topic,
+and everybody who has **subscribed** gets it, in all programs. This is publish/subscribe.
+
+> [!IMPORTANT]
+> A topic has no memory. Whoever subscribes later, is moving at the moment or is cut off has missed it, and nobody is told. That is right for news that the next one replaces. Payments belong into
+> [reliable delivery](../delivery/README.md), and if somebody has to see everything that has ever happened, that is a [view](#views-over-everybody).
+
+A topic has a kind and a name, like an actor, and need not be created. In the market every account says there what it has, with a message that has [`Wire`](../remote/README.md#messages):
+
+```rust
+fn ticks_of(town: kvasir.cluster.Town<Msg>) -> kvasir.cluster.Topic<Tick, Msg> { town.topic("tick", "all") }
+```
+
+```rust
+        if b.shown is .Some(x) { if x != cents { let _ = t.publish(c, Tick { account: b.number, cents, from: b.node.clone() }) } }
+```
+
+Somebody who wants to hear it subscribes when it starts. It stays subscribed until it ends, also if it fails and is started again, or if the connection to others breaks. `unsubscribe` ends that earlier:
+
+```rust
+        .Started => if !t.ticks.subscribe(c) { return .Err(.Full) }
+```
+
+The messages come as what `Carries.read` makes of them. It gets the kind of the topic as the name, so a topic and an actor cannot have the same kind:
+
+```rust
+        if name == "tick" { let t: Option<Tick> = kvasir.remote.Wire.read(body); return match move t { .Some(x) => .Some(.Ticks(move x)), .None => .None } }
+```
+
+```rust
+        .Message(.Ticks(x)) => std.sys.Stdio.eprintln("${t.node}: tick, account ${x.account} has ${x.cents} cents on ${x.from}")
+```
+
+To see it, start the programs of [Try it](#try-it) with `MARKET_TICKER=1`.
+
+- **At most once, and in order.** What one actor publishes in one topic arrives in that order at each subscriber. Two subscribers can see the messages of two publishers in a different order.
+- **Nobody waits for a slow one.** If the mailbox of a subscriber is full, it misses the message, and the others get it. The news `Missed` says how many, at most once in a second for each topic. If too much is going on,
+  `publish` gives the message back, as `tell` does.
+- **One message for each program.** A thousand subscribers in another program cost one message over the network. Programs in which nobody listens get nothing.
+- **A moment until all know.** What is published in the same program right after `subscribe` arrives. Another program hears of the first subscriber of a topic with the next message, usually in less than a millisecond, and
+  until then sends nothing.
+- A message can have 99,000 bytes together with its topic.
+
+Programs with Kvasir 0.4 know no topics. They can stay in the cluster while you [replace one after the other](#updating), and the new ones hear each other meanwhile.
 
 ## Rest
 
@@ -335,6 +386,7 @@ How to do all this with Kubernetes is under [Running it](../docs/guide/running.m
 | `Mute` | This node does not vote any more, because its notebook is damaged or cannot be written |
 | `OldStore` | The store knows newer owners than this cluster. See [founding anew](#founding-anew) |
 | `Back` | A message did not reach its actor |
+| `Missed` | Subscribers of a [topic](#topics) had no room, or too much waits for another program |
 
 `Town.look` asks for the whole picture, and `kvasir.cluster.map_of` reads the answer: who belongs to the cluster, who votes, who leads, who owns which part, which level holds and whether everything is calm.
 
@@ -395,11 +447,14 @@ On one machine with 4 virtual Xeon cores at 2.1 GHz, with programs that share th
 | Messages by name in one program, 4 workers | 7.4 million per second. With a `Ref` it is 17 to 21 million |
 | Messages to another program, 2 workers each | 2.3 to 3.0 million per second if many are on their way. They travel together then, and one that is alone leaves at once |
 | A question to another program | 0.1 ms |
+| A topic with one subscriber, in one program | 0.8 million messages per second |
+| With 1,000 subscribers, in one program or in another one | 3.0 to 4.6 million deliveries per second, and 5 to 6 million |
 | Starting an actor with its first message | 1.4 µs |
 | Three voters agree on something, and an actor begins with it | 0.7 ms, and 5.3 ms at worst |
 | A second program joins and takes 500 of 1,000 actors | No question waited longer than 37 ms |
 | 100 actors that store in `Shared` | About 60,000 events per second. With `Postgres` it is 100,000 |
 | A cluster without work | 0.4% of a core for each program, and nothing is written to a disk |
+| Memory of a subscriber | 3.3 KB, nearly all of it because it is [watched](../actor/README.md#watching). Each topic takes 80 bytes in every other program |
 | Memory | About 120 bytes for each actor in addition to its own, and half a megabyte for each other program |
 
 [`cluster_bench`](../cluster_bench/main.blood) is the program, and `checks/pace.py` runs it. If two actors in one program exchange very many messages, let one send the other its `Ref`. That is faster, but holds only until
@@ -451,6 +506,7 @@ To kill a program, stop its first actor. [`examples/market_tests.blood`](../exam
 - **The encryption is unaudited**, as with [links](../remote/README.md#which-networks-are-safe-enough). Everybody who has the key belongs to the cluster, and changing it needs a full stop.
 - The list of the founders stays the same, and so does the name or the address of each of them. Behind a name, a founder can [move](#joining).
 - **A cluster needs a majority.** Two halves that both go on would be the mistake that this package is there to prevent.
+- All topics of one program go through one actor there. More than 0.8 million messages per second need more programs.
 - One very busy actor is as fast as one actor. Nothing divides it.
 - An actor stays where it is if it has much to do. Each node gets the same number of slots, and not the same amount of work.
 - One view is one actor, and the whole cluster has one log. About how many events that is, is in the guide of [`kvasir.persist`](../persist/README.md#a-log-of-several-programs).

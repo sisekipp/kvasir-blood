@@ -81,6 +81,10 @@ pub enum News {
     CannotListen,
     /// A message did not reach its actor.
     Back(Back),
+    /// So many times since the last news of this kind, somebody has not got what was published in this topic. `Full`:
+    /// the mailbox of a subscriber. `NotSent`: too much waits for another program. `NotUnderstood`: `Carries.read` could
+    /// not read it here. What is lost with a program or a link is not counted.
+    Missed { kind: str, name: str, count: u64, why: kvasir.remote.Why },
     /// Every voter is there and knows everything, every slot has its owner, and none is about to move. So the
     /// next node can be replaced. It comes again whenever that was not so in between.
     Calm,

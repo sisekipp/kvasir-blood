@@ -1,0 +1,34 @@
+/// What an application sees of topics.
+namespace kvasir.cluster
+
+/// Something that actors publish messages of type `P` about, and others want to hear. It needs not be created, and
+/// can be copied and put into messages.
+@derive(Eq, Hash, Show)
+pub struct Topic<P, M> { priv board: kvasir.actor.Ref<Say<M>>, priv to: str, priv marks: Option<Box<kvasir.remote.Mail<P, kvasir.remote.Nothing>>> }
+
+/// The topic of this kind with this name. The kind must not contain a slash. `Carries.read` gets it to know what
+/// the bytes are, so a kind of topic cannot also be a kind of actor.
+pub fn Town.topic<P, M>(t: Town<M>, kind: str, name: str) -> Topic<P, M> { Topic<P, M> { board: t.board, to: "$kind/$name", marks: .None } }
+
+/// From now on this actor gets what is published there, until it ends. It stays so when it is started again. A second
+/// time changes nothing. `false` if it has to be tried again, because too much is going on.
+pub fn Topic.subscribe<A: std.Portable + std.Storable, M: std.Portable + std.Storable + Settles + kvasir.actor.Protocol<M>, F: std.Portable + std.Storable, P>(t: Topic<P, M>, c: kvasir.actor.Context<A, M, F>) -> bool {
+    let me: kvasir.actor.Ref<M> = c.self_ref()
+    c.tell(t.board, Say<M> { what: Box.new(What<M>.Subscribe { to: t.to.clone(), who: me }) }).is_ok()
+}
+/// What is in the mailbox already still comes.
+pub fn Topic.unsubscribe<A: std.Portable + std.Storable, M: std.Portable + std.Storable + Settles, F: std.Portable + std.Storable, P>(t: Topic<P, M>, c: kvasir.actor.Context<A, M, F>) -> bool {
+    c.tell(t.board, Say<M> { what: Box.new(What<M>.Unsubscribe { to: t.to.clone(), who: c.id() }) }).is_ok()
+}
+/// Sends `msg` to everybody who has subscribed, also to this actor if it has. Never waits, and nobody says who has got
+/// it. A refused one comes back at once.
+pub fn Topic.publish<A: std.Portable + std.Storable, M: std.Portable + std.Storable + Settles, F: std.Portable + std.Storable, P: kvasir.remote.Wire + std.Storable>(t: Topic<P, M>, c: kvasir.actor.Context<A, M, F>, move msg: P) -> Result<(), kvasir.remote.Refused<P>> {
+    let b = std.bytes.Bytes.new()
+    kvasir.remote.Wire.write(msg, mut b)
+    if b.len() + t.to.len() > LONGEST_NEWS { return .Err(.TooLong { msg: move msg }) }
+    match move c.tell(t.board, Say<M> { what: Box.new(What<M>.Publish { to: t.to.clone(), body: b.into_vec() }) }) {
+        .Ok(_) => .Ok(())
+        .Err(.Full { .. }) => .Err(.Full { msg: move msg })
+        .Err(.Stopped { .. }) => .Err(.Stopped { msg: move msg })
+    }
+}

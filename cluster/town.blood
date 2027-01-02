@@ -53,7 +53,7 @@ pub enum Trouble {
 /// One of the actors that belong to the cluster itself. `join` starts them, and the application gives each of
 /// their events to `handle`.
 pub struct Part<M> { priv one: One<M> }
-enum One<M> { Hall(Box<Hall<M>>), Gate(Box<Gate<M>>), Place(Box<Place<M>>), Link(Box<Cord<M>>), Gone }
+enum One<M> { Hall(Box<Hall<M>>), Gate(Box<Gate<M>>), Place(Box<Place<M>>), Board(Box<Board<M>>), Link(Box<Cord<M>>), Gone }
 
 /// What a `Part` does. For `kvasir.insight`, or a log.
 @derive(Copy, Eq, Hash, Show)
@@ -64,12 +64,14 @@ pub enum Role {
     Gate,
     /// Has a part of the names and starts their actors.
     Place,
+    /// Gives what is published in topics to everybody who wants to hear it. There is one in each program.
+    Board,
     /// One of the actors of a connection to another program.
     Link,
     /// Is ending.
     Gone,
 }
-pub fn Part.role<M>(p: Part<M>) -> Role { match p.one { .Hall(_) => .Hall, .Gate(_) => .Gate, .Place(_) => .Place, .Link(_) => .Link, .Gone => .Gone } }
+pub fn Part.role<M>(p: Part<M>) -> Role { match p.one { .Hall(_) => .Hall, .Gate(_) => .Gate, .Place(_) => .Place, .Board(_) => .Board, .Link(_) => .Link, .Gone => .Gone } }
 
 // Written by hand, because this is too much for `@derive`.
 impl<M: std.Eq> std.Eq for Part<M> {
@@ -78,17 +80,18 @@ impl<M: std.Eq> std.Eq for Part<M> {
             .Hall(x) => if b.one is .Hall(y) { x.view() == y.view() } else { false }
             .Gate(x) => if b.one is .Gate(y) { x.view() == y.view() } else { false }
             .Place(x) => if b.one is .Place(y) { x.view() == y.view() } else { false }
+            .Board(x) => if b.one is .Board(y) { x.view() == y.view() } else { false }
             .Link(x) => if b.one is .Link(y) { x.view() == y.view() } else { false }
             .Gone => b.one is .Gone
         }
     }
 }
-impl<M: std.Hash> std.Hash for Part<M> { fn hash(p: Self) -> u64 { match p.one { .Hall(x) => x.view().hash(), .Gate(x) => x.view().hash(), .Place(x) => x.view().hash(), .Link(x) => x.view().hash(), .Gone => 0 } } }
-impl<M: std.Show> std.Show for Part<M> { fn show(p: Self, mut out: str) { match p.one { .Hall(x) => x.view().show(mut out), .Gate(x) => x.view().show(mut out), .Place(x) => x.view().show(mut out), .Link(x) => x.view().show(mut out), .Gone => out.push("gone") } } }
+impl<M: std.Hash> std.Hash for Part<M> { fn hash(p: Self) -> u64 { match p.one { .Hall(x) => x.view().hash(), .Gate(x) => x.view().hash(), .Place(x) => x.view().hash(), .Board(x) => x.view().hash(), .Link(x) => x.view().hash(), .Gone => 0 } } }
+impl<M: std.Show> std.Show for Part<M> { fn show(p: Self, mut out: str) { match p.one { .Hall(x) => x.view().show(mut out), .Gate(x) => x.view().show(mut out), .Place(x) => x.view().show(mut out), .Board(x) => x.view().show(mut out), .Link(x) => x.view().show(mut out), .Gone => out.push("gone") } } }
 
 /// The cluster, as the actors of this node see it. It is small and can be copied and put into messages.
 @derive(Eq, Hash, Show)
-pub struct Town<M> { priv hall: kvasir.actor.Ref<Say<M>>, priv places: kvasir.actor.Refs<Say<M>> }
+pub struct Town<M> { priv hall: kvasir.actor.Ref<Say<M>>, priv board: kvasir.actor.Ref<Say<M>>, priv places: kvasir.actor.Refs<Say<M>> }
 
 /// An actor of the cluster that takes messages of type `P` and answers with an `R`, wherever it lives. It can
 /// be copied and put into messages.
@@ -96,7 +99,7 @@ pub struct Town<M> { priv hall: kvasir.actor.Ref<Say<M>>, priv places: kvasir.ac
 pub struct Someone<P, R, M> { priv place: kvasir.actor.Ref<M>, priv to: str, priv marks: Option<Box<kvasir.remote.Mail<P, R>>> }
 
 /// How many actors the cluster itself needs on each node, for `Config.max_actors`.
-pub fn actors_for(slots: u64, nodes: u64, lanes: u64 = 2) -> u64 { 2 + slots + (nodes + 8) * (lanes + 2) }
+pub fn actors_for(slots: u64, nodes: u64, lanes: u64 = 2) -> u64 { 3 + slots + (nodes + 8) * (lanes + 2) }
 
 /// Joins a cluster, or founds it. Everything that belongs to it is a child of the actor that calls this, and
 /// `part` puts each of them into the state type of the application.
@@ -118,10 +121,12 @@ pub fn join<A: std.Portable + std.Storable, M: std.Portable + std.Storable + Set
         let got: Result<kvasir.actor.Ref<Say<M>>, kvasir.actor.SpawnRefused<A>> = c.spawn(part(Part<M> { one: .Place(Box.new(place_new(i, hall, habits, always))) }))
         match move got { .Ok(r) => places.push(r), .Err(e) => { let _ = c.stop(hall.id()); for p in places { let _ = c.stop(p.id()) }; return .Err(move e) } }
     }
-    let gate = Gate<M> { me: s.node.clone(), key: s.key.clone(), lanes: s.lanes, patience: ns_of(s.lease) * 2 / 3, way: way.clone(), hall, places: places.clone() }
+    let wall: Result<kvasir.actor.Ref<Say<M>>, kvasir.actor.SpawnRefused<A>> = c.spawn(part(Part<M> { one: .Board(Box.new(board_new(s.node))) }))
+    let board = match move wall { .Ok(r) => r, .Err(e) => { let _ = c.stop(hall.id()); for p in places { let _ = c.stop(p.id()) }; return .Err(move e) } }
+    let gate = Gate<M> { me: s.node.clone(), key: s.key.clone(), lanes: s.lanes, patience: ns_of(s.lease) * 2 / 3, way: way.clone(), hall, board, places: places.clone() }
     let last: Result<kvasir.actor.Ref<Say<M>>, kvasir.actor.SpawnRefused<A>> = c.spawn(part(Part<M> { one: .Gate(Box.new(move gate)) }))
-    let town = Town<M> { hall, places: kvasir.actor.Refs.of(places) }
-    match move last { .Ok(_) => { for p in places { let _ = c.tell(p, Say<M> { what: Box.new(What<M>.Town(town.clone())) }) }; .Ok(move town) }, .Err(e) => { let _ = c.stop(hall.id()); for p in places { let _ = c.stop(p.id()) }; .Err(move e) } }
+    let town = Town<M> { hall, board, places: kvasir.actor.Refs.of(places) }
+    match move last { .Ok(_) => { for p in places { let _ = c.tell(p, Say<M> { what: Box.new(What<M>.Town(town.clone())) }) }; .Ok(move town) }, .Err(e) => { let _ = c.stop(hall.id()); let _ = c.stop(board.id()); for p in places { let _ = c.stop(p.id()) }; .Err(move e) } }
 }
 fn ns_of(d: std.time.Duration) -> u64 { if d.ns > 0 { d.ns.to_u64() } else { 0 } }
 
@@ -135,6 +140,7 @@ pub fn Part.handle<A: std.Portable + std.Storable, M: std.Portable + std.Storabl
     std.mem.swap(mut p.one, mut one)
     match move one {
         .Place(x) => { let y = move x; let v = y.view_of_mut(); let r = v[0].handle(move e, c, start, lost); p.one = .Place(move y); r }
+        .Board(x) => { let y = move x; let v = y.view_of_mut(); let r = v[0].handle(move e, c); p.one = .Board(move y); r }
         .Link(x) => { let y = move x; let v = y.view_of_mut(); let r = v[0].handle(move e, c); p.one = .Link(move y); r }
         .Hall(x) => { let y = move x; let v = y.view_of_mut(); let r = v[0].handle(move e, c); p.one = .Hall(move y); r }
         .Gate(x) => { let y = move x; let v = y.view_of_mut(); let r = v[0].handle(move e, c, part); p.one = .Gate(move y); r }
@@ -143,11 +149,12 @@ pub fn Part.handle<A: std.Portable + std.Storable, M: std.Portable + std.Storabl
 }
 /// The next piece of news.
 pub fn Part.next<M: std.Storable>(mut p: Part<M>) -> Option<News> {
-    if match p.one { .Place(x) => x.view().news.len(), .Link(x) => x.view().news.len(), .Hall(x) => x.view().news.len(), .Gate(x) => x.view().news.len(), .Gone => 0 } == 0 { return .None }
+    if match p.one { .Place(x) => x.view().news.len(), .Board(x) => x.view().news.len(), .Link(x) => x.view().news.len(), .Hall(x) => x.view().news.len(), .Gate(x) => x.view().news.len(), .Gone => 0 } == 0 { return .None }
     let one: One<M> = .Gone
     std.mem.swap(mut p.one, mut one)
     match move one {
         .Place(x) => { let y = move x; let v = y.view_of_mut(); let n = first_of(mut v[0].news); p.one = .Place(move y); n }
+        .Board(x) => { let y = move x; let v = y.view_of_mut(); let n = first_of(mut v[0].news); p.one = .Board(move y); n }
         .Link(x) => { let y = move x; let v = y.view_of_mut(); let n = first_of(mut v[0].news); p.one = .Link(move y); n }
         .Hall(x) => { let y = move x; let v = y.view_of_mut(); let n = first_of(mut v[0].news); p.one = .Hall(move y); n }
         .Gate(x) => { let y = move x; let v = y.view_of_mut(); let n = first_of(mut v[0].news); p.one = .Gate(move y); n }
@@ -163,6 +170,7 @@ pub fn Part.renewed<M: std.Storable>(move p: Part<M>) -> Part<M> {
         .Link(x) => { let l = Box.into_inner(move x); let Cord { link, gate, name, left, news } = move l; One<M>.Link(Box.new(Cord<M> { link: link.renewed(), gate, name: move name, left: move left, news: move news })) }
         .Hall(x) => One<M>.Hall(Box.new(Box.into_inner(move x).renewed()))
         .Gate(x) => One<M>.Gate(Box.new(Box.into_inner(move x).renewed()))
+        .Board(x) => One<M>.Board(Box.new(Box.into_inner(move x).renewed()))
         .Gone => One<M>.Gone
     } }
 }

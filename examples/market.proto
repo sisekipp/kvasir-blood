@@ -20,3 +20,11 @@ message FromAccount {
   uint64 cents = 2;
   uint64 fees = 3;
 }
+
+// For everybody who wants to watch: what an account has now.
+message Tick {
+  uint64 account = 1;
+  uint64 cents = 2;
+  // The program in which the account lives.
+  string from = 3;
+}

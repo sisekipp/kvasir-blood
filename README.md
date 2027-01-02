@@ -43,6 +43,8 @@ an actor: with its own memory and its own clock, and it talks to others only by 
   every payment still counts exactly once. [How](delivery/README.md).
 - **Several programs that work as one.** Send a message to account 4711, wherever it lives. If its program is killed, another one goes on
   with it, and two never store for the same account. The programs agree among themselves, without a server beside them. [How](cluster/README.md).
+- **Topics.** An actor publishes a price, and everybody in all programs who has subscribed gets it, without knowing each other. A slow one holds
+  up nobody. [How](cluster/README.md#topics).
 - **Failures are typed, and you decide what follows.** Stop the actor, go on, or start it again at once or after a delay. Its
   address and its waiting messages stay.
 - **Your actors can be checked in every order.** A test plays a small scene in all orders that are possible, and shows a
@@ -113,6 +115,7 @@ blood run kvasir.examples.account.main
 | [`remoting`](openspec/changes/archive/2026-12-30-remoting/proposal.md) | [Tell, ask and watch actors in another program](remote/README.md) or on another machine | Works |
 | [`reliable-delivery`](openspec/changes/archive/2026-12-30-reliable-delivery/proposal.md) | [Messages that are kept until they are processed or stored](delivery/README.md) | Works |
 | [`cluster`](openspec/changes/archive/2026-12-31-cluster/proposal.md) | [Several machines share the actors](cluster/README.md), and take over for each other | Works |
+| [`topics`](openspec/changes/archive/2027-01-02-topics/proposal.md) | [Publish and subscribe](cluster/README.md#topics) in the whole cluster | Works |
 | **All three** | | |
 | [`insight`](openspec/changes/archive/2027-01-01-insight/proposal.md) | [See full mailboxes, stuck actors and constant restarts](insight/README.md) while the program runs, also in Prometheus | Works |
 | [`rolling-updates`](openspec/changes/archive/2027-01-01-rolling-updates/proposal.md) | [Replace the programs of a cluster one after the other](cluster/README.md#updating), with a way back | Works |
@@ -176,11 +179,11 @@ The designs of [the core](openspec/changes/archive/2026-12-29-actor-core/design.
 
 ## How it is tested
 
-Blood's [`verify`](https://github.com/anomalyco/blood/tree/HEAD/pkg/verify) explores every reachable state of seventeen models,
-up to 819,592 of them: the life cycle, the scheduler, watching, asking, timers, streams, the journal and its log, a session between two
-programs, and reliable delivery. It checks the code against the first one in 82,085 steps, and also against those of asking, timers,
+Blood's [`verify`](https://github.com/anomalyco/blood/tree/HEAD/pkg/verify) explores every reachable state of eighteen models,
+up to 1,773,759 of them: the life cycle, the scheduler, watching, asking, timers, streams, the journal and its log, a session between two
+programs, reliable delivery, and topics. It checks the code against the first one in 82,085 steps, and also against those of asking, timers,
 streams, the journal, its log, the session, reliable delivery, moving in a cluster, and two programs with one store.
-It also plays 45 small scenes with real actors in every order, to check the promises above.
+It also plays 53 small scenes with real actors in every order, to check the promises above.
 Calls from several threads at once have to fit some order. Random trees of actors run on many seeds, on real threads and under
 fuzzing. In the core this found four mistakes that ordinary tests had missed, and one more in asking. The testkit found one in
 restarts, and three more came to light in streams. They are described in the designs.
@@ -193,7 +196,7 @@ Two real programs send each other payments while one of them is killed or stoppe
 payments none arrived twice or out of order, and none was lost in silence.
 
 Four programs of a cluster are killed, stopped, cut off from each other, replaced and deprived of their folders, while shops pay into accounts.
-Every payment counted once, also in a view over all accounts. In thousands of random courses, nobody ever voted twice, no actor lived twice, and nothing that was agreed on got lost.
+Every payment counted once, also in a view over all accounts, and nobody heard of one twice in a topic. In thousands of random courses, nobody ever voted twice, no actor lived twice, and nothing that was agreed on got lost.
 
 With reliable delivery, shops and banks in two programs are killed hundreds of times, and both store. In the end, each bank has exactly what its
 shop has paid.

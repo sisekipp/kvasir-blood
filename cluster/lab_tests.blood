@@ -15,6 +15,8 @@ impl kvasir.remote.Wire for Seen {
 
 @derive(Eq, Hash, Show) enum Um {
     Town(Say<Um>), Remote(kvasir.remote.Word<Um>), Till(kvasir.remote.Mail<Deal, Seen>), Seen(Seen), Rest,
+    /// From a topic.
+    Heard(Deal),
     /// To an actor of the cluster itself: fail.
     Trip,
     /// To a node: leave. Or do not hold the level any more.
@@ -30,6 +32,7 @@ impl kvasir.remote.Carries for Um {
     fn read(name: str, body: [u8], reply: Option<kvasir.actor.Reply<kvasir.remote.Raw>>) -> Option<Self> {
         let ours: Option<Say<Um>> = mail(name, body, if reply is .Some(r) { .Some(r.clone()) } else { .None })
         if move ours is .Some(s) { return .Some(.Town(move s)) }
+        if name == "price" { let d: Option<Deal> = kvasir.remote.Wire.read(body); return match move d { .Some(x) => .Some(.Heard(move x)), .None => .None } }
         if name != "till" && name != "slow" { return .None }
         let m: Option<kvasir.remote.Mail<Deal, Seen>> = kvasir.remote.mail(body, reply)
         match move m { .Some(x) => .Some(.Till(move x)), .None => .None }
@@ -46,7 +49,20 @@ impl Takes<Deal, Seen> for Um { fn take(move m: kvasir.remote.Mail<Deal, Seen>) 
 
 @derive(Eq, Hash, Show) struct Till { node: str, kind: str, name: str, term: u64, level: u64 = 1, got: Vec<u64> = [], kept: Vec<kvasir.remote.Answer<Seen>> = [] }
 @derive(Eq, Hash, Show) struct Node { settings: Settings, way: Way<Um>, town: Option<Town<Um>> = .None }
-@derive(Show) enum Ua { Hub(kvasir.remote.Hub<Um>), Node(Node), Part { node: str, part: Part<Um>, news: Vec<News> }, Till(Till), Script(Script) }
+@derive(Show) enum Ua { Hub(kvasir.remote.Hub<Um>), Node(Node), Part { node: str, part: Part<Um>, news: Vec<News> }, Till(Till), Script(Script), Ear(Ear) }
+/// Wants to hear these topics, and has got these numbers.
+@derive(Eq, Hash, Show) struct Ear { node: str, town: Town<Um>, names: Vec<str>, got: Vec<u64> = [] }
+fn ear_step(mut x: Ear, move e: kvasir.actor.Event<Um, Uf>, c: kvasir.actor.Context<Ua, Um, Uf>) -> Result<kvasir.actor.Next, Uf> {
+    match move e {
+        .Started => for n in x.names { let t: Topic<Deal, Um> = x.town.topic("price", n); let _ = t.subscribe(c) }
+        .Message(.Go) => for n in x.names { let t: Topic<Deal, Um> = x.town.topic("price", n); let _ = t.unsubscribe(c) }
+        .Message(.Heard(.Pay { n })) => x.got.push(n)
+        .Message(.Heard(.Fail)) => return .Err(.Asked)
+        .Message(.Heard(.End)) => return .Ok(.Stop)
+        _ => {}
+    }
+    .Ok(.Continue)
+}
 /// Stands for the hall of a node: each time it is asked, the slot has the next of these levels.
 @derive(Eq, Hash, Show) struct Script { levels: Vec<u64>, given: u64 = 0, last: Option<kvasir.actor.Reply<Say<Um>>> = .None }
 // Written by hand, because this is too much for `@derive`.
@@ -58,10 +74,11 @@ impl std.Eq for Ua {
             .Part { node, part, news } => if b is .Part { node: n, part: p, news: w } { node == n && part == p && news == w } else { false }
             .Till(x) => if b is .Till(y) { x == y } else { false }
             .Script(x) => if b is .Script(y) { x == y } else { false }
+            .Ear(x) => if b is .Ear(y) { x == y } else { false }
         }
     }
 }
-impl std.Hash for Ua { fn hash(a: Self) -> u64 { match a { .Hub(x) => x.hash(), .Node(x) => x.hash(), .Part { part, news, .. } => part.hash() ^ news.hash(), .Till(x) => x.hash(), .Script(x) => x.hash() ^ 1 } } }
+impl std.Hash for Ua { fn hash(a: Self) -> u64 { match a { .Hub(x) => x.hash(), .Node(x) => x.hash(), .Part { part, news, .. } => part.hash() ^ news.hash(), .Till(x) => x.hash(), .Script(x) => x.hash() ^ 1, .Ear(x) => x.hash() ^ 2 } } }
 @derive(Copy, Eq, Hash, Show) enum Uf { Trouble(Trouble), Asked, Lost(u64) }
 
 fn till_step(mut t: Till, move e: kvasir.actor.Event<Um, Uf>, c: kvasir.actor.Context<Ua, Um, Uf>) -> Result<kvasir.actor.Next, Uf> {
@@ -86,6 +103,7 @@ fn step(mut a: Ua, move e: kvasir.actor.Event<Um, Uf>, c: kvasir.actor.Context<U
     if e is .Message(.Trip) { return .Err(.Asked) }
     match a {
         .Hub(x) => { let h = x.clone(); h.handle(move e, c); a = .Hub(move h); .Ok(.Continue) }
+        .Ear(x) => { let t = x.clone(); let r = ear_step(mut t, move e, c); a = .Ear(move t); r }
         .Till(x) => { let t = x.clone(); let r = till_step(mut t, move e, c); a = .Till(move t); r }
         .Node(x) => {
             let n = x.clone()
@@ -168,7 +186,7 @@ impl kvasir.actor.App<Ua, Um, Uf> for Labs {
         r
     }
     fn decide(_t: Self, a: Ua, _f: Uf, _p: kvasir.actor.Past) -> kvasir.actor.Directive { if a is .Till(_) { .Stop } else { .Restart { after: std.time.millis(1) } } }
-    fn renew(_t: Self, move a: Ua) -> Ua { match move a { .Part { node, part, news } => .Part { node: move node, part: part.renewed(), news: move news }, .Hub(h) => .Hub(move h), .Node(n) => .Node(Node { town: .None, ..n }), .Till(t) => .Till(move t), .Script(s) => .Script(move s) } }
+    fn renew(_t: Self, move a: Ua) -> Ua { match move a { .Part { node, part, news } => .Part { node: move node, part: part.renewed(), news: move news }, .Hub(h) => .Hub(move h), .Node(n) => .Node(Node { town: .None, ..n }), .Till(t) => .Till(move t), .Ear(x) => .Ear(move x), .Script(s) => .Script(move s) } }
     fn finish(t: Self, move a: Ua, _x: kvasir.actor.Exit<Uf>) -> Result<(), Uf> { if t.at != 0 { if a is .Till(x) { std.hot.with_box_mut<Book, ()>(t.at) { mut b => b.ends(x.node, x.name) } } }; .Ok(()) }
     fn discard(_t: Self, move _m: Um) {}
 }

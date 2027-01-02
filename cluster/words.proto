@@ -166,3 +166,28 @@ message Piece {
   string to = 1;
   bytes body = 2;
 }
+
+// What the boards of two nodes send each other, see `board.blood`.
+message Bulletin {
+  // The kind of a topic, a slash, and its name, and a message for everybody who wants to hear it.
+  string to = 1;
+  bytes body = 2;
+  Roll roll = 3;
+}
+// What the sender wants to hear, in numbered pages.
+message Roll {
+  // Another one means: forget the pages before, this is a new beginning.
+  fixed64 book = 1;
+  // Of this page if it has something, and otherwise of the last one that was sent.
+  uint64 page = 2;
+  bool is_page = 3;
+  repeated string begins = 4;
+  repeated string ends = 5;
+  // What the sender has read of the other one.
+  fixed64 read_book = 6;
+  uint64 read_page = 7;
+  // It misses something, or has nothing yet.
+  bool asks = 8;
+  // It wants to know how far the other one has read.
+  bool nags = 9;
+}

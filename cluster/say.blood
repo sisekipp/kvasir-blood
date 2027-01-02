@@ -37,7 +37,7 @@ enum What<M> {
     /// `waits` tells whether messages wait there.
     Heed { slot: u64, number: u64, open: bool, waits: bool, higher: Option<u64>, reply: kvasir.actor.Reply<Say<M>> },
     Order { number: u64, order: Order<M> },
-    /// To the hall from the gate: these can be reached. Who else should be? `number` is that of the latest answer.
+    /// To the hall and the board from the gate: these can be reached. Who else should be? `number` is that of the latest answer.
     /// `gone` says that all links have ended, because it was told so with `over`.
     Reach { number: u64, gone: bool, peers: Vec<(str, kvasir.remote.Peer<M>)>, reply: kvasir.actor.Reply<Say<M>> },
     Wants { number: u64, over: bool, all: Vec<Want> },
@@ -46,6 +46,9 @@ enum What<M> {
     /// To the gate: what a link has to tell.
     Notice { from: str, notice: kvasir.remote.Notice },
     Leave, Release,
+    /// To the board: for everybody who wants to hear it, from this program or from another one.
+    Publish { to: str, body: Vec<u8> }, Bulletin { from: str, bytes: Vec<u8> },
+    Subscribe { to: str, who: kvasir.actor.Ref<M> }, Unsubscribe { to: str, who: kvasir.actor.Id },
     /// From an application to the hall: how is the cluster? And the answer.
     Look(kvasir.actor.Reply<Say<M>>), Seen(Map),
 }
@@ -156,6 +159,7 @@ struct Want { name: str, at: str, calls: bool }
 /// like this.
 const OURS: str = "\u{1}"
 fn hall_of(node: str) -> str { "${OURS}h$node" }
+fn board_of(node: str) -> str { "${OURS}b$node" }
 fn place_of(slot: u64) -> str { "$OURS$slot" }
 
 /// For the beginning of `Carries.read`: everything that belongs to the cluster itself. `None` for all other
@@ -163,6 +167,7 @@ fn place_of(slot: u64) -> str { "$OURS$slot" }
 pub fn mail<M>(name: str, body: [u8], reply: Option<kvasir.actor.Reply<kvasir.remote.Raw>>) -> Option<Say<M>> {
     if !name.starts_with(OURS) { return .None }
     if name.len() > 2 && name.byte(1) == 104 { return .Some(Say<M> { what: Box.new(What<M>.Letter { from: name[2..name.len()].clone(), bytes: body.to_vec() }) }) }
+    if name.len() > 2 && name.byte(1) == 98 { return .Some(Say<M> { what: Box.new(What<M>.Bulletin { from: name[2..name.len()].clone(), bytes: body.to_vec() }) }) }
     // The place reads the rest.
     if body.len > 0 && field_at(body, 0, body.len) is .None { return .None }
     .Some(Say<M> { what: Box.new(What<M>.Parcel { bytes: body.to_vec(), reply: if reply is .Some(r) { .Some(r.clone()) } else { .None } }) })

@@ -4,7 +4,8 @@
 ///     program NODES n1 PORT WORKERS JOB WHERE NAMES EACH     measures when all are there
 ///
 /// NODES is 1, 2 or 3, and WHERE is `here` or `there`: on the first node or on others. JOB is `flood`, `ask`,
-/// `start`, `agree`, `watch` or `stay`. `checks/pace.py` runs them all.
+/// `start`, `agree`, `watch`, `stay`, or `crowd` and `chime` for a topic with NAMES subscribers.
+/// The other programs then have the job `ears`. With `own` each of these has a topic of its own, and with `deaf` none. `checks/pace.py` runs them all.
 namespace kvasir.cluster.bench
 
 @derive(Copy, Eq, Show) enum Hit { Count, Say, Old }
@@ -17,7 +18,7 @@ impl kvasir.remote.Wire for Sum {
     fn write(s: Self, mut out: std.bytes.Bytes) { out.push_u64_le(s.n) }
     fn read(b: [u8]) -> Option<Self> { if b.len == 8 { .Some(Sum { n: std.bytes.load_u64_le(b, 0) }) } else { .None } }
 }
-enum Msg { Cell(kvasir.remote.Mail<Hit, Sum>), Rest, Said, News(kvasir.cluster.News), Town(kvasir.cluster.Say<Msg>), Link(kvasir.remote.Word<Msg>) }
+enum Msg { Bell(Hit), Echo(Sum), Cell(kvasir.remote.Mail<Hit, Sum>), Rest, Said, News(kvasir.cluster.News), Town(kvasir.cluster.Say<Msg>), Link(kvasir.remote.Word<Msg>) }
 impl kvasir.actor.Protocol<Msg> for Msg { fn wrap(move m: Self) -> Msg { move m } }
 impl kvasir.actor.Protocol<Msg> for Sum { fn wrap(move _s: Self) -> Msg { .Said } }
 impl kvasir.remote.Carries for Msg {
@@ -26,6 +27,8 @@ impl kvasir.remote.Carries for Msg {
     fn read(name: str, body: [u8], reply: Option<kvasir.actor.Reply<kvasir.remote.Raw>>) -> Option<Self> {
         let ours: Option<kvasir.cluster.Say<Msg>> = kvasir.cluster.mail(name, body, if reply is .Some(r) { .Some(r.clone()) } else { .None })
         if move ours is .Some(s) { return .Some(.Town(move s)) }
+        if name == "bell" { let h: Option<Hit> = kvasir.remote.Wire.read(body); return match h { .Some(x) => .Some(.Bell(x)), .None => .None } }
+        if name == "echo" { let s: Option<Sum> = kvasir.remote.Wire.read(body); return match s { .Some(x) => .Some(.Echo(x)), .None => .None } }
         let m: Option<kvasir.remote.Mail<Hit, Sum>> = kvasir.remote.mail(body, reply)
         match move m { .Some(x) => .Some(.Cell(move x)), .None => .None }
     }
@@ -48,13 +51,25 @@ struct Pump { to: Vec<kvasir.cluster.Someone<Hit, Sum, Msg>>, rounds: u64, all: 
 const ROUND: u64 = 32
 /// Asks one after the other, with so many questions open at a time.
 struct Player { to: Vec<kvasir.cluster.Someone<Hit, Sum, Msg>>, left: u64, next: u64 = 0, most: u64 = 1, hit: Hit = Hit.Say, open: Vec<(kvasir.actor.AskId, u64)> = [], sum: u64 = 0, n: u64 = 0, worst: u64 = 0, loud: bool = false, paced: bool = false }
+/// Hears the bell. The last one of them says so after each round.
+struct Ear { town: kvasir.cluster.Town<Msg>, to: str, last: bool, n: u64 = 0 }
+/// Rings the bell for so many rounds, with a few of them on their way.
+struct Crier { town: kvasir.cluster.Town<Msg>, rounds: u64, size: u64, most: u64, open: u64 = 0, echoes: u64 = 0 }
 /// Large ones in a box, because the worker moves an actor for each message.
-enum Actor { Gone, Root(Box<Root>), Part { part: kvasir.cluster.Part<Msg>, root: kvasir.actor.Ref<Msg> }, Cell { n: u64, term: u64 }, Pump(Box<Pump>), Player(Box<Player>), Straight(Box<Straight>) }
+enum Actor { Gone, Root(Box<Root>), Part { part: kvasir.cluster.Part<Msg>, root: kvasir.actor.Ref<Msg> }, Cell { n: u64, term: u64 }, Pump(Box<Pump>), Player(Box<Player>), Straight(Box<Straight>), Ear(Ear), Crier(Crier) }
 @derive(Copy, Show) enum Wrong { Town(kvasir.cluster.Trouble), Full, NoAnswer, Missing(u64), Old(u64) }
 fn say(s: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(s) }
 
 fn Root.begin(mut p: Root, m: kvasir.cluster.Map, c: kvasir.actor.Context<Actor, Msg, Wrong>) needs { std.sys.Clock } {
     let .Some(t) = p.town.clone() else { return }
+    if p.plan.job == "crowd" || p.plan.job == "chime" {
+        let quick = p.plan.job == "crowd"
+        let _r: Result<kvasir.actor.Ref<Msg>, kvasir.actor.SpawnRefused<Actor>> = c.spawn(Actor.Crier(Crier { town: t, rounds: p.plan.each, size: if quick { ROUND } else { 1 }, most: if quick { 8 } else { 1 } }))
+        p.open = 1
+        // It waits for a second, so that all know who wants to hear it.
+        p.from = std.sys.Clock.now() + 1_000_000_000
+        return
+    }
     let all: Vec<kvasir.cluster.Someone<Hit, Sum, Msg>> = []
     let i: u64 = 0
     while all.len() < p.plan.names { let name = "$i"; if (m.owners[t.slot_of("cell", name)] == .Some("n1")) != p.plan.there { all.push(t.find("cell", name)) }; i += 1 }
@@ -98,7 +113,12 @@ fn root_step(mut p: Root, move e: kvasir.actor.Event<Msg, Wrong>, c: kvasir.acto
             if x is .In(_) { p.others += 1 }
             if x is .Back(b) { say("back ${b.why}") }
             if x is .Out { .. } | .Lost && p.plan.me == "n1" { say("$x") }
-            if p.joined && p.others + 1 >= p.plan.nodes && !p.begun { p.begun = true; say("ready"); if p.plan.job.len() > 0 { let _ = c.set_timer(1, std.time.seconds(2)) } }
+            if p.joined && p.others + 1 >= p.plan.nodes && !p.begun {
+                p.begun = true
+                // Subscribers on the first node, or on all others.
+                let here = p.plan.me == "n1"
+                if p.plan.job == "ears" || p.plan.job == "own" || p.plan.job == "deaf" || (!p.plan.there && here && (p.plan.job == "crowd" || p.plan.job == "chime")) { if p.town.clone() is .Some(t) { for i in 0..p.plan.names { let _r: Result<kvasir.actor.Ref<Msg>, kvasir.actor.SpawnRefused<Actor>> = c.spawn(Actor.Ear(Ear { town: t.clone(), to: if p.plan.job == "deaf" { "" } else if p.plan.job == "own" && i + 1 < p.plan.names { "$i" } else { "all" }, last: i + 1 == p.plan.names })) } } }
+                say("ready"); if p.plan.job.len() > 0 && here && p.plan.job != "own" && p.plan.job != "ears" && p.plan.job != "deaf" { let _ = c.set_timer(1, std.time.seconds(2)) } }
         }
         .Timer { .. } => if p.town is .Some(t) { let _ = t.look(c, std.time.seconds(5)) }
         .Answered { msg, .. } => if kvasir.cluster.map_of(move msg) is .Some(m) {
@@ -112,6 +132,8 @@ fn root_step(mut p: Root, move e: kvasir.actor.Event<Msg, Wrong>, c: kvasir.acto
                 let s = (std.sys.Clock.now() - p.from).to_f64() / 1e9
                 match p.plan.job {
                     "flood" | "direct" => say("${p.plan.job} ${(p.plan.names * p.plan.each * ROUND).to_f64() / s / 1e6} million per second")
+                    "crowd" => say("topic ${(p.plan.names * p.plan.each * ROUND).to_f64() / s / 1e6} million per second")
+                    "chime" => say("there and back ${s * 1e6 / p.plan.each.to_f64()} us")
                     "start" | "bare" => say("${p.plan.job} ${s * 1e6 / p.plan.names.to_f64()} us each")
                     _ => {}
                 }
@@ -179,6 +201,29 @@ fn player_step(mut p: Player, move e: kvasir.actor.Event<Msg, Wrong>, c: kvasir.
     }
     .Ok(.Continue)
 }
+fn ear_step(mut x: Ear, move e: kvasir.actor.Event<Msg, Wrong>, c: kvasir.actor.Context<Actor, Msg, Wrong>) -> Result<kvasir.actor.Next, Wrong> needs { std.sys.Clock } {
+    match move e {
+        // If all of them come at once, some have to try again.
+        .Started | .Timer { .. } => if x.to.len() > 0 { let t: kvasir.cluster.Topic<Hit, Msg> = x.town.topic("bell", x.to); if !t.subscribe(c) { let _ = c.set_timer(1, std.time.millis(10)) } }
+        .Message(.Bell(h)) => { x.n += 1; if h == .Say && x.last { let t: kvasir.cluster.Topic<Sum, Msg> = x.town.topic("echo", "all"); if t.publish(c, Sum { n: x.n }).is_err() { return .Err(.Full) } } }
+        _ => {}
+    }
+    .Ok(.Continue)
+}
+fn crier_step(mut x: Crier, move e: kvasir.actor.Event<Msg, Wrong>, c: kvasir.actor.Context<Actor, Msg, Wrong>) -> Result<kvasir.actor.Next, Wrong> needs { std.sys.Clock } {
+    match move e {
+        .Started => { let t: kvasir.cluster.Topic<Sum, Msg> = x.town.topic("echo", "all"); let _ = t.subscribe(c); let _ = c.set_timer(1, std.time.seconds(1)); return .Ok(.Continue) }
+        .Message(.Echo(s)) => { x.open -= 1; x.echoes += 1; if s.n != x.echoes * x.size { return .Err(.Missing(x.echoes * x.size - s.n)) } }
+        _ => {}
+    }
+    let t: kvasir.cluster.Topic<Hit, Msg> = x.town.topic("bell", "all")
+    while x.open < x.most && x.rounds > 0 {
+        for i in 1..x.size + 1 { if t.publish(c, if i == x.size { Hit.Say } else { Hit.Count }).is_err() { return .Err(.Full) } }
+        x.open += 1
+        x.rounds -= 1
+    }
+    .Ok(if x.open == 0 { .Stop } else { .Continue })
+}
 fn step(mut a: Actor, move e: kvasir.actor.Event<Msg, Wrong>, c: kvasir.actor.Context<Actor, Msg, Wrong>) -> Result<kvasir.actor.Next, Wrong> needs { kvasir.remote.Cable, kvasir.cluster.Notebook, std.sys.Clock, std.sys.Stdio } {
     if a is .Cell { n, term } {
         let count = if e is .Message(_) { n + 1 } else { n }
@@ -205,6 +250,8 @@ fn step(mut a: Actor, move e: kvasir.actor.Event<Msg, Wrong>, c: kvasir.actor.Co
             match next { .Ok(n) => .Ok(n), .Err(t) => .Err(.Town(t)) }
         }
         .Root(x) => { let r = move x; let v = Box.view_of_mut(mut r); let next = root_step(mut v[0], move e, c); a = .Root(move r); next }
+        .Ear(x) => { let r = move x; let next = ear_step(mut r, move e, c); a = .Ear(move r); next }
+        .Crier(x) => { let r = move x; let next = crier_step(mut r, move e, c); a = .Crier(move r); next }
         .Straight(x) => { let r = move x; let v = Box.view_of_mut(mut r); let next = straight_step(mut v[0], move e, c); a = .Straight(move r); next }
         .Pump(x) => { let r = move x; let v = Box.view_of_mut(mut r); let next = pump_step(mut v[0], move e, c); a = .Pump(move r); next }
         .Player(x) => { let r = move x; let v = Box.view_of_mut(mut r); let next = player_step(mut v[0], move e, c); a = .Player(move r); next }

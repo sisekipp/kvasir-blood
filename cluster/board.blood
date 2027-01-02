@@ -1,0 +1,173 @@
+/// The actor behind all topics, one in each program. It knows who of its program has subscribed to what, and which
+/// topics the boards of the other programs want to hear.
+namespace kvasir.cluster
+
+@derive(Eq, Hash, Show)
+struct Board<M> {
+    me: str,
+    /// For each topic its subscribers, and for each subscriber its topics, with its place in the list there. Small ones
+    /// are `Vec`, because a `Map` of its own for each topic takes kilobytes.
+    topics: Table<str, Vec<kvasir.actor.Ref<M>>>, who: Table<kvasir.actor.Id, Vec<(str, u64)>>,
+    friends: Vec<Friend<M>> = [],
+    /// The question of the gate, which is answered when it has a newer one.
+    gate: Option<kvasir.actor.Reply<Say<M>>> = .None,
+    /// Counts the books that it has begun.
+    books: u64 = 0,
+    /// What somebody has missed since the last beat.
+    missed: Vec<(str, kvasir.remote.Why, u64)> = [],
+    /// Messages since it last had time for the others.
+    busy: u64 = 0,
+    armed: bool = false, news: Vec<News> = [],
+}
+/// The board of another program.
+@derive(Eq, Hash, Show)
+struct Friend<M> { name: str, link: kvasir.actor.Id, way: kvasir.remote.Far<Bulletin, kvasir.remote.Nothing, M>, talk: Talk }
+impl std.Hash for Bulletin { fn hash(b: Self) -> u64 { b.encode().hash() } }
+impl kvasir.remote.Wire for Bulletin {
+    fn write(b: Self, mut out: std.bytes.Bytes) { out.push_bytes(b.encode().view_of()) }
+    fn read(b: [u8]) -> Option<Self> { (try Bulletin.decode(b, proto.Options.standard())).ok() }
+}
+/// How often it looks whether the others know everything, as long as they do not.
+const PULSE: std.time.Duration = std.time.Duration { ns: 1_000_000_000 }
+/// The longest message together with the name of its topic.
+const LONGEST_NEWS: u64 = 99_000
+
+fn board_new<M>(me: str) -> Board<M> { Board<M> { me: me.clone(), topics: table_new(), who: table_new() } }
+fn Board.renewed<M: std.Storable>(move b: Board<M>) -> Board<M> { Board<M> { armed: false, ..b } }
+
+fn Board.handle<A: std.Portable + std.Storable, M: std.Portable + std.Storable + Settles + kvasir.remote.Carries + kvasir.actor.Protocol<M>, F: std.Portable + std.Storable>(
+    mut b: Board<M>, move e: kvasir.actor.Event<M, F>, c: kvasir.actor.Context<A, M, F>,
+) -> Result<kvasir.actor.Next, Trouble> needs { kvasir.remote.Cable, std.sys.Clock } {
+    b.busy += 1
+    match move e {
+        // Somebody who was started again watches nobody any more.
+        .Started => for id in b.who.all.keys_view() { c.watch(id) }
+        .WatchedEnded { id } => b.forget(id)
+        .Timer { .. } => { b.armed = false; b.beat(c) }
+        .Message(m) => if Settles.unsettle(move m) is .Some(s) {
+            match move Box.into_inner(move s.what) {
+                .Publish { to, body } => { b.hand_out(to, body.view_of(), c); b.send(to, move body, c) }
+                .Bulletin { from, bytes } => {
+                    let got: Option<Bulletin> = kvasir.remote.Wire.read(bytes.view_of())
+                    let .Some(x) = got else { return .Ok(.Continue) }
+                    if x.to.len() > 0 { b.hand_out(x.to, x.body.view_of(), c) }
+                    if x.roll is .Some(r) { b.hear(from, r, c) }
+                }
+                .Subscribe { to, who } => b.add(to, who, c)
+                .Unsubscribe { to, who } => b.remove(to, who, c)
+                .Reach { peers, reply, .. } => {
+                    if b.gate is .Some(old) { let _ = c.answer(old.clone(), Say<M> { what: Box.new(What<M>.Never) }) }
+                    b.gate = .Some(move reply)
+                    b.meet(peers)
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    // Many changes go together, and then every one of them is a small part of a message.
+    if b.busy >= 64 || !c.has_more() { b.busy = 0; for i in 0..b.friends.len() { b.tell(i, false, false, c) } }
+    if !b.armed && !b.is_settled() {
+        if c.set_timer(TICK, PULSE) is .Err(.TooMany) { return .Err(.TooManyTimers) }
+        b.armed = true
+    }
+    .Ok(.Continue)
+}
+fn Board.is_settled<M>(b: Board<M>) -> bool { for f in b.friends { if !f.talk.is_settled() { return false } }; b.missed.len() == 0 }
+
+/// Gives a message to everybody in this program.
+fn Board.hand_out<A: std.Portable + std.Storable, M: std.Portable + std.Storable + kvasir.remote.Carries + kvasir.actor.Protocol<M>, F: std.Portable + std.Storable>(mut b: Board<M>, to: str, body: [u8], c: kvasir.actor.Context<A, M, F>) {
+    let .Some(crowd) = b.topics.all.get_view(to) else { return }
+    let (kind, _) = parts_of(to)
+    let full: u64 = 0
+    let odd = false
+    for who in crowd {
+        let m: Option<M> = kvasir.remote.Carries.read(kind, body, .None)
+        match move m { .Some(x) => if c.tell(who, move x) is .Err(.Full { .. }) { full += 1 }, .None => { odd = true; break } }
+    }
+    if full > 0 { b.miss(to, .Full, full) }
+    if odd { b.miss(to, .NotUnderstood, 1) }
+}
+/// Sends it to every program that wants to hear it.
+fn Board.send<A: std.Portable + std.Storable, M: std.Portable + std.Storable + kvasir.remote.Carries, F: std.Portable + std.Storable>(mut b: Board<M>, to: str, move body: Vec<u8>, c: kvasir.actor.Context<A, M, F>) {
+    let bytes: Vec<u8> = []
+    let lost: u64 = 0
+    for f in b.friends {
+        if !f.talk.hears.all.contains(to) { continue }
+        if bytes.len() == 0 { bytes = Bulletin { to: to.clone(), body: body.clone() }.encode() }
+        if f.way.tell_bytes(c, bytes.clone()).is_err() { lost += 1 }
+    }
+    if lost > 0 { b.miss(to, .NotSent, lost) }
+}
+fn Board.miss<M>(mut b: Board<M>, to: str, why: kvasir.remote.Why, n: u64) {
+    for i in 0..b.missed.len() { if b.missed[i].0 == to && b.missed[i].1 == why { b.missed[i].2 += n; return } }
+    b.missed.push((to.clone(), why, n))
+}
+
+fn Board.add<A: std.Portable + std.Storable, M: std.Portable + std.Storable, F: std.Portable + std.Storable>(mut b: Board<M>, to: str, who: kvasir.actor.Ref<M>, c: kvasir.actor.Context<A, M, F>) {
+    let id = who.id()
+    if b.who.all.get_view(id) is .Some(all) { for x in all { if x.0 == to { return } } } else { c.watch(id); b.who.all.insert(id, []) }
+    if !b.topics.all.contains(to) { b.topics.all.insert(to.clone(), []); b.change(to, true) }
+    let at: u64 = 0
+    let _ = b.topics.all.modify(to, { mut crowd => { at = crowd.len(); crowd.push(who) } })
+    let _ = b.who.all.modify(id, { mut all => all.push((to.clone(), at)) })
+}
+fn Board.remove<A: std.Portable + std.Storable, M: std.Portable + std.Storable, F: std.Portable + std.Storable>(mut b: Board<M>, to: str, id: kvasir.actor.Id, c: kvasir.actor.Context<A, M, F>) {
+    let at: Option<u64> = .None
+    let left: u64 = 0
+    let _ = b.who.all.modify(id, { mut all => { for x in all { if x.0 == to { at = .Some(x.1) } }; all.retain { x => x.0 != to }; left = all.len() } })
+    let .Some(n) = at else { return }
+    b.drop(to, n)
+    if left == 0 { let _ = b.who.all.remove(id); c.unwatch(id) }
+}
+/// It has ended.
+fn Board.forget<M>(mut b: Board<M>, id: kvasir.actor.Id) { if b.who.all.remove(id) is .Some(all) { for (to, at) in all { b.drop(to, at) } } }
+/// Takes one out of the list. The last one gets its place.
+fn Board.drop<M>(mut b: Board<M>, to: str, at: u64) {
+    let left: u64 = 0
+    let moved: Option<kvasir.actor.Id> = .None
+    let _ = b.topics.all.modify(to, { mut crowd => {
+        left = crowd.len() - 1
+        if at < left { let last = crowd[left].clone(); moved = .Some(last.id()); crowd[at] = last }
+        let _ = try crowd.pop()
+    } })
+    if left == 0 { let _ = b.topics.all.remove(to); b.change(to, false) }
+    if moved is .Some(id) { let _ = b.who.all.modify(id, { mut all => { for i in 0..all.len() { if all[i].0 == to { all[i].1 = at } } } }) }
+}
+fn Board.change<M>(mut b: Board<M>, to: str, begins: bool) { for i in 0..b.friends.len() { b.friends[i].talk.change(to, begins) } }
+
+/// The programs that can be reached now. Whoever cannot be reached begins anew when it is back.
+fn Board.meet<M>(mut b: Board<M>, peers: Vec<(str, kvasir.remote.Peer<M>)>) needs { kvasir.remote.Cable } {
+    let kept: Vec<Friend<M>> = []
+    for f in std.mem.take(mut b.friends) { for p in peers { if p.0 == f.name && p.1.id() == f.link { kept.push(f.clone()) } } }
+    b.friends = move kept
+    for p in peers {
+        let is_known = false
+        for f in b.friends { if f.name == p.0 { is_known = true } }
+        if !is_known { let talk = talk_new(b.book(), b.topics.all.keys_view()); b.friends.push(Friend<M> { name: p.0.clone(), link: p.1.id(), way: p.1.far(board_of(b.me)), talk: move talk }) }
+    }
+}
+/// A number that no other book has.
+fn Board.book<M>(mut b: Board<M>) -> u64 needs { kvasir.remote.Cable } { b.books += 1; mixed(kvasir.remote.Cable.number() ^ b.books) | 1 }
+
+fn Board.hear<A: std.Portable + std.Storable, M: std.Portable + std.Storable + kvasir.remote.Carries, F: std.Portable + std.Storable>(mut b: Board<M>, from: str, r: Roll, c: kvasir.actor.Context<A, M, F>) needs { kvasir.remote.Cable } {
+    for i in 0..b.friends.len() { if b.friends[i].name == from { if b.friends[i].talk.hear(r) { let book = b.book(); b.friends[i].talk.restart(book, b.topics.all.keys_view()) } } }
+}
+/// Sends everything that is new, or one page in any case. What does not go out now waits for the next beat.
+fn Board.tell<A: std.Portable + std.Storable, M: std.Portable + std.Storable + kvasir.remote.Carries, F: std.Portable + std.Storable>(mut b: Board<M>, i: u64, must: bool, nags: bool, c: kvasir.actor.Context<A, M, F>) {
+    let now = must
+    while now || b.friends[i].talk.has_news() {
+        now = false
+        let r = b.friends[i].talk.write(nags)
+        if b.friends[i].way.tell_bytes(c, Bulletin { roll: .Some(r.clone()) }.encode()).is_err() { return }
+        b.friends[i].talk.sent(r)
+    }
+}
+fn Board.beat<A: std.Portable + std.Storable, M: std.Portable + std.Storable + kvasir.remote.Carries, F: std.Portable + std.Storable>(mut b: Board<M>, c: kvasir.actor.Context<A, M, F>) needs { kvasir.remote.Cable } {
+    for i in 0..b.friends.len() {
+        let (must, nags, again) = b.friends[i].talk.beat()
+        if again { let book = b.book(); b.friends[i].talk.restart(book, b.topics.all.keys_view()) }
+        b.tell(i, must, nags, c)
+    }
+    for (to, why, count) in std.mem.take(mut b.missed) { let (kind, name) = parts_of(to); b.news.push(.Missed { kind, name, count, why }) }
+}

@@ -23,7 +23,7 @@ LOG = r"E'\x01log'"
 
 class Roll(Town):
     def __init__(self, old, new, where, seed):
-        super().__init__(old, where, SECONDS, seed)
+        super().__init__(old, where, SECONDS, seed, more=0)
         self.old, self.new, self.hold, self.waits = old, new, True, []
         self.logs, self.log = False, {}
 
@@ -58,8 +58,11 @@ class Roll(Town):
 
     def risen(self): return any(f"Level {{ 0: {KNOWS + 1} }}" in l for _, _, _, l in self.said)
 
-    def one_by_one(self, program):
-        for n in self.rng.sample(self.nodes, len(self.nodes)): self.replace(n, program)
+    def one_by_one(self, program, ticks=False):
+        """With `ticks`, two programs of today must hear each other while the other two do not know topics."""
+        for i, n in enumerate(done := self.rng.sample(self.nodes, len(self.nodes)), 1):
+            self.replace(n, program)
+            if ticks and i == 2: self.quiet(2, done[:2])
 
     def too_late(self, n):
         """The release comes back after the level has risen. It must do nothing, and if it had a
@@ -81,11 +84,9 @@ class Roll(Town):
         self.ready(n, since)
         self.note("refused")
 
-    def disturb(self):
-        # Once is enough. The shops pay a little longer.
-        if self.seconds == 0: return time.sleep(0.5)
+    def course(self):
         self.too_early()
-        self.one_by_one(self.new)
+        self.one_by_one(self.new, ticks=True)
         self.one_by_one(self.old)
         if self.risen(): raise Failed("the level has risen although it was held")
         self.hold = False
@@ -101,7 +102,7 @@ class Roll(Town):
         self.logs = True
         self.keep()
         self.one_by_one(self.new)
-        self.program, self.seconds = self.new, 0
+        self.program = self.new
 
     def too_early(self):
         """Somebody wants the log while the release still runs. That must fail, and harm nobody."""

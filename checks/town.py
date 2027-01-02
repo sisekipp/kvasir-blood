@@ -2,7 +2,8 @@
 """A cluster of four real programs with one PostgreSQL. Shops pay into accounts, and everybody lives on some
 node. Meanwhile nodes are killed, stopped for longer than their lease, sent away in an orderly way, cut off,
 and lose their folders. In the end, every account must have got each payment of its shop once, and the view over
-the events of all of them must have the same sum.
+the events of all of them must have the same sum. A ticker in each program hears of every payment: all of them hear the
+same while it is quiet, and later none hears anything twice or out of order.
 
     KVASIR_POSTGRES=... checks/town.py [SECONDS] [SEED]
 
@@ -44,18 +45,19 @@ class Node:
 
 
 class Town:
-    def __init__(self, program, where, seconds, seed):
+    def __init__(self, program, where, seconds, seed, more=30):
         self.program, self.where, self.seconds, self.rng = program, where, seconds, random.Random(seed)
         self.base = free_block()
         self.proxies = [cut.Proxy(self.base + 10 + i, self.base + i) for i in range(1, 5)]
         self.nodes = [Node(self, n) for n in NODES]
         self.said, self.lock, self.did = [], threading.Lock(), {}
-        self.pay = int(seconds / 0.25)
+        # The shops must still pay when it is quiet for the second time.
+        self.pay = int((seconds + more) / 0.25)
         self.logs, self.turnover = True, None
 
     def env(self, notes):
         return {**os.environ, "MARKET_STORE": os.environ["KVASIR_POSTGRES"], "MARKET_NOTES": notes, "MARKET_PORT": str(self.base), "MARKET_LISTEN": str(self.base + 10),
-                "MARKET_SHOPS": str(SHOPS), "MARKET_PAYMENTS": str(self.pay), "MARKET_PAUSE": "200", "MARKET_LEASE": str(int(LEASE * 1000)), "MARKET_LOG": str(int(self.logs))}
+                "MARKET_SHOPS": str(SHOPS), "MARKET_PAYMENTS": str(self.pay), "MARKET_PAUSE": "200", "MARKET_LEASE": str(int(LEASE * 1000)), "MARKET_LOG": str(int(self.logs)), "MARKET_TICKER": "1"}
 
     def hear(self, name, start, line):
         with self.lock: self.said.append((time.time(), name, start, line))
@@ -69,6 +71,39 @@ class Town:
             if (t := self.heard(since, who, start, what)) is not None: return t - since
             time.sleep(0.05)
         raise Failed(f"{who} has not said {what} within {most} s")
+
+    def ticks(self):
+        """What each start of each program has heard from the topic: when, which account, its cents, and from whom."""
+        out = {}
+        with self.lock: said = list(self.said)
+        for t, n, s, l in said:
+            if m := re.search(r"tick, account (\d+) has (\d+) cents on (\w+)", l): out.setdefault((n, s), []).append((t, int(m[1]), int(m[2]), m[3]))
+        return out
+
+    def quiet(self, calm, nodes):
+        """Nothing breaks for a moment, and these programs have to hear everything that they publish."""
+        time.sleep(calm)
+        begin = time.time(); time.sleep(3); end = time.time(); time.sleep(1)
+        ticks = self.ticks()
+        names = {n.name for n in nodes}
+        due = {x[1:] for all in ticks.values() for x in all if begin <= x[0] < end and x[3] in names}
+        if len({x[2] for x in due}) < 2: raise Failed(f"only {len(due)} payments in the topic within 3 s, from {names}")
+        for n in nodes:
+            lacks = due - {x[1:] for x in ticks.get((n.name, n.starts), [])}
+            if lacks: raise Failed(f"{n.name} has not heard {sorted(lacks)[:5]}, which are {len(lacks)} of {len(due)} payments")
+        self.heard_all = getattr(self, "heard_all", 0) + len(due)
+
+    def judge_ticks(self):
+        """Nothing twice, and what comes from one program in its order."""
+        ticks = self.ticks()
+        for who, all in ticks.items():
+            last, seen = {}, set()
+            for t, account, cents, source in all:
+                if (account, cents) in seen: raise Failed(f"{who} has heard twice that account {account} has {cents} cents")
+                seen.add((account, cents))
+                if cents <= last.get((account, source), 0): raise Failed(f"{who} hears from {source} that account {account} has {cents} cents after {last[account, source]}")
+                last[account, source] = cents
+        return sum(map(len, ticks.values()))
 
     def look(self, most):
         """What the accounts have, and the view in `turnover`. None if they do not all answer in time."""
@@ -125,6 +160,14 @@ class Town:
         for x in self.nodes:
             if not x.runs(): raise Failed(f"{x.name} has ended with {x.p.returncode}")
 
+    def course(self):
+        self.quiet(2, self.nodes)
+        for half in range(2):
+            end = time.time() + self.seconds / 2
+            while time.time() < end: self.disturb()
+            # Everybody is back, and nobody had to subscribe again.
+            if half == 0: self.quiet(LEASE * 2, self.nodes)
+
     def play(self):
         self.over, self.left = [], []
         try:
@@ -133,8 +176,7 @@ class Town:
             while any(self.heard(0, n.name, 1, "Joined") is None for n in self.nodes):
                 if time.time() > begin + 30: raise Failed("the cluster does not begin")
                 time.sleep(0.05)
-            end = time.time() + self.seconds
-            while time.time() < end: self.disturb()
+            self.course()
             # Now everything has to arrive.
             has, end = None, time.time() + 60 + self.seconds
             while time.time() < end:
@@ -148,6 +190,7 @@ class Town:
             has = self.look(30)
             if has is None: raise Failed("the accounts do not answer any more")
             if not self.whole(has): raise Failed(f"it goes on changing: {has}, and {self.turnover} in the view")
+            ticks = self.judge_ticks()
             for n in self.nodes: n.p.send_signal(signal.SIGTERM)
             for n in self.nodes:
                 try:
@@ -158,7 +201,7 @@ class Town:
                 if n.runs(): n.kill()
         did = ", ".join(f"{k} {v}" for k, v in sorted(self.did.items()))
         middle = lambda x: f"{sorted(x)[len(x) // 2]:.1f} s, at most {max(x):.1f} s" if x else "never"
-        return f"ok   town: {did}. {SHOPS * self.pay} payments, each has arrived once{', also in the view' if self.logs else ''}. Others noticed a dead node after {middle(self.over)}, with a lease of {LEASE:.0f} s. Leaving took {middle(self.left)}"
+        return f"ok   town: {did}. {SHOPS * self.pay} payments, each has arrived once{', also in the view' if self.logs else ''}. The tickers heard {ticks} messages, none twice or out of order, and while it was quiet all {self.heard_all} payments. Others noticed a dead node after {middle(self.over)}, with a lease of {LEASE:.0f} s. Leaving took {middle(self.left)}"
 
 
 class Failed(Exception): pass

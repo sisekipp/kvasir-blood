@@ -197,10 +197,10 @@ fn Hall.wish<M>(h: Hall<M>, name: str, at: str) -> Want {
 @derive(Eq, Hash, Show)
 struct Gate<M> {
     me: str, key: kvasir.remote.Key, lanes: kvasir.remote.LaneCount, patience: u64, way: Way<M>,
-    hall: kvasir.actor.Ref<Say<M>>, places: Vec<kvasir.actor.Ref<Say<M>>>,
+    hall: kvasir.actor.Ref<Say<M>>, board: kvasir.actor.Ref<Say<M>>, places: Vec<kvasir.actor.Ref<Say<M>>>,
     porch: Option<kvasir.remote.Porch<M>> = .None,
     links: Vec<Tie<M>> = [], wants: Vec<Want> = [], over: bool = false,
-    asked: Option<kvasir.actor.AskId> = .None, number: u64 = 0, again: u64 = 0, is_deaf: bool = false,
+    asked: Option<kvasir.actor.AskId> = .None, told: Option<kvasir.actor.AskId> = .None, number: u64 = 0, again: u64 = 0, is_deaf: bool = false,
     /// Who has called without being expected.
     callers: Vec<str> = [],
     news: Vec<News> = [], armed: bool = false,
@@ -227,7 +227,7 @@ const GUESTS: u64 = 8
 const STAY: u64 = 20_000 * MS
 const RETRY: u64 = 1000 * MS
 
-fn Gate.renewed<M>(move g: Gate<M>) -> Gate<M> { Gate<M> { links: [], asked: .None, again: 0, armed: false, porch: .None, ..g } }
+fn Gate.renewed<M>(move g: Gate<M>) -> Gate<M> { Gate<M> { links: [], asked: .None, told: .None, again: 0, armed: false, porch: .None, ..g } }
 
 fn Gate.handle<A: std.Portable + std.Storable, M: std.Portable + std.Storable + Settles + kvasir.remote.Carries + kvasir.actor.Protocol<M>, F: std.Portable + std.Storable>(
     mut g: Gate<M>, move e: kvasir.actor.Event<M, F>, c: kvasir.actor.Context<A, M, F>, part: (move Part<M>) -> A,
@@ -251,11 +251,12 @@ fn Gate.handle<A: std.Portable + std.Storable, M: std.Portable + std.Storable + 
                     if !ok { g.news.push(.CannotReach(from.clone())) }
                     g.links[i].can_reach = .Some(ok)
                     g.asked = .None
+                    g.told = .None
                 } }
             }
         }
         // The link has failed too often. There will be another one.
-        .ChildEnded { child, .. } => { let n = g.links.len(); g.links.retain { t => t.peer.id() != child }; if g.links.len() != n { g.again = now + RETRY; g.asked = .None } }
+        .ChildEnded { child, .. } => { let n = g.links.len(); g.links.retain { t => t.peer.id() != child }; if g.links.len() != n { g.again = now + RETRY; g.asked = .None; g.told = .None } }
         .Timer { key } => if key == TICK { g.armed = false; if g.over { g.end(c) } }
         _ => {}
     }
@@ -270,18 +271,23 @@ fn Gate.handle<A: std.Portable + std.Storable, M: std.Portable + std.Storable + 
     for n in names { if !g.callers.contains(n) && g.callers.len() < 2 * GUESTS { g.callers.push(n.clone()) } }
     if now >= g.again && !g.over { g.tie(now, c, part) }
     if g.porch is .Some(p) { let q = p.clone(); q.goes_on(c); g.porch = .Some(move q) }
-    if g.asked is .None {
+    if g.asked is .None || g.told is .None {
         let peers: Vec<(str, kvasir.remote.Peer<M>)> = []
         // Whatever is for the others waits, and maybe goes to somebody else.
         for t in g.links { if t.can_reach == .Some(true) { peers.push((t.want.name.clone(), t.peer.clone())) } }
         let (number, gone) = (g.number, g.over && g.links.len() == 0)
-        g.asked = c.ask(g.hall, FOREVER, { move r: kvasir.actor.Reply<Say<M>> => Say<M> { what: Box.new(What<M>.Reach { number, gone, peers: peers.clone(), reply: move r }) } }).ok()
+        if g.asked is .None { g.asked = g.reach(g.hall, number, gone, peers, c) }
+        if g.told is .None { g.told = g.reach(g.board, number, gone, peers, c) }
     }
     if !g.armed {
         g.armed = true
         if c.set_timer(TICK, std.time.Duration { ns: RETRY.to_i64() }) is .Err(.TooMany) { return .Err(.TooManyTimers) }
     }
     .Ok(.Continue)
+}
+/// Tells who can be reached. The answer comes when that has changed, or when there is something else to do.
+fn Gate.reach<A: std.Portable + std.Storable, M: std.Portable + std.Storable + Settles, F: std.Portable + std.Storable>(_g: Gate<M>, to: kvasir.actor.Ref<Say<M>>, number: u64, gone: bool, peers: Vec<(str, kvasir.remote.Peer<M>)>, c: kvasir.actor.Context<A, M, F>) -> Option<kvasir.actor.AskId> needs { std.sys.Clock } {
+    c.ask(to, FOREVER, { move r: kvasir.actor.Reply<Say<M>> => Say<M> { what: Box.new(What<M>.Reach { number, gone, peers: peers.clone(), reply: move r }) } }).ok()
 }
 /// Closes all links. What they could not deliver comes back.
 fn Gate.end<A: std.Portable + std.Storable, M: std.Portable + std.Storable + Settles + kvasir.remote.Carries, F: std.Portable + std.Storable>(g: Gate<M>, c: kvasir.actor.Context<A, M, F>) { for t in g.links { let _ = t.peer.close(c) } }
@@ -307,12 +313,12 @@ fn Gate.tie<A: std.Portable + std.Storable, M: std.Portable + std.Storable + Set
     for t in g.links { if t.until != 0 { guests += 1 } }
     for n in std.mem.take(mut g.callers) { if g.knows(n) || n == g.me { continue }; if guests >= GUESTS { g.callers.push(n.clone()) } else if g.open(Want { name: n.clone(), at: "", calls: false }, now + STAY, c, part) { changed = true; guests += 1 } }
     // The question that waits has the old links.
-    if changed { g.asked = .None }
+    if changed { g.asked = .None; g.told = .None }
 }
 fn Gate.knows<M>(g: Gate<M>, name: str) -> bool { for t in g.links { if t.want.name == name { return true } }; false }
 fn Gate.open<A: std.Portable + std.Storable, M: std.Portable + std.Storable + Settles + kvasir.remote.Carries + kvasir.actor.Protocol<M>, F: std.Portable + std.Storable>(mut g: Gate<M>, w: Want, until: u64, c: kvasir.actor.Context<A, M, F>, part: (move Part<M>) -> A) -> bool {
     let setup = kvasir.remote.Setup { me: g.me.clone(), peer: w.name.clone(), key: g.key.clone(), lanes: g.lanes, patience: duration(g.patience), silence: duration(std.num.min(5000 * MS, g.patience / 2)), pulse: duration(std.num.min(1000 * MS, g.patience / 8)) }
-    let offers: Vec<kvasir.remote.Offer<M>> = [kvasir.remote.offer(hall_of(w.name), g.hall)]
+    let offers: Vec<kvasir.remote.Offer<M>> = [kvasir.remote.offer(hall_of(w.name), g.hall), kvasir.remote.offer(board_of(w.name), g.board)]
     for i in 0..g.places.len() { offers.push(kvasir.remote.offer(place_of(i), g.places[i])) }
     let (gate, name): (kvasir.actor.Ref<Say<M>>, str) = (c.self_ref(), w.name.clone())
     let got: Result<kvasir.remote.Peer<M>, kvasir.actor.SpawnRefused<A>> = match g.way {
@@ -335,8 +341,8 @@ fn Cord.handle<A: std.Portable + std.Storable, M: std.Portable + std.Storable + 
     while l.link.next() is .Some(n) {
         if n is .Back(b) {
             let p: Option<Parcel> = b.read()
-            // Letters may get lost.
-            if b.name.len() > 1 && b.name.byte(1) != 104 { if p is .Some(x) { l.news.push(.Back(back(x.to, b.why, x.body.clone()))); for y in x.more { l.news.push(.Back(back(y.to, b.why, y.body.clone()))) } } }
+            // Letters and bulletins may get lost.
+            if b.name.len() > 1 && b.name.byte(1) != 104 && b.name.byte(1) != 98 { if p is .Some(x) { l.news.push(.Back(back(x.to, b.why, x.body.clone()))); for y in x.more { l.news.push(.Back(back(y.to, b.why, y.body.clone()))) } } }
         } else { l.left.push(n.clone()) }
     }
     if l.left.len() > 0 {

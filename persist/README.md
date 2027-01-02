@@ -212,7 +212,7 @@ they own the same actor, not even one that was frozen for a minute and has not h
 and each group has a **term**, a number that grows whenever somebody else takes over. Both are in its `Title`, the last argument:
 
 ```rust
-        "account" => .Some(.Account(Account { saved: kvasir.persist.Saved.new(STORE, name, crew.journal.narrow(), Book { seen: kvasir.delivery.Inbox.new() }, kvasir.persist.Saving {}, .Some(who.title.clone())), desk: kvasir.delivery.Desk.new() }))
+        "account" => .Some(.Account(Account { saved: kvasir.persist.Saved.new(STORE, name, crew.journal.narrow(), Book { seen: kvasir.delivery.Inbox.new() }, kvasir.persist.Saving {}, .Some(who.title.clone())), desk: kvasir.delivery.Desk.new(), ticks: if crew.plan.ticks { .Some(ticks_of(who.town)) } else { .None }, number: (try std.num.parse_u64(who.name)).ok() ?? 0, node: crew.name.clone() }))
 ```
 
 - The journal claims the group before it reads. From then on the database refuses everything from an older term, whatever clocks say.
