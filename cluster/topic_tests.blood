@@ -106,3 +106,124 @@ test "topic: the board fails, and nobody has to subscribe again" {
     assert x.topics.all.len() == 0
     r.close()
 }
+
+test "topic: who does not read misses something, and nobody else" {
+    let r = kvasir.actor.Rehearsal.open<Labs, Ua, Um, Uf>(Labs {}, kvasir.actor.Config { max_actors: 64, mailbox: 8 })
+    let _ = add_alone(r, 1)
+    r.advance(secs(2))
+    let .Some(t) = town_of(r, "n1") else { assert false; return }
+    let a = listens(r, "a", t, ["bread"])
+    let _ = listens(r, "b", t, ["bread"])
+    r.settle()
+    for i in 0..20 { assert say_price(r, t, "bread", i); all_but(r, a.id(), 5) }
+    // One news for all of them.
+    r.advance(secs(2))
+    r.settle()
+    let all = heard_all(r)
+    assert all[0] == [0, 1, 2, 3, 4, 5, 6, 7] && all[1].len() == 20
+    let missed: Vec<News> = []
+    for n in news_of(r, "n1") { if n is .Missed { .. } { missed.push(n.clone()) } }
+    assert missed == [News.Missed { kind: "price", name: "bread", count: 12, why: .Full }]
+    // More than the board can take comes back.
+    let n: u64 = 0
+    while say_price(r, t, "bread", 50) { n += 1; if n > 100 { assert false; return } }
+    assert n == 8
+    r.settle()
+    let to: Topic<Deal, Um> = t.topic("price", "long${"x".repeat(100_000)}")
+    assert to.publish(r.me(), Deal.Pay { n: 1 }) is .Err(.TooLong { .. })
+    r.close()
+}
+
+/// One board with two subscribers, in every order. Something can happen to the first one and to the board.
+@derive(Copy, Eq) enum Mishap { None, Fails, Ends, Leaves }
+@derive(Copy) struct Square { first: Mishap = Mishap.None, trips: bool = false, says: u64 = 3 }
+impl kvasir.testkit.Scene<Labs, Ua, Um, Uf> for Square {
+    fn app(_s: Self) -> Labs { Labs {} }
+    fn config(_s: Self) -> kvasir.actor.Config { .{ max_actors: 4, mailbox: 12, calm: std.time.seconds(1_000_000) } }
+    fn begin(s: Self, r: kvasir.actor.Rehearsal<Labs, Ua, Um, Uf>) {
+        let b: kvasir.actor.Ref<Um> = r.start(Ua.Part { node: "n1", part: Part<Um> { one: .Board(Box.new(board_new("n1"))) }, news: [] })
+        let t = Town<Um> { hall: b.narrow(), board: b.narrow(), places: kvasir.actor.Refs.of([b.narrow()]) }
+        let x = listens(r, "a", t, ["bread"])
+        let _ = listens(r, "b", t, ["bread"])
+        for i in 0..s.says { let _ = say_price(r, t, "bread", i) }
+        match s.first { .Fails => { let _ = r.me().tell(x, Um.Heard(.Fail)) }, .Ends => { let _ = r.me().tell(x, Um.Heard(.End)) }, .Leaves => { let _ = r.me().tell(x, Um.Go) }, .None => {} }
+        if s.trips { let _ = r.me().tell(b, Um.Trip) }
+        let _ = say_price(r, t, "bread", s.says)
+    }
+    fn time_passes(_s: Self, now: kvasir.actor.Picture<Ua, Um, Uf>) -> bool { !now.busy() }
+    fn check(s: Self, now: kvasir.actor.Picture<Ua, Um, Uf>, mut broken: Vec<str>) {
+        let ears: u64 = 0
+        for p in now.states() { if p is .Ear(x) {
+            ears += 1
+            // Whoever has come hears everything from there on.
+            for i in 1..x.got.len() { if x.got[i] != x.got[i - 1] + 1 { broken.push("${x.node} has ${x.got}") } }
+            if x.node == "b" && now.settled() && x.got.len() > 0 && x.got[x.got.len() - 1] != s.says { broken.push("${x.node} has only ${x.got}") }
+        } }
+        if !now.settled() { return }
+        for p in now.states() { if p is .Part { part, .. } { if part.one is .Board(b) {
+            let n = if b.view().topics.all.get_view("price/bread") is .Some(x) { x.all.len() } else { 0 }
+            if n != (if s.first == .Leaves { 1 } else { ears }) || b.view().who.all.len() != n { broken.push("$n subscribers, and $ears are there") }
+        } } }
+    }
+}
+test "topic: one board in every order" {
+    for first in [Mishap.None, .Fails, .Ends, .Leaves] { for trips in [false, true] {
+        let f = kvasir.testkit.every_order<Square, Labs, Ua, Um, Uf>(Square { first, trips }, .{})
+        f.assert_proved()
+        assert f.situations() > 20
+    } }
+}
+
+/// A random course of five programs that hear each other. Everything that is published is `place * 1_000_000 + n`.
+fn topic_course(seed: u64, fails: u64) -> Option<str> {
+    let w = course(fails)
+    let bad = play_topics(mut w, seed, fails)
+    course_close(move w)
+    bad
+}
+fn play_topics(mut w: Course, seed: u64, fails: u64) -> Option<str> {
+    let g = std.rand.Rng { state: std.rand.splitmix_mix(seed) }
+    let counts: Vec<u64> = [0, 0, 0, 0, 0]
+    // For each ear the program that it lives in, and its run.
+    let ears: Vec<(str, u64, u64)> = []
+    for i in 0..3 { w.begin(i) }
+    if w.pass(5000) is .Some(x) { return .Some(x) }
+    for round in 0..30 {
+        let i = g.below(5)
+        let calms = round == 29
+        match if calms { 9 } else { g.below(12) } {
+            0 => { w.kill(i); w.kills += 1 }
+            1 | 2 | 3 => w.begin(i)
+            4 => if w.spots[i].on is .Some(node) { if !w.spots[i].goes { w.spots[i].goes = true; go(w.r, node) } }
+            5 | 6 => { let names: Vec<str> = [w.spots[i].name.clone()]; let k = g.below(5); if k != i { names.push(w.spots[k].name.clone()) }; let _ = w.r.me().tell(w.hub, kvasir.remote.apart<Um>(names)).is_ok() }
+            7 | 8 => { let _ = w.r.me().tell(w.hub, kvasir.remote.apart<Um>([])).is_ok() }
+            _ => {}
+        }
+        if calms {
+            let _ = w.r.me().tell(w.hub, kvasir.remote.apart<Um>([])).is_ok()
+            for _ in 0..45 { if w.pass(2000) is .Some(x) { return .Some(x) } }
+            for k in 0..5 { w.spots[k].goes = false; w.begin(k) }
+            for _ in 0..30 { if w.pass(2000) is .Some(x) { return .Some(x) } }
+        }
+        for k in 0..5 { if w.spots[k].on is .Some(_) { if town_of(w.r, w.spots[k].name) is .Some(t) {
+            if g.below(3) == 0 { let _ = listens(w.r, "$round-$k", t, [if g.below(3) == 0 { "milk" } else { "bread" }]); ears.push(("$round-$k", k, w.spots[k].run)) }
+            for _ in 0..g.below(4) { if say_price(w.r, t, if k == 4 { "milk" } else { "bread" }, k * 1_000_000 + counts[k]) { counts[k] += 1 } }
+        } } }
+        if w.pass((if g.below(3) == 0 { g.below(9000) } else { g.below(300) }).to_i64()) is .Some(x) { return .Some(x) }
+    }
+    // Everything is well, and everybody hears everything from now on.
+    if fails == 0 && !all_settled(w.r) { if w.pass(90_000) is .Some(x) { return .Some(x) }; if !all_settled(w.r) { return .Some("the boards do not come to rest") } }
+    let from = counts.clone()
+    for n in 0..3 { for k in 0..5 { if town_of(w.r, w.spots[k].name) is .Some(t) { if say_price(w.r, t, "bread", k * 1_000_000 + counts[k]) { counts[k] += 1 } } } }
+    if w.pass(3000) is .Some(x) { return .Some(x) }
+    for s in w.r.picture().states() { if s is .Ear(x) {
+        let last: Vec<Option<u64>> = [.None, .None, .None, .None, .None]
+        for v in x.got { let k = v / 1_000_000; if last[k] is .Some(o) { if v <= o { return .Some("${x.node} has ${x.got}") } }; last[k] = .Some(v) }
+        let lives = false
+        for (name, k, run) in ears { if name == x.node && w.spots[k].run == run && w.spots[k].on is .Some(_) { lives = true } }
+        if fails == 0 && lives && x.names == ["bread"] { for k in 0..5 { for n in from[k]..counts[k] { if !x.got.contains(k * 1_000_000 + n) { return .Some("${x.node} does not have $n of $k, but ${x.got}") } } } }
+    } }
+    .None
+}
+test "topic: one random course" (seed: u64) { if topic_course(seed, if seed % 4 == 3 { 300 } else { 0 }) is .Some(x) { std.test.fail_msg("seed $seed: $x") } }
+@timeout(ms: 110000) test "topic: random courses" { for seed in 0..12 { if topic_course(seed, 0) is .Some(x) { std.test.fail_msg("seed $seed: $x") } } }
