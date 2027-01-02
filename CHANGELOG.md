@@ -5,6 +5,7 @@ version of Blood that is named here.
 
 ## Not released yet
 
+- New: [topics](cluster/README.md#topics). Actors publish messages there, and everybody in the cluster who has subscribed gets them, without knowing each other. The news `Missed` is new, and so is `Role.Board`
 - New: several programs that share a PostgreSQL database can keep [one log together](persist/README.md#a-log-of-several-programs), so a [view in a cluster](cluster/README.md#views-over-everybody)
   follows the events of all of them. If its program is killed, it goes on in another one
 - `View.new` and `Reader.named` take a title. They need it in a shared store, as every actor that stores

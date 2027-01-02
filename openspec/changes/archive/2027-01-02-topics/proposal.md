@@ -4,7 +4,7 @@
 
 An actor can tell another one something if it knows the name. But often the one who speaks does not know who listens: a price has changed, a shop has closed, a setting is new. Whoever wants to hear that may live in any program of the cluster, and may come and go. Today the application has to keep such a list by itself, and to keep it right when programs crash.
 
-A [log with readers](../../../persist/README.md#a-log-of-several-programs) does this for events that are stored. Most news are not worth a database.
+A [log with readers](../../../../persist/README.md#a-log-of-several-programs) does this for events that are stored. Most news are not worth a database.
 
 ## What Changes
 
@@ -17,7 +17,7 @@ A [log with readers](../../../persist/README.md#a-log-of-several-programs) does 
 
 **Out of scope**
 
-- **Keeping messages.** Whoever was not there has missed it, and a crash can swallow something. For everything that must arrive there are [reliable delivery](../../../delivery/README.md) and the log.
+- **Keeping messages.** Whoever was not there has missed it, and a crash can swallow something. For everything that must arrive there are [reliable delivery](../../../../delivery/README.md) and the log.
 - **One subscriber out of many**, to share work among them.
 - **Patterns**, such as all topics that begin with `price/`.
 - **The latest message for somebody who comes later.** An actor can hold it and answer questions.

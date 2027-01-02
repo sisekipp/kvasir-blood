@@ -34,6 +34,7 @@ is a different one, because Blood is a different language: there is no inheritan
 | [Artery](https://pekko.apache.org/docs/pekko/current/remoting-artery.html) | [`kvasir.remote`](../../remote/README.md) |
 | [Reliable delivery](https://pekko.apache.org/docs/pekko/current/typed/reliable-delivery.html) | [`kvasir.delivery`](../../delivery/README.md) |
 | [Cluster sharding](https://pekko.apache.org/docs/pekko/current/typed/cluster-sharding.html), `EntityRef` | [`kvasir.cluster`](../../cluster/README.md), `Someone` |
+| [Distributed publish subscribe](https://pekko.apache.org/docs/pekko/current/typed/distributed-pub-sub.html), `Topic` | [`Town.topic`](../../cluster/README.md#topics) |
 | [micrometer-pekko](https://github.com/pjfanning/micrometer-pekko) and others | [`kvasir.insight`](../../insight/README.md), without an agent |
 | Cluster singleton | [`Settings.always`](../../cluster/README.md#always-there) |
 
@@ -62,6 +63,6 @@ its actors.
 ## What is not there
 
 - Compatibility. A program for Pekko does not run here, and the two cannot talk to each other.
-- An event bus, distributed data, or Pekko HTTP. For HTTP there is [Blood's own package](recipes.md#answer-web-requests).
+- Distributed data, or Pekko HTTP. For HTTP there is [Blood's own package](recipes.md#answer-web-requests).
 - Certificates. Programs [encrypt by themselves](../../remote/README.md#which-networks-are-safe-enough), and one shared key says who belongs there.
 - Metrics and tracing. See [what you can see](running.md#what-you-can-see).

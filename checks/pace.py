@@ -30,9 +30,9 @@ class Program:
     def end(self): self.p.kill(); self.p.wait()
 
 
-def run(program, nodes, workers, job, where, names, each, word):
+def run(program, nodes, workers, job, where, names, each, word, others=()):
     port = random.randrange(20000, 32000, 10)
-    all = [Program(program, nodes, f"n{i}", port, workers) for i in range(2, nodes + 1)] + [Program(program, nodes, "n1", port, workers, job, where, names, each)]
+    all = [Program(program, nodes, f"n{i}", port, workers, *others) for i in range(2, nodes + 1)] + [Program(program, nodes, "n1", port, workers, job, where, names, each)]
     out = all[-1].wait(word)
     for p in all: p.end()
     back = [l for l in all[-1].said if l.startswith(("back", "failed"))]
@@ -47,6 +47,12 @@ def measure(program):
     print("to another node, 2 workers each:", run(program, 2, 2, "flood", "there", 1000, 100, "million"))
     print("to another node:    ", run(program, 2, 2, "ask", "there", 100, 20000, "question"))
     print("three voters agree on a new term, and an actor begins with it:", run(program, 3, 1, "agree", "here", 50, 500, "question"))
+    for names, each in (1, 20000), (10, 10000), (1000, 200):
+        print(f"a topic with {names} subscribers:", run(program, 1, 4, "crowd", "here", names, each, "million"))
+        print(f"and in another node, 2 workers each:", run(program, 2, 2, "crowd", "there", names, each // 2, "million", ("ears", "there", names, 1)))
+    print("a message in a topic, and an answer:", run(program, 1, 4, "chime", "here", 1, 50000, "back"))
+    print("the same to another node:", run(program, 2, 2, "chime", "there", 1, 10000, "back", ("ears", "there", 1, 1)))
+    topics(program)
     # Memory: a node alone, three nodes, and many actors.
     p = Program(program, 1, "n1", 0, 4); p.wait("ready"); time.sleep(1); one = p.memory(); p.end()
     port = random.randrange(20000, 32000, 10)
@@ -60,6 +66,20 @@ def measure(program):
     print(f"memory of an actor: {(full - empty) / 400000:.0f} bytes, with its own state and mailbox")
     # A node joins while questions go on, and takes half of the actors.
     print("a second node joins and gets half of 1,000 actors, meanwhile a question every ms:", moves(program))
+
+
+def topics(program):
+    """Memory of subscribers that have a topic each, and of another node that has to know all of these."""
+    many, size = 100000, {}
+    for job in "deaf", "own":
+        p = Program(program, 1, "n1", 0, 4, job, "here", many, 1); p.wait("ready"); time.sleep(3); size[job] = p.memory(); p.end()
+    other = {}
+    for n in 1, many:
+        port = random.randrange(20000, 32000, 10)
+        two, one = Program(program, 2, "n2", port, 2, "own", "there", n, 1), Program(program, 2, "n1", port, 2)
+        one.wait("ready"); time.sleep(3); other[n] = one.memory()
+        for p in one, two: p.end()
+    print(f"{many} topics with a subscriber each: {(size['own'] - size['deaf']) / many:.0f} bytes for each of them here, and {(other[many] - other[1]) / many:.0f} in another node")
 
 
 def moves(program):

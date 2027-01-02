@@ -5,8 +5,9 @@ namespace kvasir.cluster
 @derive(Eq, Hash, Show)
 struct Board<M> {
     me: str,
-    /// For each topic its subscribers, and for each subscriber its topics.
-    topics: Table<str, Table<kvasir.actor.Id, kvasir.actor.Ref<M>>>, who: Table<kvasir.actor.Id, Vec<str>>,
+    /// For each topic its subscribers, and for each subscriber its topics, with its place in the list there. Small ones
+    /// are `Vec`, because a `Map` of its own for each topic takes kilobytes.
+    topics: Table<str, Vec<kvasir.actor.Ref<M>>>, who: Table<kvasir.actor.Id, Vec<(str, u64)>>,
     friends: Vec<Friend<M>> = [],
     /// The question of the gate, which is answered when it has a newer one.
     gate: Option<kvasir.actor.Reply<Say<M>>> = .None,
@@ -80,7 +81,7 @@ fn Board.hand_out<A: std.Portable + std.Storable, M: std.Portable + std.Storable
     let (kind, _) = parts_of(to)
     let full: u64 = 0
     let odd = false
-    for who in crowd.all.values_view() {
+    for who in crowd {
         let m: Option<M> = kvasir.remote.Carries.read(kind, body, .None)
         match move m { .Some(x) => if c.tell(who, move x) is .Err(.Full { .. }) { full += 1 }, .None => { odd = true; break } }
     }
@@ -105,25 +106,33 @@ fn Board.miss<M>(mut b: Board<M>, to: str, why: kvasir.remote.Why, n: u64) {
 
 fn Board.add<A: std.Portable + std.Storable, M: std.Portable + std.Storable, F: std.Portable + std.Storable>(mut b: Board<M>, to: str, who: kvasir.actor.Ref<M>, c: kvasir.actor.Context<A, M, F>) {
     let id = who.id()
-    if b.topics.all.get_view(to) is .Some(crowd) { if crowd.all.contains(id) { return } }
-    else { b.topics.all.insert(to.clone(), table_new()); b.change(to, true) }
-    let _ = b.topics.all.modify(to, { mut crowd => crowd.all.insert(id, who) })
-    if !b.who.all.contains(id) { c.watch(id); b.who.all.insert(id, []) }
-    let _ = b.who.all.modify(id, { mut all => all.push(to.clone()) })
+    if b.who.all.get_view(id) is .Some(all) { for x in all { if x.0 == to { return } } } else { c.watch(id); b.who.all.insert(id, []) }
+    if !b.topics.all.contains(to) { b.topics.all.insert(to.clone(), []); b.change(to, true) }
+    let at: u64 = 0
+    let _ = b.topics.all.modify(to, { mut crowd => { at = crowd.len(); crowd.push(who) } })
+    let _ = b.who.all.modify(id, { mut all => all.push((to.clone(), at)) })
 }
 fn Board.remove<A: std.Portable + std.Storable, M: std.Portable + std.Storable, F: std.Portable + std.Storable>(mut b: Board<M>, to: str, id: kvasir.actor.Id, c: kvasir.actor.Context<A, M, F>) {
-    if !b.drop(to, id) { return }
-    let left: u64 = 1
-    let _ = b.who.all.modify(id, { mut all => { all.retain { x => x != to }; left = all.len() } })
+    let at: Option<u64> = .None
+    let left: u64 = 0
+    let _ = b.who.all.modify(id, { mut all => { for x in all { if x.0 == to { at = .Some(x.1) } }; all.retain { x => x.0 != to }; left = all.len() } })
+    let .Some(n) = at else { return }
+    b.drop(to, n)
     if left == 0 { let _ = b.who.all.remove(id); c.unwatch(id) }
 }
 /// It has ended.
-fn Board.forget<M>(mut b: Board<M>, id: kvasir.actor.Id) { if b.who.all.remove(id) is .Some(all) { for to in all { let _ = b.drop(to, id) } } }
-fn Board.drop<M>(mut b: Board<M>, to: str, id: kvasir.actor.Id) -> bool {
-    let (was, left) = (false, 1u64)
-    let _ = b.topics.all.modify(to, { mut crowd => { was = crowd.all.remove(id) is .Some(_); left = crowd.all.len() } })
+fn Board.forget<M>(mut b: Board<M>, id: kvasir.actor.Id) { if b.who.all.remove(id) is .Some(all) { for (to, at) in all { b.drop(to, at) } } }
+/// Takes one out of the list. The last one gets its place.
+fn Board.drop<M>(mut b: Board<M>, to: str, at: u64) {
+    let left: u64 = 0
+    let moved: Option<kvasir.actor.Id> = .None
+    let _ = b.topics.all.modify(to, { mut crowd => {
+        left = crowd.len() - 1
+        if at < left { let last = crowd[left].clone(); moved = .Some(last.id()); crowd[at] = last }
+        let _ = try crowd.pop()
+    } })
     if left == 0 { let _ = b.topics.all.remove(to); b.change(to, false) }
-    was
+    if moved is .Some(id) { let _ = b.who.all.modify(id, { mut all => { for i in 0..all.len() { if all[i].0 == to { all[i].1 = at } } } }) }
 }
 fn Board.change<M>(mut b: Board<M>, to: str, begins: bool) { for i in 0..b.friends.len() { b.friends[i].talk.change(to, begins) } }
 

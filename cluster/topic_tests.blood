@@ -6,6 +6,17 @@ fn listens(r: kvasir.actor.Rehearsal<Labs, Ua, Um, Uf>, node: str, t: Town<Um>, 
 fn heard_all(r: kvasir.actor.Rehearsal<Labs, Ua, Um, Uf>) -> Vec<Vec<u64>> { let out: Vec<(str, Vec<u64>)> = []; for s in r.picture().states() { if s is .Ear(x) { out.push((x.node.clone(), x.got.clone())) } }; out.sort_by({ a, b => a.0.cmp(b.0) }); let all: Vec<Vec<u64>> = []; for (_, g) in out { all.push(g.clone()) }; all }
 fn say_price(r: kvasir.actor.Rehearsal<Labs, Ua, Um, Uf>, t: Town<Um>, name: str, n: u64) -> bool { let to: Topic<Deal, Um> = t.topic("price", name); to.publish(r.me(), Deal.Pay { n }).is_ok() }
 fn wall_of(r: kvasir.actor.Rehearsal<Labs, Ua, Um, Uf>, node: str) -> Option<Board<Um>> { for s in r.picture().states() { if s is .Part { node: n, part, .. } { if n == node { if part.one is .Board(b) { return .Some(b.view().to_owned()) } } } }; .None }
+/// Whether both sides of its lists say the same.
+fn is_sound(b: Board<Um>) -> bool {
+    let (n, all) = (0u64, 0u64)
+    for i in 0..b.who.all.len() { for (to, at) in b.who.all.values_view()[i] {
+        n += 1
+        let .Some(crowd) = b.topics.all.get_view(to) else { return false }
+        if at >= crowd.len() || crowd[at].id() != b.who.all.keys_view()[i] { return false }
+    } }
+    for crowd in b.topics.all.values_view() { if crowd.len() == 0 { return false }; all += crowd.len() }
+    n == all
+}
 fn all_settled(r: kvasir.actor.Rehearsal<Labs, Ua, Um, Uf>) -> bool { for s in r.picture().states() { if s is .Part { part, .. } { if part.one is .Board(b) { if !b.view().is_settled() { return false } } } }; true }
 
 test "topic: one program alone, and every subscriber gets each message once" {
@@ -35,6 +46,36 @@ test "topic: one program alone, and every subscriber gets each message once" {
     r.settle()
     let .Some(x) = wall_of(r, "n1") else { assert false; return }
     assert x.topics.all.len() == 0 && x.who.all.len() == 0
+    r.close()
+}
+
+test "topic: many come and go" (seed: u64) {
+    let g = std.rand.Rng { state: std.rand.splitmix_mix(seed) }
+    let r = lab(256)
+    let _ = add_alone(r, 1)
+    r.advance(secs(3))
+    let .Some(t) = town_of(r, "n1") else { assert false; return }
+    let names: [str; 3] = ["a", "b", "c"]
+    // Who is there, and what they still want to hear.
+    let all: Vec<(kvasir.actor.Ref<Um>, Vec<str>)> = []
+    for k in 0..60 {
+        if all.len() < 3 || g.below(2) == 0 {
+            let some: Vec<str> = []
+            for n in names { if g.below(2) == 0 { some.push(n.clone()) } }
+            all.push((listens(r, "$k", t, some), some.clone()))
+        } else {
+            let .Some((who, _)) = (try all.remove(g.below(all.len()))).ok() else { break }
+            let _ = r.me().tell(who, if g.below(2) == 0 { Um.Go } else { Um.Heard(.End) })
+        }
+        r.settle()
+        let .Some(b) = wall_of(r, "n1") else { assert false; return }
+        assert is_sound(b)
+        for n in names {
+            let due: u64 = 0
+            for (who, some) in all { if some.contains(n) { due += 1; let is_in = false; if b.topics.all.get_view("price/$n") is .Some(crowd) { for x in crowd { if x.id() == who.id() { is_in = true } } }; assert is_in } }
+            assert (if b.topics.all.get_view("price/$n") is .Some(crowd) { crowd.len() } else { 0 }) == due
+        }
+    }
     r.close()
 }
 
@@ -186,7 +227,8 @@ impl kvasir.testkit.Scene<Labs, Ua, Um, Uf> for Square {
         } }
         if !now.settled() { return }
         for p in now.states() { if p is .Part { part, .. } { if part.one is .Board(b) {
-            let n = if b.view().topics.all.get_view("price/bread") is .Some(x) { x.all.len() } else { 0 }
+            let n = if b.view().topics.all.get_view("price/bread") is .Some(x) { x.len() } else { 0 }
+            if !is_sound(b.view().to_owned()) { broken.push("the lists do not fit") }
             if n != (if s.first == .Leaves { 1 } else { ears }) || b.view().who.all.len() != n { broken.push("$n subscribers, and $ears are there") }
         } } }
     }
@@ -236,6 +278,7 @@ fn play_topics(mut w: Course, seed: u64, fails: u64) -> Option<str> {
         } } }
         if w.pass((if g.below(3) == 0 { g.below(9000) } else { g.below(300) }).to_i64()) is .Some(x) { return .Some(x) }
     }
+    for s in w.r.picture().states() { if s is .Part { part, .. } { if part.one is .Board(b) { if !is_sound(b.view().to_owned()) { return .Some("the lists do not fit") } } } }
     // Everything is well, and everybody hears everything from now on.
     if fails == 0 && !all_settled(w.r) { if w.pass(90_000) is .Some(x) { return .Some(x) }; if !all_settled(w.r) { return .Some("the boards do not come to rest") } }
     let from = counts.clone()

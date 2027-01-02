@@ -4,7 +4,8 @@
 ///     program NODES n1 PORT WORKERS JOB WHERE NAMES EACH     measures when all are there
 ///
 /// NODES is 1, 2 or 3, and WHERE is `here` or `there`: on the first node or on others. JOB is `flood`, `ask`,
-/// `start`, `agree`, `watch`, `stay`, or `crowd` and `chime` for a topic with NAMES subscribers. `checks/pace.py` runs them all.
+/// `start`, `agree`, `watch`, `stay`, or `crowd` and `chime` for a topic with NAMES subscribers.
+/// The other programs then have the job `ears`. With `own` each of these has a topic of its own, and with `deaf` none. `checks/pace.py` runs them all.
 namespace kvasir.cluster.bench
 
 @derive(Copy, Eq, Show) enum Hit { Count, Say, Old }
@@ -51,7 +52,7 @@ const ROUND: u64 = 32
 /// Asks one after the other, with so many questions open at a time.
 struct Player { to: Vec<kvasir.cluster.Someone<Hit, Sum, Msg>>, left: u64, next: u64 = 0, most: u64 = 1, hit: Hit = Hit.Say, open: Vec<(kvasir.actor.AskId, u64)> = [], sum: u64 = 0, n: u64 = 0, worst: u64 = 0, loud: bool = false, paced: bool = false }
 /// Hears the bell. The last one of them says so after each round.
-struct Ear { town: kvasir.cluster.Town<Msg>, last: bool, n: u64 = 0 }
+struct Ear { town: kvasir.cluster.Town<Msg>, to: str, last: bool, n: u64 = 0 }
 /// Rings the bell for so many rounds, with a few of them on their way.
 struct Crier { town: kvasir.cluster.Town<Msg>, rounds: u64, size: u64, most: u64, open: u64 = 0, echoes: u64 = 0 }
 /// Large ones in a box, because the worker moves an actor for each message.
@@ -116,8 +117,8 @@ fn root_step(mut p: Root, move e: kvasir.actor.Event<Msg, Wrong>, c: kvasir.acto
                 p.begun = true
                 // Subscribers on the first node, or on all others.
                 let here = p.plan.me == "n1"
-                if p.plan.job == "ears" || (!p.plan.there && here && (p.plan.job == "crowd" || p.plan.job == "chime")) { if p.town.clone() is .Some(t) { for i in 0..p.plan.names { let _r: Result<kvasir.actor.Ref<Msg>, kvasir.actor.SpawnRefused<Actor>> = c.spawn(Actor.Ear(Ear { town: t.clone(), last: i + 1 == p.plan.names })) } } }
-                say("ready"); if p.plan.job.len() > 0 && here { let _ = c.set_timer(1, std.time.seconds(2)) } }
+                if p.plan.job == "ears" || p.plan.job == "own" || p.plan.job == "deaf" || (!p.plan.there && here && (p.plan.job == "crowd" || p.plan.job == "chime")) { if p.town.clone() is .Some(t) { for i in 0..p.plan.names { let _r: Result<kvasir.actor.Ref<Msg>, kvasir.actor.SpawnRefused<Actor>> = c.spawn(Actor.Ear(Ear { town: t.clone(), to: if p.plan.job == "deaf" { "" } else if p.plan.job == "own" && i + 1 < p.plan.names { "$i" } else { "all" }, last: i + 1 == p.plan.names })) } } }
+                say("ready"); if p.plan.job.len() > 0 && here && p.plan.job != "own" && p.plan.job != "ears" && p.plan.job != "deaf" { let _ = c.set_timer(1, std.time.seconds(2)) } }
         }
         .Timer { .. } => if p.town is .Some(t) { let _ = t.look(c, std.time.seconds(5)) }
         .Answered { msg, .. } => if kvasir.cluster.map_of(move msg) is .Some(m) {
@@ -200,9 +201,10 @@ fn player_step(mut p: Player, move e: kvasir.actor.Event<Msg, Wrong>, c: kvasir.
     }
     .Ok(.Continue)
 }
-fn ear_step(mut x: Ear, move e: kvasir.actor.Event<Msg, Wrong>, c: kvasir.actor.Context<Actor, Msg, Wrong>) -> Result<kvasir.actor.Next, Wrong> {
+fn ear_step(mut x: Ear, move e: kvasir.actor.Event<Msg, Wrong>, c: kvasir.actor.Context<Actor, Msg, Wrong>) -> Result<kvasir.actor.Next, Wrong> needs { std.sys.Clock } {
     match move e {
-        .Started => { let t: kvasir.cluster.Topic<Hit, Msg> = x.town.topic("bell", "all"); if !t.subscribe(c) { return .Err(.Full) } }
+        // If all of them come at once, some have to try again.
+        .Started | .Timer { .. } => if x.to.len() > 0 { let t: kvasir.cluster.Topic<Hit, Msg> = x.town.topic("bell", x.to); if !t.subscribe(c) { let _ = c.set_timer(1, std.time.millis(10)) } }
         .Message(.Bell(h)) => { x.n += 1; if h == .Say && x.last { let t: kvasir.cluster.Topic<Sum, Msg> = x.town.topic("echo", "all"); if t.publish(c, Sum { n: x.n }).is_err() { return .Err(.Full) } } }
         _ => {}
     }
