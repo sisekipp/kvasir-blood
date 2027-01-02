@@ -218,14 +218,32 @@ and each group has a **term**, a number that grows whenever somebody else takes 
 - The journal claims the group before it reads. From then on the database refuses everything from an older term, whatever clocks say.
 - Whoever was replaced fails with `Lost`, which has the newer term. Do not start this actor again there. Other groups are not touched.
 - `NoTitle` means that an actor without a title wanted to use a shared store.
-- There is no log and so no view in a shared store, because each program would only write down its own events. The journal says `Shared`
-  if you ask for one.
+- A view or a reader with a name that stores in a shared store needs a title as well, the last argument of `View.new` and `Reader.named`.
 - `Postgres` and `Shared` exclude each other for the same schema. The data is the same, so you can change from one to the other.
 
 You rarely write a title yourself. [`kvasir.cluster`](../cluster/README.md) decides which program owns what, and hands out the titles.
 
 Each batch asks the database whether the terms still hold. 100 actors that wait for each event store about 60,000 events per second
 instead of 100,000.
+
+### A log of several programs
+
+Ask for [the log](#the-events-of-all-actors) in every program. They write it together, and every view and reader gets the events of all
+programs in the same order, each once.
+
+- **The log belongs to the store.** As soon as one program has asked for it, all others write it, too, also those that were started without it.
+- **Events of the own program arrive at once**, and those of others after a tenth of a second at most, because a journal with a waiting reader
+  looks for them so often. `Logging { look_every: … }` changes that.
+- **The names in `until` belong to the store as well.** Each program adds its own ones. So while you replace programs, an old one does not
+  remove what a new view has not read yet. If a view is gone for good, say so with `Logging { without: ["its name"] }`. Otherwise its events stay for ever.
+- **A frozen program holds up nobody**, neither those who store nor those who read.
+
+> [!IMPORTANT]
+> Kvasir 0.4 and before cannot do that. If you ask for a log while one of these is running, the journal says `Older`, and nothing changes. Once there is
+> a log, PostgreSQL refuses everything that such a program wants to store. So first replace all programs, and then turn on the log, again one after the other.
+> You cannot go back to 0.4 after that.
+
+If the store was in use before, the log begins in the middle, and needs [`may_begin_now`](#what-a-log-costs-and-how-long-it-lasts).
 
 ## Failures
 
@@ -255,7 +273,8 @@ Use a delay, as in the example. If the disk is full, trying again at once does n
 | `Store(Foreign)` | This is not a store, or one of a later version | No |
 | `NoAnswer`, `NoJournal` | The journal is stuck or gone | If the journal comes back |
 | `Lost` | Another program has taken over the group of this actor | No, it lives there now |
-| `NoTitle`, `Store(Shared)` | See [several programs](#several-programs-in-one-store) | No |
+| `Store(Older)` | A program with Kvasir 0.4 or before uses the store, see [a log of several programs](#a-log-of-several-programs) | When it ends |
+| `NoTitle` | See [several programs](#several-programs-in-one-store) | No |
 | `Taken` | A second actor has recovered under this name | It would take the name back |
 | `Unreadable`, `Gap` | A record does not fit your types, or one is missing | No |
 | `Store(Incomplete)`, `NoLog`, `Missing` | See [the log](#what-a-log-costs-and-how-long-it-lasts) | No |
@@ -431,7 +450,18 @@ With a log, on a day on which the same machine was slower:
 | With a log and a view | 0.31 | 0.11 | 0.086 |
 | A view reads history | 5.1 to 5.3 | 3.4 to 3.6 | 3.9 to 4.0 |
 
-A view knows an event 3 to 7 microseconds after the actor that has stored it. While a view reads a long history, the others store at
+With `Shared`, where every batch checks its terms, on the same kind of machine. The programs and PostgreSQL share its 4 cores:
+
+| | 1 program | 3 programs together |
+|---|---|---|
+| 1,000 actors in each that wait, without a log | 0.16 | 0.36 to 0.41 |
+| With a log | 0.14 to 0.15 | 0.34 to 0.37 |
+| With a log and a view in one of them | 0.11 to 0.13 | 0.27 to 0.33 |
+
+An event of another program is in the view after 51 ms on average. One actor alone that waits for each event notices the log more: 0.7 to 0.8 ms instead
+of 0.45 ms for each, because a batch with a log needs two commits, and only the second one waits for the disk.
+
+In one program, a view knows an event 3 to 7 microseconds after the actor that has stored it. While a view reads a long history, the others store at
 60 to 90% of their usual speed, because one actor does both.
 
 The journal needs 56 bytes for each name that was in use since the start, and nothing for each event.
@@ -444,7 +474,8 @@ The journal needs 56 bytes for each name that was in use since the start, and no
 - A state and an event cannot own anything, such as a connection.
 - Two actors do not store together. If money goes from one account to another, there are two events, and a message connects them.
   With [reliable delivery](../delivery/README.md) it arrives exactly once, also if everything is killed in between.
-- An event may be 8 KiB smaller if there is a log. There is one log for each store, and it has only one order.
+- An event may be 8 KiB smaller if there is a log. There is one log for each store, and it has only one order, also for several programs.
+- The log of several programs can only be turned on, and not off again.
 - A view can be a moment behind. If you ask it right after a confirmation, it may not have heard of it yet.
 - There is no way yet to move from one store to another.
 
@@ -476,7 +507,8 @@ With `std.sim.SimDisk` the whole program runs on a disk that loses its power:
 
 Write a `layer` for `kvasir.persist.Store`, the way [`Memory`](shelf.blood) does. It has four functions: `append` stores a batch, all of it or
 nothing, and returns when it is safe. `read` returns records in their order. `reopen` opens the store, or opens it again after a
-failure. `shares` says whether several programs can have it open. [`store.blood`](store.blood) says exactly what each one promises.
+failure. `shares` says whether several programs can have it open. Such a store also gives out the next number of a
+name, for `Next` in a batch, and that has to become visible in order. [`store.blood`](store.blood) says exactly what each one promises.
 
 A batch can also claim a term or rely on one. `groups_in(changes)` lists the records that your store has to look up for that, and
 `claims(changes, latest)` turns the batch into ordinary changes, or says that it has to fail with `Outdated`.

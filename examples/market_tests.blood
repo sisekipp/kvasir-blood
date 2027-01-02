@@ -19,13 +19,13 @@ impl kvasir.actor.App<Actor, Msg, Wrong> for Square {
     fn discard(_q: Self, move _m: Msg) {}
 }
 const PLAN: Plan = Plan { shops: 4, payments: 60, pause: 250 }
-struct Fair { r: kvasir.actor.Rehearsal<Square, Actor, Msg, Wrong>, at: u64, hub: kvasir.actor.Ref<kvasir.remote.Word<Msg>>, nodes: Vec<Option<kvasir.actor.Ref<Msg>>>, plan: Plan }
+struct Fair { r: kvasir.actor.Rehearsal<Square, Actor, Msg, Wrong>, at: u64, hub: kvasir.actor.Ref<kvasir.remote.Word<Msg>>, nodes: Vec<Option<kvasir.actor.Ref<Msg>>>, plan: Plan, logs: bool }
 fn fair() -> Fair { fair_with(PLAN) }
-fn fair_with(plan: Plan) -> Fair {
+fn fair_with(plan: Plan, logs: bool = false) -> Fair {
     let at = std.hot.box_new<kvasir.persist.Shelf>(kvasir.persist.Shelf.new())
     let r = kvasir.actor.Rehearsal.open<Square, Actor, Msg, Wrong>(Square { at }, .{ max_actors: 400 })
     let hub: kvasir.actor.Ref<kvasir.remote.Word<Msg>> = r.start(Actor.Hub(kvasir.remote.Hub.new()))
-    let f = Fair { r: move r, at, hub, nodes: [.None, .None, .None], plan }
+    let f = Fair { r: move r, at, hub, nodes: [.None, .None, .None], plan, logs }
     for i in 0..3u64 { f.start(i) }
     f
 }
@@ -34,8 +34,9 @@ fn Fair.start(mut f: Fair, i: u64) { f.start_as(i, kvasir.cluster.Levels {}) }
 fn Fair.start_as(mut f: Fair, i: u64, levels: kvasir.cluster.Levels) {
     let always: Vec<(str, str)> = []
     for k in 0..PLAN.shops { always.push(("shop", "$k")) }
+    if f.logs { always.push((TURNOVER.0.clone(), TURNOVER.1.clone())) }
     let settings = kvasir.cluster.Settings { node: "n${i + 1}", key: kvasir.remote.Key.new("only for this test"), founders: [("n1", ""), ("n2", ""), ("n3", "")], slots: 8, always, note: .Some([]), levels }
-    f.nodes[i] = .Some(f.r.start(Actor.Node(Node { settings: move settings, way: .Hub { hub: f.hub }, plan: f.plan })))
+    f.nodes[i] = .Some(f.r.start(Actor.Node(Node { settings: move settings, way: .Hub { hub: f.hub }, plan: f.plan, logs: f.logs })))
 }
 /// The whole program is gone, with everything in it.
 fn Fair.kill(mut f: Fair, i: u64) { if f.nodes[i] is .Some(n) { let _ = f.r.me().stop(n.id()); f.nodes[i] = .None; f.r.settle() } }
@@ -62,6 +63,8 @@ fn Fair.fees(f: Fair) -> (u64, u64) {
     }
     (paid, got)
 }
+/// What the view has, if it lives somewhere and has read everything.
+fn Fair.turnover(f: Fair) -> Vec<(u64, u64)> { let out: Vec<(u64, u64)> = []; for a in f.r.picture().states() { if a is .Turnover(t) { if t.view.is_current() { out.push((t.view.state().cents, t.view.state().fees)) } } }; out }
 /// How many shops and accounts are alive.
 fn Fair.alive(f: Fair) -> u64 { let n: u64 = 0; for a in f.r.picture().states() { if a is .Shop(_) | .Account(_) { n += 1 } }; n }
 
@@ -78,6 +81,47 @@ test "market: every payment arrives once, whichever program is killed" {
     f.r.advance(std.time.seconds(60))
     // The shops are always there. The accounts may be resting by now.
     assert f.cents() == [60, 60, 60, 60] && f.alive() >= PLAN.shops
+    f.close()
+}
+
+test "market: the turnover has every payment once, whichever program is killed" {
+    let f = fair_with(PLAN, true)
+    f.r.advance(std.time.seconds(12))
+    for i in 0..3u64 {
+        f.kill(i)
+        f.r.advance(std.time.seconds(25))
+        // All payments from every program so far.
+        let sum: u64 = 0
+        for x in f.cents() { sum += x }
+        let t = f.turnover()
+        assert t.len() == 1 && t[0].0 <= sum && t[0].0 + 8 > sum
+        f.start(i)
+        f.r.advance(std.time.seconds(8))
+    }
+    f.r.advance(std.time.seconds(60))
+    assert f.cents() == [60, 60, 60, 60] && f.turnover() == [(240, 0)]
+    f.close()
+}
+
+test "market: the log can be turned on while everybody works, one program after the other" {
+    let f = fair_with(Plan { payments: 400, ..PLAN })
+    f.r.advance(std.time.seconds(12))
+    let before = f.cents()
+    assert f.turnover().len() == 0
+    f.logs = true
+    for i in 0..3u64 {
+        f.kill(i)
+        f.r.advance(std.time.seconds(4))
+        f.start(i)
+        f.r.advance(std.time.seconds(20))
+    }
+    f.r.advance(std.time.seconds(120))
+    // It begins with the first payment that is in the log. From there on it has all of them.
+    let (entries, had, got) = (0u64, 0u64, 0u64)
+    for r in (std.hot.with_box_mut<kvasir.persist.Shelf, Vec<kvasir.persist.Record>>(f.at) { mut s => s.read("\u{1}log", 0, 99_999) }) { entries += 1 }
+    for k in 0..PLAN.shops { had += before[k]; got += f.cents()[k] }
+    let t = f.turnover()
+    assert entries > 0 && got == 1600 && t.len() == 1 && t[0].0 <= got - had && t[0].0 > 600
     f.close()
 }
 

@@ -183,7 +183,7 @@ priv fn looks(url: str, r: u64, wrong: std.sync.Mutex<Vec<str>>, writing: std.sy
         let (at, last) = (1u64, false)
         let seen: Vec<u64> = [0, 0, 0, 0]
         while true {
-            let some = kvasir.persist.Store.read(LOG, at, 50) catch { _ => [] }
+            let some = kvasir.persist.Store.read(LOG, at, 50) catch { e => { wrong.with { mut v => v.push("reader $r: $e") }; break } }
             for x in some {
                 if x.number != at { wrong.with { mut v => v.push("reader $r is at $at and gets ${x.number}") } }
                 at = x.number + 1

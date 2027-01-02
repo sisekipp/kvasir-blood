@@ -125,7 +125,7 @@ impl kvasir.remote.Carries for Msg {
     fn read(name: str, body: [u8], reply: Option<kvasir.actor.Reply<kvasir.remote.Raw>>) -> Option<Self> {
         let ours: Option<kvasir.cluster.Say<Msg>> = kvasir.cluster.mail(name, body, if reply is .Some(r) { .Some(r.clone()) } else { .None })
         if move ours is .Some(s) { return .Some(.Town(move s)) }
-        if name != "account" { return .None }
+        if name != "account" && name != TURNOVER.0 { return .None }
         let m: Option<kvasir.remote.Mail<ToBook, FromBook>> = kvasir.remote.mail(body, reply)
         match move m { .Some(x) => .Some(.Told(move x)), .None => .None }
     }
@@ -193,6 +193,7 @@ fn hire(who: kvasir.cluster.Called<Msg>, crew: Crew) -> Option<Actor> {
     match who.kind {
         "shop" => .Some(.Shop(Shop { saved: kvasir.persist.Saved.new(STORE, name, crew.journal.narrow(), Purse { out: kvasir.delivery.Outbox.new() }, kvasir.persist.Saving {}, .Some(who.title.clone())), post: kvasir.delivery.Post.new(POST, name), account: who.town.find("account", who.name), plan: crew.plan, level: who.level }))
         "account" => .Some(.Account(Account { saved: kvasir.persist.Saved.new(STORE, name, crew.journal.narrow(), Book { seen: kvasir.delivery.Inbox.new() }, kvasir.persist.Saving {}, .Some(who.title.clone())), desk: kvasir.delivery.Desk.new() }))
+        "turnover" => .Some(.Turnover(Turnover { view: kvasir.persist.View.new(STORE, name, crew.journal.narrow(), Sum {}, kvasir.persist.Viewing { store_after: 1000 }, .Some(who.title.clone())) }))
         _ => .None
     }
 }
@@ -418,6 +419,20 @@ travel together is in the [design](../openspec/changes/archive/2026-12-31-cluste
 | `lanes` | Connections between two nodes. The same everywhere | 2 |
 | `levels` | Which [levels](#updating) this program understands | 1 |
 
+## Views over everybody
+
+What do all accounts have together, in whatever program they live? A [view](../persist/README.md#the-events-of-all-actors) follows their events. In a cluster
+it is an actor like any other: name it in `always`, give it the title that it is hired with, as `turnover` above, and ask for a log in every program:
+
+```rust
+fn log_of_all() -> kvasir.persist.Logging { kvasir.persist.Logging { until: ["${TURNOVER.0}/${TURNOVER.1}"], may_begin_now: true } }
+```
+
+If its program is killed, the view goes on in another one, and every event still counts once. It is there as soon as the slot of the view has a new
+owner, and then it reads on from the state that was stored last. The others do not wait for it meanwhile.
+
+If you update a cluster from Kvasir 0.4, [replace all programs first](../persist/README.md#a-log-of-several-programs), and then turn on the log, again one program after the other.
+
 ## Testing
 
 A whole cluster fits into one [rehearsal](../actor/README.md#testing), without threads, network, disk or database, and the time is yours. An actor called `Hub` connects the nodes, with
@@ -425,10 +440,10 @@ A whole cluster fits into one [rehearsal](../actor/README.md#testing), without t
 
 ```rust
     let settings = kvasir.cluster.Settings { node: "n${i + 1}", key: kvasir.remote.Key.new("only for this test"), founders: [("n1", ""), ("n2", ""), ("n3", "")], slots: 8, always, note: .Some([]), levels }
-    f.nodes[i] = .Some(f.r.start(Actor.Node(Node { settings: move settings, way: .Hub { hub: f.hub }, plan: f.plan })))
+    f.nodes[i] = .Some(f.r.start(Actor.Node(Node { settings: move settings, way: .Hub { hub: f.hub }, plan: f.plan, logs: f.logs })))
 ```
 
-To kill a program, stop its first actor. [`examples/market_tests.blood`](../examples/market_tests.blood) kills three programs one after the other, and in the end each account has every payment once.
+To kill a program, stop its first actor. [`examples/market_tests.blood`](../examples/market_tests.blood) kills three programs one after the other, and in the end each account has every payment once, and so has the view.
 [`checks/town.py`](../checks/town.py) does the same to four real programs with a real PostgreSQL.
 
 ## Limits
@@ -438,7 +453,7 @@ To kill a program, stop its first actor. [`examples/market_tests.blood`](../exam
 - **A cluster needs a majority.** Two halves that both go on would be the mistake that this package is there to prevent.
 - One very busy actor is as fast as one actor. Nothing divides it.
 - An actor stays where it is if it has much to do. Each node gets the same number of slots, and not the same amount of work.
-- There is no [log of all events](../persist/README.md#the-events-of-all-actors) in a shared store, and so no views.
+- One view is one actor, and the whole cluster has one log. About how many events that is, is in the guide of [`kvasir.persist`](../persist/README.md#a-log-of-several-programs).
 - An actor that was running is not started again by itself after a crash, but by its next message. Name it in `always` if it has to.
 - Every node has a link to every other one. This was tested with up to nine programs on one machine.
 - An index out of bounds or an overflow [ends the whole program](../README.md#what-it-will-not-do). For the others that is a crash like any other.

@@ -1,6 +1,11 @@
 /// How fast persistent actors are, for each store: `main STORE [CASE]`, with `memory`, `files`,
 /// `sqlite`, `postgres` or `shared`. The data goes to the path or address in `KVASIR_STORE`.
 ///
+/// Several programs share a store with `shared`. Give each of them another number in `KVASIR_HOME`, from 1 on. Then it has
+/// actors and groups of its own. Start the cases `long`, `long-logged` or `long-viewed` at the same time in all of them.
+/// The view is in the first one, and needs `KVASIR_HOMES`, the number of programs, to know when it has everything. For the time until an event is in the view of another program, start `far` in the
+/// second one and then in the first one.
+///
 /// `main STORE work` is for `checks/kill.py`: it goes on until it is killed, and says what is safe.
 namespace kvasir.persist.bench
 
@@ -30,7 +35,7 @@ impl kvasir.persist.Follows for Tally { fn follow(mut t: Self, e: kvasir.persist
 /// `ahead` is the number of payments that an actor makes before it waits. Without `each`, it only
 /// recovers. If `speaks`, it prints every number that is safe. If `same`, all have one name.
 /// At most `at_once` exist at the same time.
-@derive(Copy) struct Plan { actors: u64, each: u64, ahead: u64, speaks: bool = false, same: bool = false, at_once: u64 = 1_000, whole_after: u64 = 1_000, log: Log = Log.None, timed: bool = false, titled: bool = false }
+@derive(Copy) struct Plan { actors: u64, each: u64, ahead: u64, speaks: bool = false, same: bool = false, at_once: u64 = 1_000, whole_after: u64 = 1_000, log: Log = Log.None, timed: bool = false, titled: bool = false, home: u64 = 0 }
 /// Numbers that the actors add to: payments that were recovered, clerks that are done and when the last one was, and
 /// how long payments took until they were safe, and until the view had them.
 struct Marks { count: std.sync.Atomic<u64>, done: std.sync.Atomic<u64>, at: std.sync.Atomic<u64>, safe: std.sync.Atomic<u64>, seen: std.sync.Atomic<u64> }
@@ -69,6 +74,7 @@ fn work(mut k: Clerk, move e: kvasir.actor.Event<Msg, kvasir.persist.SaveError>,
     }, .Err(f) => .Err(f) }
 }
 
+fn title_of(p: Plan, n: u64) -> Option<kvasir.persist.Title> { if p.titled { .Some(kvasir.persist.Title { group: "slot ${p.home * 64 + n % 64}", term: 1 }) } else { .None } }
 fn step(mut a: Actor, move e: kvasir.actor.Event<Msg, kvasir.persist.SaveError>, c: kvasir.actor.Context<Actor, Msg, kvasir.persist.SaveError>, p: Plan, marks: Marks) -> Result<kvasir.actor.Next, kvasir.persist.SaveError> needs { kvasir.persist.Store, std.sys.Clock, std.sys.Stdio } {
     let me: Actor = .Nobody
     std.mem.swap(mut a, mut me)
@@ -82,7 +88,7 @@ fn step(mut a: Actor, move e: kvasir.actor.Event<Msg, kvasir.persist.SaveError>,
                     if to is .Some(b) {
                         let from: Option<(u64, kvasir.persist.Position)> = match p.log { .First { view, .. } => .Some((view, kvasir.persist.Position.first())), .Now { view, .. } => .Some((view, kvasir.persist.Position.now())), _ => .None }
                         if from is .Some(x) {
-                            let _ = hire(c, .Sum { view: kvasir.persist.View.new(1, "view/${x.0}", b, Tally {}, .{ from: x.1, store_after: if p.speaks { 100 } else { 10_000 } }), said: false, root: c.self_ref() })
+                            let _ = hire(c, .Sum { view: kvasir.persist.View.new(1, "view/${p.home * 10 + x.0}", b, Tally {}, .{ from: x.1, store_after: if p.speaks { 100 } else { 10_000 } }, title_of(p, 0)), said: false, root: c.self_ref() })
                             left += 1
                             idle = p.log is .Now { .. }
                         }
@@ -98,7 +104,7 @@ fn step(mut a: Actor, move e: kvasir.actor.Event<Msg, kvasir.persist.SaveError>,
             }
             if !idle && to is .Some(j) {
                 while n < p.actors && left < p.at_once {
-                    let saved = kvasir.persist.Saved.new(1, if p.same { "account/1234567" } else { "account/${1_000_000 + n}" }, j, Purse { cents: 0, payments: 0 }, kvasir.persist.Saving { whole_after: p.whole_after }, if p.titled { .Some(kvasir.persist.Title { group: "slot ${n % 64}", term: 1 }) } else { .None })
+                    let saved = kvasir.persist.Saved.new(1, if p.same { "account/1234567" } else { "account/${(1 + p.home) * 1_000_000 + n}" }, j, Purse { cents: 0, payments: 0 }, kvasir.persist.Saving { whole_after: p.whole_after }, title_of(p, n))
                     let _ = hire(c, .Clerk(Clerk { saved: move saved, number: n, made: 0, safe: 0, begun: false }))
                     n += 1
                     left += 1
@@ -142,7 +148,9 @@ fn step(mut a: Actor, move e: kvasir.actor.Event<Msg, kvasir.persist.SaveError>,
 }
 
 /// How long it took in nanoseconds altogether and until the last clerk was done, and whether it went well.
-fn course(p: Plan, workers: u64, m: Marks) -> (u64, u64, bool) needs { kvasir.persist.Store, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
+fn course(plan: Plan, workers: u64, m: Marks) -> (u64, u64, bool) needs { kvasir.persist.Store, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
+    let home = home_of()
+    let p = Plan { titled: plan.titled || home > 0, home, ..plan }
     let from = std.perf.now_ns()
     let out = kvasir.actor.run<Actor, Msg, kvasir.persist.SaveError>(Actor.Root { open: 0, next: 0, book: .None, waits: false }, .{ workers: kvasir.actor.Workers(workers), max_actors: kvasir.actor.MaxActors(std.num.min(p.actors, p.at_once) + 3), mailbox: kvasir.actor.MailboxSize(4096) },
         { (mut a: Actor, move e: kvasir.actor.Event<Msg, kvasir.persist.SaveError>, c: kvasir.actor.Context<Actor, Msg, kvasir.persist.SaveError>) -> Result<kvasir.actor.Next, kvasir.persist.SaveError> => step(mut a, move e, c, p, m) },
@@ -151,18 +159,20 @@ fn course(p: Plan, workers: u64, m: Marks) -> (u64, u64, bool) needs { kvasir.pe
     (std.perf.now_ns() - from, m.at.load(.Acquire).saturating_sub(from), out.exit is .Stopped)
 }
 fn marks() -> Marks { Marks { count: std.sync.Atomic.new(0u64), done: std.sync.Atomic.new(0u64), at: std.sync.Atomic.new(0u64), safe: std.sync.Atomic.new(0u64), seen: std.sync.Atomic.new(0u64) } }
-fn measure(name: str, p: Plan, workers: u64) needs { kvasir.persist.Store, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
+fn measure(name: str, p: Plan, workers: u64) needs { kvasir.persist.Store, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
     let m = marks()
     let (all, clerks, well) = course(p, workers, m)
     let made = p.actors * p.each
-    let n = if made > 0 { made } else if p.log is .First { total, .. } { total } else { m.count.load(.Acquire) }
+    let n = if made > 0 { made } else if p.log is .First { total, .. } | .Now { total, .. } { total } else { m.count.load(.Acquire) }
     // A view may need longer than those who write.
     let ns = if made > 0 { clerks } else { all }
     std.sys.Stdio.eprintln("$name workers=$workers events=$n million/s=${n.to_f64() * 1000.0 / ns.to_f64()} ms=${ns / 1000000}${if well { "" } else { " FAILED" }}")
     if p.timed { std.sys.Stdio.eprintln("  safe after ${m.safe.load(.Acquire) / n / 1000} us, in the view after ${m.seen.load(.Acquire) / n / 1000} us") }
 }
 
-fn cases(only: str, crew: [u64]) needs { kvasir.persist.Store, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
+fn number(name: str, other: u64) -> u64 needs { std.sys.Env } { (try std.num.parse_u64(std.sys.Env.var(name) ?? "")).ok() ?? other }
+fn home_of() -> u64 needs { std.sys.Env } { number("KVASIR_HOME", 0) }
+fn cases(only: str, crew: [u64]) needs { kvasir.persist.Store, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
     if only == "work" { let _ = course(Plan { actors: 50, each: std.u64.MAX, ahead: 5, speaks: true, whole_after: 100, log: .First { view: 0, total: std.u64.MAX } }, 4, marks()); return }
     if only == "have" { let _ = course(Plan { actors: 50, each: 0, ahead: 0, speaks: true, log: .First { view: 0, total: 0 } }, 4, marks()); return }
     // Compare this with `titled` in a shared store, where each actor has a title as in a cluster.
@@ -189,6 +199,14 @@ fn cases(only: str, crew: [u64]) needs { kvasir.persist.Store, std.tasks.Tasks, 
     if only == "" || only == "one" { measure("1 actor that waits", Plan { actors: 1, each: 5_000, ahead: 1 }, 2) }
     if only == "" || only == "rush" { measure("1 actor that does not wait", Plan { actors: 1, each: 1_000_000, ahead: 50_000, whole_after: 1_000_000_000 }, 2) }
     for w in crew { if only == "" || only == "many" { measure("1,000 actors that wait", Plan { actors: 1_000, each: 50, ahead: 1 }, w) } }
+    if only == "long-logged" { measure("1,000 actors that wait, for longer, with a log", Plan { actors: 1_000, each: 500, ahead: 1, log: .Kept }, 4); return }
+    if only == "long-viewed" { measure("1,000 actors that wait, for longer, with a view", Plan { actors: 1_000, each: 500, ahead: 1, log: if home_of() < 2 { .Now { view: 1, total: 500_000 * number("KVASIR_HOMES", 1) } } else { .Kept } }, 4); return }
+    if only == "far" {
+        let total: u64 = 2_000
+        if home_of() < 2 { measure("1 actor that waits", Plan { actors: 1, each: total, ahead: 1, timed: true, log: .Kept }, 2) }
+        else { measure("a view in another program", Plan { actors: 0, each: 0, ahead: 0, timed: true, log: .Now { view: 5, total } }, 2) }
+        return
+    }
     if only == "" || only == "long" { measure("1,000 actors that wait, for longer", Plan { actors: 1_000, each: 500, ahead: 1 }, 4) }
     // Nobody writes whole states here, so that there is something to read.
     if only == "" || only == "read" {

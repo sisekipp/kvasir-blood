@@ -3,6 +3,15 @@
 While the first number is 0, a new second number can change the API. Blood itself is early pre-alpha, so each version works with the one
 version of Blood that is named here.
 
+## Not released yet
+
+- New: several programs that share a PostgreSQL database can keep [one log together](persist/README.md#a-log-of-several-programs), so a [view in a cluster](cluster/README.md#views-over-everybody)
+  follows the events of all of them. If its program is killed, it goes on in another one
+- `View.new` and `Reader.named` take a title. They need it in a shared store, as every actor that stores
+- A cluster can go from 0.4.0 to this version one program after the other. Turn on the log only when no program has 0.4 any more. After that, the store refuses these older ones
+- Fixed: if several programs opened an empty database at the same moment, creating the table could fail in one of them, and it had to try again
+- `StoreError` has a new case `Older`, and `Change` has `Next`, for those who have written a store that several programs share. `check_store` tries it
+
 ## 0.4.0
 
 - New: links and clusters [encrypt](remote/README.md#which-networks-are-safe-enough) everything that they send. There is nothing to switch on. A program with 0.3 still connects, without
