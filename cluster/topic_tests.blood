@@ -18,6 +18,7 @@ test "topic: one program alone, and every subscriber gets each message once" {
     // The same topic twice is only one subscription.
     let b = listens(r, "b", t, ["bread", "milk", "bread"])
     r.settle()
+    assert wall_of(r, "n1") is .Some(w) && w.who.all.get_view(b.id()) is .Some(all) && all.len() == 2
     for i in 2..5 { assert say_price(r, t, "bread", i) }
     assert say_price(r, t, "milk", 9) && say_price(r, t, "beer", 10)
     r.settle()
@@ -55,6 +56,30 @@ test "topic: three programs, and one message for each of them" {
     for f in d.friends { assert f.talk.hears.all.contains("price/bread") && !f.talk.hears.all.contains("price/milk") }
     r.advance(secs(5))
     assert all_settled(r)
+    // Nobody is given anything to do by what nobody wants to hear.
+    assert r.ready().len() == 0 && say_price(r, t.c, "milk", 1) && r.ready() == [t.c.board.id()]
+    let _ = r.turn(t.c.board.id())
+    assert r.ready().len() == 0
+    r.close()
+}
+
+fn without(r: kvasir.actor.Rehearsal<Labs, Ua, Um, Uf>, one: kvasir.actor.Id, ms: u64) { let end = r.now() + ms * MS; while r.now() < end { all_but(r, one, 30); if !r.tick() { break } } }
+test "topic: a board that was busy while a connection broke and came back" {
+    let r = lab(400)
+    let .Some(t) = trio(r) else { assert false; return }
+    let _ = listens(r, "b", t.b, ["bread"])
+    r.settle()
+    // It has not even read the news of the last time when the next one comes, so it never sees that `n2` was away.
+    let _ = r.me().tell(t.hub, kvasir.remote.apart<Um>(["n3"]))
+    without(r, t.a.board.id(), 8000)
+    let _ = r.me().tell(t.hub, kvasir.remote.apart<Um>(["n1", "n2"]))
+    without(r, t.a.board.id(), 8000)
+    let _ = r.me().tell(t.hub, kvasir.remote.apart<Um>([]))
+    without(r, t.a.board.id(), 8000)
+    r.advance(secs(8))
+    assert say_price(r, t.a, "bread", 1)
+    r.settle()
+    assert heard_all(r) == [[1]] && all_settled(r)
     r.close()
 }
 

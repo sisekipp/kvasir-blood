@@ -23,6 +23,9 @@
 /// program they live, and it is an actor of the cluster itself. It counts from the moment when this is set the first
 /// time, and not before every program has Kvasir 0.5. `look` shows it, too.
 ///
+/// With `MARKET_TICKER=1` every program shows what the accounts of the whole market get, as soon as it is stored. That is
+/// a topic, to which the accounts publish and a ticker in each program listens.
+///
 /// Without a database there is only one program:
 ///
 ///     blood run kvasir.examples.market.main -- alone
@@ -62,6 +65,13 @@ impl kvasir.persist.Follows for Sum {
 /// The name under which the turnover lives in the cluster and in the store.
 const TURNOVER: (str, str) = ("turnover", "all")
 
+/// What an account publishes, and the topic for it. Somebody who did not listen has missed it.
+impl kvasir.remote.Wire for Tick {
+    fn write(t: Self, mut out: std.bytes.Bytes) { out.push_bytes(t.encode().view_of()) }
+    fn read(b: [u8]) -> Option<Self> { (try Tick.decode(b, proto.Options.standard())).ok() }
+}
+fn ticks_of(town: kvasir.cluster.Town<Msg>) -> kvasir.cluster.Topic<Tick, Msg> { town.topic("tick", "all") }
+
 /// What an account is told, and what it answers. The turnover only understands `HowMuch`.
 enum ToBook { Parcel(kvasir.delivery.Parcel<Pay>), HowMuch }
 enum FromBook { Receipt(kvasir.delivery.Receipt), Has { cents: u64, fees: u64 } }
@@ -95,6 +105,8 @@ impl kvasir.remote.Wire for FromBook {
 enum Msg {
     /// For an account, from anywhere in the cluster, and what it answers.
     Told(kvasir.remote.Mail<ToBook, FromBook>), Heard(FromBook),
+    /// From the topic.
+    Ticks(Tick),
     /// For shops and accounts: nobody needs you, or you have to move.
     Rest,
     /// The cluster has a higher level now.
@@ -116,6 +128,7 @@ impl kvasir.remote.Carries for Msg {
     fn read(name: str, body: [u8], reply: Option<kvasir.actor.Reply<kvasir.remote.Raw>>) -> Option<Self> {
         let ours: Option<kvasir.cluster.Say<Msg>> = kvasir.cluster.mail(name, body, if reply is .Some(r) { .Some(r.clone()) } else { .None })
         if move ours is .Some(s) { return .Some(.Town(move s)) }
+        if name == "tick" { let t: Option<Tick> = kvasir.remote.Wire.read(body); return match move t { .Some(x) => .Some(.Ticks(move x)), .None => .None } }
         if name != "account" && name != TURNOVER.0 { return .None }
         let m: Option<kvasir.remote.Mail<ToBook, FromBook>> = kvasir.remote.mail(body, reply)
         match move m { .Some(x) => .Some(.Told(move x)), .None => .None }
@@ -169,7 +182,10 @@ fn Shop.handle(mut s: Shop, move e: kvasir.actor.Event<Msg, Wrong>, c: kvasir.ac
     .Ok(if s.rests && !s.saved.is_busy() { .Stop } else { next })
 }
 
-struct Account { saved: kvasir.persist.Saved<Book, PaidIn, kvasir.delivery.Done, Msg>, desk: kvasir.delivery.Desk<Pay, kvasir.remote.Answer<FromBook>>, curious: Vec<kvasir.remote.Answer<FromBook>> = [], rests: bool = false }
+struct Account { saved: kvasir.persist.Saved<Book, PaidIn, kvasir.delivery.Done, Msg>, desk: kvasir.delivery.Desk<Pay, kvasir.remote.Answer<FromBook>>, curious: Vec<kvasir.remote.Answer<FromBook>> = [], rests: bool = false,
+    /// Where it lives and which number it has, if it publishes what it gets, and the cents that it has published last.
+    ticks: Option<kvasir.cluster.Topic<Tick, Msg>> = .None, number: u64 = 0, node: str = "", shown: Option<u64> = .None,
+}
 fn Account.handle(mut b: Account, move e: kvasir.actor.Event<Msg, Wrong>, c: kvasir.actor.Context<Actor, Msg, Wrong>) -> Result<kvasir.actor.Next, Wrong> needs { std.sys.Clock } {
     match move e {
         .Message(.Rest) => b.rests = true
@@ -189,6 +205,12 @@ fn Account.handle(mut b: Account, move e: kvasir.actor.Event<Msg, Wrong>, c: kva
     while b.saved.next_saved() is .Some(done) { b.desk.finished(done) }
     while move b.desk.next_receipt() is .Some(r) { let _ = r.to.give(c, FromBook.Receipt(r.receipt)) }
     if b.saved.is_ready() && !b.saved.is_busy() { for x in move std.mem.take(mut b.curious) { let _ = x.give(c, FromBook.Has { cents: b.saved.state().cents, fees: b.saved.state().fees }) } }
+    if b.ticks is .Some(t) { if b.saved.is_ready() && !b.saved.is_busy() {
+        let cents = b.saved.state().cents
+        // The first time it only remembers what the one before it has published.
+        if b.shown is .Some(x) { if x != cents { let _ = t.publish(c, Tick { account: b.number, cents, from: b.node.clone() }) } }
+        b.shown = .Some(cents)
+    } }
     .Ok(if b.rests && !b.saved.is_busy() { .Stop } else { next })
 }
 
@@ -207,8 +229,19 @@ fn Turnover.handle(mut t: Turnover, move e: kvasir.actor.Event<Msg, Wrong>, c: k
     match t.view.flow(c) { .Ok(n) => .Ok(n), .Err(f) => .Err(.Save(f)) }
 }
 
+/// Shows what is published.
+struct Ticker { ticks: kvasir.cluster.Topic<Tick, Msg>, node: str }
+fn Ticker.handle(t: Ticker, move e: kvasir.actor.Event<Msg, Wrong>, c: kvasir.actor.Context<Actor, Msg, Wrong>) -> Result<kvasir.actor.Next, Wrong> needs { std.sys.Stdio } {
+    match move e {
+        .Started => if !t.ticks.subscribe(c) { return .Err(.Full) }
+        .Message(.Ticks(x)) => std.sys.Stdio.eprintln("${t.node}: tick, account ${x.account} has ${x.cents} cents on ${x.from}")
+        _ => {}
+    }
+    .Ok(.Continue)
+}
+
 /// How many shops there are, how often each of them pays, and how long it waits in between, in milliseconds.
-@derive(Copy, Eq, Show) struct Plan { shops: u64 = 4, payments: u64 = 100, pause: i64 = 250 }
+@derive(Copy, Eq, Show) struct Plan { shops: u64 = 4, payments: u64 = 100, pause: i64 = 250, ticks: bool = false }
 /// The first actor of a program. The cluster belongs to it.
 struct Node {
     settings: kvasir.cluster.Settings, way: kvasir.cluster.Way<Msg>, plan: Plan, town: Option<kvasir.cluster.Town<Msg>> = .None,
@@ -216,7 +249,7 @@ struct Node {
     looks: bool = false, logs: bool = false, asked: Vec<(kvasir.actor.AskId, u64)> = [], found: u64 = 0, sum: u64 = 0,
 }
 enum Actor {
-    Node(Node), Part { part: kvasir.cluster.Part<Msg>, crew: Crew }, Shop(Shop), Account(Account), Turnover(Turnover), Journal(kvasir.persist.Journal<Msg>),
+    Node(Node), Part { part: kvasir.cluster.Part<Msg>, crew: Crew }, Shop(Shop), Account(Account), Turnover(Turnover), Ticker(Ticker), Journal(kvasir.persist.Journal<Msg>),
     /// Connects several nodes in one test.
     Hub(kvasir.remote.Hub<Msg>), Gone,
 }
@@ -227,14 +260,14 @@ layer NoSign: Sign { fn ready() {} }
 layer FileSign(path: str): Sign needs { std.sys.Fs, std.sys.Stdio } { fn ready() { if (try std.sys.Fs.write(path, [])).is_err() { std.sys.Stdio.eprintln("cannot write $path, so nobody sees that this program is ready") } } }
 
 /// What every part of the cluster needs so that it can start shops and accounts.
-@derive(Copy) struct Crew { node: kvasir.actor.Ref<Msg>, journal: kvasir.actor.Ref<Msg>, plan: Plan }
-fn part_of(move part: kvasir.cluster.Part<Msg>, crew: Crew) -> Actor { .Part { part: move part, crew } }
+struct Crew { name: str, node: kvasir.actor.Ref<Msg>, journal: kvasir.actor.Ref<Msg>, plan: Plan }
+fn part_of(move part: kvasir.cluster.Part<Msg>, crew: Crew) -> Actor { .Part { part: move part, crew: crew.clone() } }
 
 fn hire(who: kvasir.cluster.Called<Msg>, crew: Crew) -> Option<Actor> {
     let name = "${who.kind}/${who.name}"
     match who.kind {
         "shop" => .Some(.Shop(Shop { saved: kvasir.persist.Saved.new(STORE, name, crew.journal.narrow(), Purse { out: kvasir.delivery.Outbox.new() }, kvasir.persist.Saving {}, .Some(who.title.clone())), post: kvasir.delivery.Post.new(POST, name), account: who.town.find("account", who.name), plan: crew.plan, level: who.level }))
-        "account" => .Some(.Account(Account { saved: kvasir.persist.Saved.new(STORE, name, crew.journal.narrow(), Book { seen: kvasir.delivery.Inbox.new() }, kvasir.persist.Saving {}, .Some(who.title.clone())), desk: kvasir.delivery.Desk.new() }))
+        "account" => .Some(.Account(Account { saved: kvasir.persist.Saved.new(STORE, name, crew.journal.narrow(), Book { seen: kvasir.delivery.Inbox.new() }, kvasir.persist.Saving {}, .Some(who.title.clone())), desk: kvasir.delivery.Desk.new(), ticks: if crew.plan.ticks { .Some(ticks_of(who.town)) } else { .None }, number: (try std.num.parse_u64(who.name)).ok() ?? 0, node: crew.name.clone() }))
         "turnover" => .Some(.Turnover(Turnover { view: kvasir.persist.View.new(STORE, name, crew.journal.narrow(), Sum {}, kvasir.persist.Viewing { store_after: 1000 }, .Some(who.title.clone())) }))
         _ => .None
     }
@@ -246,9 +279,13 @@ fn Node.handle(mut n: Node, move e: kvasir.actor.Event<Msg, Wrong>, c: kvasir.ac
         .Started => {
             let got: Result<kvasir.actor.Ref<Msg>, kvasir.actor.SpawnRefused<Actor>> = c.spawn(Actor.Journal(if n.logs { kvasir.persist.Journal.logged(kvasir.persist.Journal.new(), log_of_all()) } else { kvasir.persist.Journal.new() }))
             let .Ok(journal) = move got else { return .Err(.Full) }
-            let crew = Crew { node: c.self_ref(), journal, plan: n.plan }
+            let crew = Crew { name: n.settings.node.clone(), node: c.self_ref(), journal, plan: n.plan }
             let town = kvasir.cluster.join(c, n.settings, n.way, { move p: kvasir.cluster.Part<Msg> => part_of(move p, crew) })
             match move town { .Ok(t) => n.town = .Some(move t), .Err(_) => { return .Err(.Full) } }
+            if n.plan.ticks { if n.town is .Some(t) {
+                let ticker: Result<kvasir.actor.Ref<Msg>, kvasir.actor.SpawnRefused<Actor>> = c.spawn(Actor.Ticker(Ticker { ticks: ticks_of(t), node: n.settings.node.clone() }))
+                if ticker.is_err() { return .Err(.Full) }
+            } }
         }
         .Message(.News(x)) => {
             std.sys.Stdio.eprintln("${n.settings.node}: $x")
@@ -307,6 +344,7 @@ fn step(mut a: Actor, move e: kvasir.actor.Event<Msg, Wrong>, c: kvasir.actor.Co
         .Shop(x) => { let s = move x; let next = s.handle(move e, c); a = .Shop(move s); next }
         .Account(x) => { let b = move x; let next = b.handle(move e, c); a = .Account(move b); next }
         .Turnover(x) => { let t = move x; let next = t.handle(move e, c); a = .Turnover(move t); next }
+        .Ticker(t) => { let next = t.handle(move e, c); a = .Ticker(move t); next }
         .Journal(x) => {
             let j = move x
             if move e is .Message(.Store(m)) { j.called(move m, c) }
@@ -328,7 +366,7 @@ fn renew(move a: Actor) -> Actor {
     match move a {
         .Part { part, crew } => .Part { part: part.renewed(), crew }
         .Shop(x) => { let s = move x; let (saved, post) = (s.saved.renewed(), s.post.renewed()); .Shop(Shop { saved: move saved, post: move post, ..s }) }
-        .Account(x) => { let Account { saved, desk, rests, .. } = move x; .Account(Account { saved: saved.renewed(), desk: desk.renewed(), rests }) }
+        .Account(x) => { let b = move x; let (saved, desk) = (b.saved.renewed(), b.desk.renewed()); .Account(Account { saved: move saved, desk: move desk, curious: [], ..b }) }
         .Turnover(x) => { let t = move x; .Turnover(Turnover { view: t.view.renewed() }) }
         .Journal(j) => .Journal(j.renewed())
         other => move other
@@ -373,7 +411,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.D
     // Before anything else, because a thread that is there already would be ended by the signal.
     let signals = match try std.sys.Signals.open([.Int, .Term]) { .Ok(w) => move w, .Err(e) => { std.sys.Stdio.eprintln("cannot wait for signals: $e"); return 1 } }
     let name = std.os.args().get(0) ?? "alone"
-    let plan = Plan { shops: number("MARKET_SHOPS", 4), payments: number("MARKET_PAYMENTS", 100), pause: number("MARKET_PAUSE", 250).to_i64() }
+    let plan = Plan { shops: number("MARKET_SHOPS", 4), payments: number("MARKET_PAYMENTS", 100), pause: number("MARKET_PAUSE", 250).to_i64(), ticks: name != "look" && number("MARKET_TICKER", 0) == 1 }
     // Where the first three are. n4 has the next port, and so on.
     let port = number("MARKET_PORT", 7710)
     let founders = founders_of(std.sys.Env.var("MARKET_FOUNDERS") ?? "n1=127.0.0.1:${port + 1},n2=127.0.0.1:${port + 2},n3=127.0.0.1:${port + 3}")
