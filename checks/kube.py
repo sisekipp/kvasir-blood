@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The market in a small real Kubernetes, with the manifest of `examples/kubernetes`. Pods are killed and come back
 with another address, and then all of them are replaced, while shops go on paying. In the end, every account must have
-got each payment once, and the other pods must still know each other by name.
+got each payment once, the view over all accounts must have the same sum, and the other pods must still know each other by name.
 
     checks/kube.py [SEED]
 
@@ -25,7 +25,7 @@ stringData: {{ key: a key that only this check uses, store: "postgres://postgres
 apiVersion: v1
 kind: ConfigMap
 metadata: {{ name: market }}
-data: {{ MARKET_SHOPS: "{SHOPS}", MARKET_PAYMENTS: "{PAYMENTS}", MARKET_PAUSE: "{int(PAUSE * 1000)}", MARKET_LEASE: "{LEASE * 1000}" }}
+data: {{ MARKET_SHOPS: "{SHOPS}", MARKET_PAYMENTS: "{PAYMENTS}", MARKET_PAUSE: "{int(PAUSE * 1000)}", MARKET_LEASE: "{LEASE * 1000}", MARKET_LOG: "1" }}
 ---
 apiVersion: v1
 kind: Service
@@ -96,9 +96,11 @@ class Kube:
             if uid: self.said[f"{n} {uid}"] = self.ctl("logs", n, check=False)
 
     def look(self):
-        """What the accounts have: cents and fees."""
+        """What the accounts have, cents and fees, and under `all` what the view has."""
         out = run("docker", "exec", self.name, "kubectl", "exec", "market-0", "--", "sh", "-c", "MARKET_NOTES=/tmp/look timeout 40 /market look 2>&1", most=60, check=False)
-        return {int(a): (int(b), int(c)) for a, b, c in re.findall(r"account (\d+) has (\d+) cents and (\d+) in fees", out)}
+        has = {int(a): (int(b), int(c)) for a, b, c in re.findall(r"account (\d+) has (\d+) cents and (\d+) in fees", out)}
+        for b, c in re.findall(r"turnover is (\d+) cents and (\d+) in fees", out): has["all"] = (int(b), int(c))
+        return has
 
     def end(self): run("docker", "rm", "-f", "-v", self.name, check=False)
 
@@ -131,17 +133,17 @@ def play(k, rng):
     if any(p[2] != "kvasir-market:2" for p in k.pods().values()): raise Failed("not everybody was replaced")
     # Now everything has to arrive.
     has, end = {}, time.time() + SECONDS + 60
-    while len(has) < SHOPS or any(c < PAYMENTS for c, _ in has.values()):
+    while len(has) <= SHOPS or any(c < PAYMENTS for c, _ in has.values()) or has["all"] != tuple(map(sum, zip(*(x for i, x in has.items() if i != "all")))):
         if time.time() > end: raise Failed(f"not everything has arrived, but {has} of {PAYMENTS} each")
         has = k.look()
         for i, (c, f) in has.items():
-            if c > PAYMENTS: raise Failed(f"account {i} has {c} cents, but its shop pays only {PAYMENTS} times")
+            if i != "all" and c > PAYMENTS: raise Failed(f"account {i} has {c} cents, but its shop pays only {PAYMENTS} times")
         time.sleep(1)
     time.sleep(2)
     again = k.look()
     if again != has: raise Failed(f"the accounts go on changing: {has}, then {again}")
     k.hear()
-    return (f"ok   kube: {SHOPS * PAYMENTS} payments in Kubernetes, each of them once. Three pods were ready after {there:.0f} s. Each was killed and was back after {min(back):.0f} to {max(back):.0f} s, "
+    return (f"ok   kube: {SHOPS * PAYMENTS} payments in Kubernetes, each of them once, also in the view. Three pods were ready after {there:.0f} s. Each was killed and was back after {min(back):.0f} to {max(back):.0f} s, "
             f"{moved} with another address, and replacing all of them took {update:.0f} s")
 
 

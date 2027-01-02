@@ -46,7 +46,7 @@ priv struct Piece {
 @derive(Eq, Hash, Show)
 pub struct Told<M> { priv what: Answer }
 @derive(Eq, Hash, Show)
-priv enum Answer {
+enum Answer {
     Page { term: u64, records: Vec<Record>, more: bool, logs: bool },
     /// The piece is safe.
     Kept,
@@ -57,8 +57,9 @@ priv enum Answer {
     NoTitle,
     Claimed,
     Refused(StoreError),
-    /// Records of the log. `next` is the one behind them, and the last of all if `end`.
-    News { records: Vec<Record>, next: u64, end: bool },
+    /// Records of the log. `next` is the one behind them, and the last of all if `end`. If other programs write
+    /// as well, `every` is how often to ask again, in nanoseconds. Otherwise it is 0.
+    News { records: Vec<Record>, next: u64, end: bool, every: i64 },
     /// The journal is about to begin again. Ask once more.
     Later,
     /// There is no log, or this place is not in it.
@@ -177,7 +178,8 @@ pub fn Journal.memory<M>(shelf: Shelf = Shelf.new()) -> Journal<M> { Journal { s
 pub fn Journal.logged<M>(move j: Journal<M>, logging: Logging = Logging {}) -> Journal<M> { Journal { diary: [diary_new(logging)], ..j } }
 
 /// How many records of the log each reader in `Logging.until` has not read yet, with its name.
-/// One record belongs to one batch, or to a part of about 1 MiB.
+/// One record belongs to one batch, or to a part of about 1 MiB. If several programs share the store, this is
+/// what was known when a reader of this program last made room.
 pub fn Journal.behind<M>(j: Journal<M>) -> Vec<(str, u64)> {
     let out: Vec<(str, u64)> = []
     for d in j.diary { for i in 0..d.places.len() { out.push((d.logging.until[i].clone(), d.next - std.num.min(d.next, std.num.max(d.first, d.places[i] / PLACES)))) } }
@@ -195,7 +197,7 @@ pub fn Journal.shelf<M>(j: Journal<M>) -> Shelf { if j.shelf is .Some(s) { s.clo
 /// who have nothing at stake do not notice.
 pub fn Journal.renewed<M>(j: Journal<M>) -> Journal<M> {
     let diary: Vec<Diary<M>> = []
-    for d in j.diary { diary.push(diary_new(d.logging)) }
+    for d in j.diary { diary.push(diary_new(d.logging, d.wanted)) }
     Journal { diary, terms: j.terms, life: j.life, owners: j.owners.clone(), teams: j.teams.clone(), batch: j.batch, shelf: j.shelf.clone(), fault: j.fault, ..Journal.new() }
 }
 
@@ -229,7 +231,7 @@ pub fn Journal.called<A: ?Discard + std.Portable + std.Storable, M: std.Portable
         .Follow { who, from, most, waits } => {
             let .Some(r) = reply else { return }
             if j.follow(from, most, waits, c) is .Some(a) { let _ = c.answer(r, Told<M> { what: a.clone() }) }
-            else { j.diary[0].hold(who, move r) }
+            else { j.diary[0].hold(who, if from == Position.now().number { j.diary[0].next } else { from / PLACES }, move r) }
         }
     }
 }
@@ -263,8 +265,7 @@ pub fn Journal.flow<M>(mut j: Journal<M>) -> Result<(), StoreError> needs { Stor
 priv fn Journal.begin<M>(mut j: Journal<M>) needs { Store } fails { StoreError } {
     for turn in 0..5 {
         if j.shelf is .None { Store.reopen()?; j.shares = Store.shares() }
-        if j.shares && j.diary.len() > 0 { fail StoreError.Shared }
-        let all = j.mark_of()?
+        let all = if j.shares { j.mark_shared()? } else { j.mark_of()? }
         match try j.keep(all) { .Ok(_) => { return }, .Err(e) => if !j.shares || turn == 4 { fail e } }
     }
 }
@@ -282,6 +283,8 @@ priv fn Journal.mark_of<M>(mut j: Journal<M>) -> Vec<Change> needs { Store } fai
         if was.kvasir != 1 { fail StoreError.Foreign }
     }
     let all: Vec<Change> = []
+    // A log of several programs goes on, also if there is only one now.
+    if j.diary.len() == 0 && j.latest(WRITERS)? > 1 { j.diary = [diary_new(Logging {}, false)] }
     let from = if j.diary.len() > 0 { j.begin_log(was, last == 0, mut all)? } else { was.from }
     all.push(.Put { name: "", record: Record { number: last + 1, whole: true, body: std.json.encode(Marker { kvasir: 1, from, logs: j.diary.len() > 0 }) } })
     if last > 0 { all.push(.Drop { name: "", first: old[0].number, last }) }
@@ -289,15 +292,107 @@ priv fn Journal.mark_of<M>(mut j: Journal<M>) -> Vec<Change> needs { Store } fai
     all
 }
 
+/// What programs that share a store have agreed on: the log and who needs it. The names have a record of their
+/// own, whose number is the term of `WRITERS` since when they hold.
+const READERS: str = "\u{1}readers"
+/// The same as `mark_of`, if other programs use this store at the same time. Nobody else may have changed anything
+/// of this when it is stored. The numbers and the term make sure of that, and then the journal looks again.
+priv fn Journal.mark_shared<M>(mut j: Journal<M>) -> Vec<Change> needs { Store } fails { StoreError } {
+    if j.diary.len() == 0 { j.diary = [diary_new(Logging {}, false)] }
+    let d = diary_new<M>(j.diary[0].logging, j.diary[0].wanted)
+    // First the term: whoever changes the rest later raises it.
+    let term = j.latest(WRITERS)?
+    let (was, first, last) = j.marker()?
+    let (since, old) = j.readers()?
+    let logs = term > 1 || was.logs
+    let begins = !logs && d.wanted
+    if begins && last > 0 && !d.logging.may_begin_now { fail StoreError.Incomplete }
+    let names: Vec<str> = []
+    for n in old { if !d.logging.without.contains(n) { names.push(n.clone()) } }
+    for n in d.logging.until { if !names.contains(n) { names.push(n.clone()) } }
+    let changed = (logs || begins) && names != old
+    d.term = if begins || changed || logs && term < 2 { std.num.max(term, 1) + 1 } else { std.num.max(term, 1) }
+    d.origin = std.num.max(was.from, 1)
+    let all: Vec<Change> = [if d.term == term { .Under { group: WRITERS, term } } else { .Claim { group: WRITERS, term: d.term } }]
+    if begins { if j.ends()? is .Some(x) {
+        // What is left of an old log goes. One number stays in between, so that a place in the old log is none in the new one.
+        all.push(.Drop { name: LOG, first: x.0, last: x.1 })
+        all.push(.Put { name: LOG, record: Record { number: x.1 + 1, whole: true, body: "[]" } })
+        d.origin = x.1 + 2
+    } else if last > 0 { d.origin = std.num.max(was.from, 1) } }
+    if changed {
+        if since > 0 { all.push(.Drop { name: READERS, first: since, last: since }) }
+        all.push(.Put { name: READERS, record: Record { number: d.term, whole: true, body: std.json.encode(names) } })
+    }
+    all.push(.Put { name: "", record: Record { number: last + 1, whole: true, body: std.json.encode(Marker { kvasir: 1, from: d.origin, logs: d.term > 1 }) } })
+    if last > 0 { all.push(.Drop { name: "", first, last }) }
+    j.life = last + 1
+    d.logging.until = move names
+    d.first = d.origin
+    d.next = d.origin
+    j.diary = [move d]
+    if j.diary[0].term > 1 { j.look_around()? }
+    all
+}
+/// The latest marker, and the numbers of the first and the last one. Programs that begin at once can leave more than one.
+priv fn Journal.marker<M>(j: Journal<M>) -> (Marker, u64, u64) needs { Store } fails { StoreError } {
+    let all = j.look("", 0, 100)?
+    if all.len() == 0 { return (Marker { kvasir: 1 }, 0, 0) }
+    let latest = all[all.len() - 1]
+    let m = match try std.json.decode<Marker>(latest.body) { .Ok(m) => m, .Err(_) => fail StoreError.Foreign }
+    if m.kvasir != 1 { fail StoreError.Foreign }
+    (m, all[0].number, latest.number)
+}
+priv fn Journal.readers<M>(j: Journal<M>) -> (u64, Vec<str>) needs { Store } fails { StoreError } {
+    let r = j.look(READERS, 0, 1)?
+    if r.len() == 0 { return (0, []) }
+    match move try std.json.decode<Vec<str>>(r[0].body) { .Ok(v) => (r[0].number, move v), .Err(_) => fail StoreError.Foreign }
+}
+/// How far everybody in the list is, and where the log begins and ends now.
+priv fn Journal.look_around<M>(mut j: Journal<M>) needs { Store } fails { StoreError } {
+    let places: Vec<u64> = []
+    for n in j.diary[0].logging.until {
+        let r = j.look(n, 0, 1)?
+        places.push(if r.len() > 0 { match try std.json.decode<Place>(r[0].body) { .Ok(p) => p.place, .Err(_) => 0 } } else { 0 })
+    }
+    j.diary[0].places = move places
+    let some = j.look(LOG, 0, 1)?
+    if some.len() > 0 { j.diary[0].first = std.num.max(some[0].number, j.diary[0].origin) }
+    j.diary[0].next = j.end_after(std.num.max(j.diary[0].next, j.diary[0].first))?
+}
+/// The number behind the last record, which is not smaller than this.
+priv fn Journal.end_after<M>(j: Journal<M>, from: u64) -> u64 needs { Store } fails { StoreError } {
+    if j.look(LOG, from, 1)?.len() == 0 { return from }
+    let (low, step) = (from, 1u64)
+    while j.look(LOG, low + step, 1)?.len() > 0 { low += step; step *= 2 }
+    while step > 1 { step /= 2; if j.look(LOG, low + step, 1)?.len() > 0 { low += step } }
+    low + 1
+}
+/// Whether another program has changed what was agreed on. Then this one does the same from now on.
+@cold
+priv fn Journal.learn<M>(mut j: Journal<M>) -> bool needs { Store } fails { StoreError } {
+    let term = j.latest(WRITERS)?
+    if term == j.diary[0].term { return false }
+    j.diary[0].origin = std.num.max((j.marker()?).0.from, 1)
+    j.diary[0].logging.until = (j.readers()?).1
+    j.diary[0].next = std.num.max(j.diary[0].next, j.diary[0].origin)
+    j.look_around()?
+    j.diary[0].term = term
+    true
+}
+
 /// Finds out where the log begins and ends. Answers its first record.
+///
+/// If several programs have kept this log, they have agreed on who needs it.
 priv fn Journal.begin_log<M>(mut j: Journal<M>, was: Marker, is_new: bool, mut all: Vec<Change>) -> u64 needs { Store } fails { StoreError } {
-    let d = diary_new<M>(j.diary[0].logging)
+    let d = diary_new<M>(j.diary[0].logging, j.diary[0].wanted)
+    for n in (j.readers()?).1 { if !d.logging.until.contains(n) && !d.logging.without.contains(n) { d.logging.until.push(n.clone()) } }
     let whole = is_new || was.logs
     if !whole && !d.logging.may_begin_now { fail StoreError.Incomplete }
     d.origin = std.num.max(was.from, 1)
     d.first = d.origin
     d.next = d.origin
-    if j.ends()? is .Some(x) { d.first = x.0; d.next = x.1 + 1 }
+    if j.ends()? is .Some(x) { d.first = std.num.max(x.0, d.origin); d.next = std.num.max(x.1 + 1, d.origin) }
     if !whole {
         // One number stays free, so that a place in the old log is none in the new one.
         if d.next > d.first { all.push(.Drop { name: LOG, first: d.first, last: d.next - 1 }) }
@@ -385,17 +480,18 @@ priv fn Journal.follow<A: ?Discard + std.Portable + std.Storable, M: std.Portabl
 ) -> Option<Answer> from {} needs { Store } {
     if j.diary.len() == 0 { return .Some(.NoLog) }
     if j.broken is .Some(_) { return .Some(.Later) }
+    if j.shares { return j.follow_shared(from, most, waits, c) }
     let next = j.diary[0].next
     let at = if from == 0 { j.diary[0].origin } else if from == Position.now().number { next } else { from / PLACES }
     if at < j.diary[0].first || at > next { return .Some(.Missing) }
-    if at == next { return if waits { .None } else { .Some(.News { records: [], next, end: true }) } }
+    if at == next { return if waits { .None } else { .Some(.News { records: [], next, end: true, every: 0 }) } }
     let found = try j.pages(at, most)
     match move found {
         .Ok(records) => {
             let n = records.len()
             if n == 0 { return .Some(.Refused(.Damaged)) }
             let after = records[n - 1].number + 1
-            return .Some(.News { records: move records, next: after, end: after == next })
+            return .Some(.News { records: move records, next: after, end: after == next, every: 0 })
         }
         .Err(e) => {
             if e == StoreError.Damaged { return .Some(.Refused(e)) }
@@ -403,6 +499,38 @@ priv fn Journal.follow<A: ?Discard + std.Portable + std.Storable, M: std.Portabl
             return .Some(.Later)
         }
     }
+}
+/// The same with other programs. They write as well, so the store knows best what there is.
+priv fn Journal.follow_shared<A: ?Discard + std.Portable + std.Storable, M: std.Portable + std.Storable + Messages, F: std.Portable + std.Storable>(
+    mut j: Journal<M>, from: u64, most: u64, waits: bool, c: kvasir.actor.Context<A, M, F>,
+) -> Option<Answer> from {} needs { Store } {
+    j.pages_shared(from, most, waits) catch {
+        StoreError.Damaged => .Some(.Refused(.Damaged))
+        e => { j.break_down(e, c); .Some(.Later) }
+    }
+}
+fn Journal.pages_shared<M>(mut j: Journal<M>, from: u64, most: u64, waits: bool) -> Option<Answer> from {} needs { Store } fails { StoreError } {
+    // Somebody else may have turned it on.
+    if j.diary[0].term < 2 && !j.learn()? { return .Some(.NoLog) }
+    let every = j.diary[0].logging.look_every.ns
+    if from == Position.now().number {
+        j.diary[0].next = j.end_after(j.diary[0].next)?
+        return if waits { .None } else { .Some(.News { records: [], next: j.diary[0].next, end: true, every }) }
+    }
+    let at = if from == 0 { j.diary[0].origin } else { from / PLACES }
+    if at < j.diary[0].origin { return .Some(.Missing) }
+    let records = j.look(LOG, at, most)?
+    let n = records.len()
+    if n == 0 {
+        if waits { return .None }
+        // The last record always stays, so there is one in front of the end.
+        if at > j.diary[0].origin && j.look(LOG, at - 1, 1)?.len() == 0 { return .Some(.Missing) }
+        return .Some(.News { records: [], next: at, end: true, every })
+    }
+    // What comes before it was removed.
+    if records[0].number != at { return .Some(.Missing) }
+    j.diary[0].next = std.num.max(j.diary[0].next, at + n)
+    .Some(.News { records: move records, next: at + n, end: n < most, every })
 }
 priv fn Journal.pages<M>(j: Journal<M>, from: u64, most: u64) -> Vec<Record> from {} needs { Store } fails { StoreError } {
     let known = j.diary[0].remembers(from, most)
@@ -455,6 +583,9 @@ priv fn Journal.part<A: ?Discard + std.Portable + std.Storable, M: std.Portable 
         if j.is_lost(team) is .None { changes.push(move x) }
     }
     j.changes = move changes
+    let gone: Vec<u64> = []
+    for i in 0..j.teams.all.len() { if j.teams.all[i].lost is .Some(_) { gone.push(i) } }
+    j.diary[0].without(gone)
     let sides = std.mem.take(mut j.sides)
     let i: u64 = 0
     for r in j.waiting() {
@@ -478,9 +609,15 @@ priv fn Journal.take<M>(mut j: Journal<M>, move p: Piece) -> Result<u64, Answer>
     for r in records { j.bytes += r.body.len(); j.changes.push(.Put { name: name.clone(), record: r.clone() }) }
     if j.diary.len() > 0 {
         let had = j.diary[0].page.len()
-        if forgets && before > 0 { j.diary[0].write(name, before, .None) }
-        for i in 0..replaced.len() { j.diary[0].write(name, last + 1 + i - replaced.len(), .Some(replaced[i])) }
-        for r in records { if !r.whole { j.diary[0].write(name, r.number, .Some(r.body)) } }
+        if j.shares {
+            if forgets && before > 0 { j.diary[0].write_for(o.team, name, before, .None) }
+            for i in 0..replaced.len() { j.diary[0].write_for(o.team, name, last + 1 + i - replaced.len(), .Some(replaced[i])) }
+            for r in records { if !r.whole { j.diary[0].write_for(o.team, name, r.number, .Some(r.body)) } }
+        } else {
+            if forgets && before > 0 { j.diary[0].write(name, before, .None) }
+            for i in 0..replaced.len() { j.diary[0].write(name, last + 1 + i - replaced.len(), .Some(replaced[i])) }
+            for r in records { if !r.whole { j.diary[0].write(name, r.number, .Some(r.body)) } }
+        }
         // Records that are full are few, so this is close enough.
         j.bytes += j.diary[0].page.len().saturating_sub(had)
         if read is .Some(at) { for i in 0..j.diary[0].places.len() { if j.diary[0].logging.until[i] == name { j.diary[0].places[i] = at } } }
@@ -500,9 +637,9 @@ priv fn Journal.commit<A: ?Discard + std.Portable + std.Storable, M: std.Portabl
     mut j: Journal<M>, c: kvasir.actor.Context<A, M, F>,
 ) needs { Store } {
     if j.waits.len() == 0 || j.broken is .Some(_) { return }
+    if j.shares { return j.commit_shared(c) }
     let changes: Vec<Change> = []
     for t in j.teams.all { if t.batch == j.batch && t.lost is .None { changes.push(.Under { group: t.group.clone(), term: t.term }) } }
-    let titles = changes.len()
     for x in move std.mem.take(mut j.changes) { changes.push(move x) }
     let pages: Vec<Record> = []
     let old: Option<(u64, u64)> = .None
@@ -517,19 +654,75 @@ priv fn Journal.commit<A: ?Discard + std.Portable + std.Storable, M: std.Portabl
             j.kept(c)
             if old is .Some(x) { j.diary[0].first = x.1 + 1 }
             if pages.len() > 0 {
-                for h in move std.mem.take(mut j.diary[0].held) { let _ = c.answer(move h.reply, Told<M> { what: .News { records: [pages[0].clone()], next: pages[0].number + 1, end: pages.len() == 1 } }) }
+                for h in move std.mem.take(mut j.diary[0].held) { let _ = c.answer(move h.reply, Told<M> { what: .News { records: [pages[0].clone()], next: pages[0].number + 1, end: pages.len() == 1, every: 0 } }) }
                 j.diary[0].keep(pages)
             }
-        }
-        // Somebody was replaced. The others must not suffer from it.
-        .Err(.Outdated) if titles > 0 && j.diary.len() == 0 => {
-            let i: u64 = 0
-            for x in move changes { if i >= titles { j.changes.push(move x) }; i += 1 }
-            if !j.part(c) { j.break_down(.Failed, c) } else if j.waits.len() > 0 { j.commit(c) } else { j.kept(c) }
         }
         .Err(e) => j.break_down(e, c)
     }
 }
+/// The same if other programs use the store.
+priv fn Journal.commit_shared<A: ?Discard + std.Portable + std.Storable, M: std.Portable + std.Storable + Messages, F: std.Portable + std.Storable>(
+    mut j: Journal<M>, c: kvasir.actor.Context<A, M, F>,
+) needs { Store } {
+    let logs = j.diary[0].term > 1
+    let changes: Vec<Change> = [.Under { group: WRITERS, term: j.diary[0].term }]
+    for t in j.teams.all { if t.batch == j.batch && t.lost is .None { changes.push(.Under { group: t.group.clone(), term: t.term }) } }
+    let titles = changes.len()
+    for x in move std.mem.take(mut j.changes) { changes.push(move x) }
+    let end = changes.len()
+    if logs { for b in j.diary[0].bodies() { changes.push(.Next { name: LOG, body: b.clone() }) } }
+    let news = changes.len() > end
+    match try j.keep(changes) {
+        .Ok(_) => {
+            j.diary[0].blank()
+            j.kept(c)
+            let after = try j.after_shared(news, c)
+            if after is .Err(e) { j.break_down(e, c) }
+        }
+        // Somebody was replaced, or the log has changed. Nobody else must suffer from it.
+        .Err(.Outdated) => {
+            let i: u64 = 0
+            for x in move changes { if i >= titles && i < end { j.changes.push(move x) }; i += 1 }
+            let same = match try j.learn() { .Ok(changed) => !changed, .Err(e) => { j.break_down(e, c); return } }
+            if same && !j.part(c) { j.break_down(.Failed, c) } else if j.waits.len() > 0 { j.commit_shared(c) } else { j.diary[0].blank(); j.kept(c) }
+        }
+        .Err(e) => { j.diary[0].blank(); j.break_down(e, c) }
+    }
+}
+/// After a batch: tells the readers of this program, and removes what nobody needs any more.
+priv fn Journal.after_shared<A: ?Discard + std.Portable + std.Storable, M: std.Portable + std.Storable + Messages, F: std.Portable + std.Storable>(
+    mut j: Journal<M>, news: bool, c: kvasir.actor.Context<A, M, F>,
+) needs { Store } fails { StoreError } {
+    if news && j.diary[0].held.len() > 0 {
+        for h in move std.mem.take(mut j.diary[0].held) {
+            let some = try j.look(LOG, h.at, 1)
+            let what: Answer = match move some {
+                .Ok(r) => .News { next: h.at + r.len(), end: false, every: j.diary[0].logging.look_every.ns, records: move r }
+                .Err(_) => .Later
+            }
+            let _ = c.answer(move h.reply, Told<M> { what: move what })
+        }
+    }
+    if j.diary[0].places.len() == 0 { return }
+    let most: u64 = 0
+    for p in j.diary[0].places { most = std.num.max(most, p / PLACES) }
+    if most < j.diary[0].tidied + TIDY { return }
+    j.look_around()?
+    j.diary[0].tidied = most
+    let to = j.diary[0].next - 1
+    for p in j.diary[0].places { to = std.num.min(to, p / PLACES) }
+    let some = j.look(LOG, 0, 1)?
+    if some.len() == 0 || some[0].number >= to { return }
+    // Another program may have done it, or has changed who needs the log. Then it is done the next time.
+    match try j.keep([.Under { group: WRITERS, term: j.diary[0].term }, .Drop { name: LOG, first: some[0].number, last: to - 1 }]) {
+        .Ok(_) => j.diary[0].first = to
+        .Err(.Outdated) => {}
+        .Err(e) => fail e
+    }
+}
+/// Old records are removed when a reader of this program has read so many more.
+const TIDY: u64 = 16
 priv fn Journal.kept<A: ?Discard + std.Portable + std.Storable, M: std.Portable + std.Storable + Messages, F: std.Portable + std.Storable>(
     mut j: Journal<M>, c: kvasir.actor.Context<A, M, F>,
 ) {

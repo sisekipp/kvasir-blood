@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """A cluster of four real programs with one PostgreSQL. Shops pay into accounts, and everybody lives on some
 node. Meanwhile nodes are killed, stopped for longer than their lease, sent away in an orderly way, cut off,
-and lose their folders. In the end, every account must have got each payment of its shop once.
+and lose their folders. In the end, every account must have got each payment of its shop once, and the view over
+the events of all of them must have the same sum.
 
     KVASIR_POSTGRES=... checks/town.py [SECONDS] [SEED]
 
@@ -50,10 +51,11 @@ class Town:
         self.nodes = [Node(self, n) for n in NODES]
         self.said, self.lock, self.did = [], threading.Lock(), {}
         self.pay = int(seconds / 0.25)
+        self.logs, self.turnover = True, None
 
     def env(self, notes):
         return {**os.environ, "MARKET_STORE": os.environ["KVASIR_POSTGRES"], "MARKET_NOTES": notes, "MARKET_PORT": str(self.base), "MARKET_LISTEN": str(self.base + 10),
-                "MARKET_SHOPS": str(SHOPS), "MARKET_PAYMENTS": str(self.pay), "MARKET_PAUSE": "200", "MARKET_LEASE": str(int(LEASE * 1000))}
+                "MARKET_SHOPS": str(SHOPS), "MARKET_PAYMENTS": str(self.pay), "MARKET_PAUSE": "200", "MARKET_LEASE": str(int(LEASE * 1000)), "MARKET_LOG": str(int(self.logs))}
 
     def hear(self, name, start, line):
         with self.lock: self.said.append((time.time(), name, start, line))
@@ -69,16 +71,20 @@ class Town:
         raise Failed(f"{who} has not said {what} within {most} s")
 
     def look(self, most):
-        """What the accounts have. None if they do not all answer in time."""
+        """What the accounts have, and the view in `turnover`. None if they do not all answer in time."""
         p = subprocess.Popen([self.program, "look"], env=self.env(f"{self.where}/look"), stderr=subprocess.PIPE, text=True)
         try: out = p.communicate(timeout=most)[1]
         except subprocess.TimeoutExpired: p.kill(); p.communicate(); return None
         has = {int(a): int(b) for a, b in re.findall(r"account (\d+) has (\d+) cents", out)}
-        return has if len(has) == SHOPS else None
+        self.turnover = next((int(x) for x in re.findall(r"turnover is (\d+) cents", out)), None)
+        return has if len(has) == SHOPS and (self.turnover is not None or not self.logs) else None
 
     def judge(self, has):
         for i, n in has.items():
             if n > self.pay: raise Failed(f"account {i} has {n} cents, but its shop pays only {self.pay} times")
+        if self.logs and self.turnover > SHOPS * self.pay: raise Failed(f"the view has {self.turnover} cents, but there are only {SHOPS * self.pay}")
+
+    def whole(self, has): return all(x == self.pay for x in has.values()) and (not self.logs or self.turnover == SHOPS * self.pay)
 
     def note(self, what): self.did[what] = self.did.get(what, 0) + 1
 
@@ -135,13 +141,13 @@ class Town:
                 has = self.look(20)
                 if has:
                     self.judge(has)
-                    if all(x == self.pay for x in has.values()): break
+                    if self.whole(has): break
                 time.sleep(0.5)
-            else: raise Failed(f"not everything has arrived, but {has} of {self.pay} each")
+            else: raise Failed(f"not everything has arrived, but {has} of {self.pay} each, and {self.turnover} in the view")
             time.sleep(2)
             has = self.look(30)
             if has is None: raise Failed("the accounts do not answer any more")
-            self.judge(has)
+            if not self.whole(has): raise Failed(f"it goes on changing: {has}, and {self.turnover} in the view")
             for n in self.nodes: n.p.send_signal(signal.SIGTERM)
             for n in self.nodes:
                 try:
@@ -152,7 +158,7 @@ class Town:
                 if n.runs(): n.kill()
         did = ", ".join(f"{k} {v}" for k, v in sorted(self.did.items()))
         middle = lambda x: f"{sorted(x)[len(x) // 2]:.1f} s, at most {max(x):.1f} s" if x else "never"
-        return f"ok   town: {did}. {SHOPS * self.pay} payments, each has arrived once. Others noticed a dead node after {middle(self.over)}, with a lease of {LEASE:.0f} s. Leaving took {middle(self.left)}"
+        return f"ok   town: {did}. {SHOPS * self.pay} payments, each has arrived once{', also in the view' if self.logs else ''}. Others noticed a dead node after {middle(self.over)}, with a lease of {LEASE:.0f} s. Leaving took {middle(self.left)}"
 
 
 class Failed(Exception): pass

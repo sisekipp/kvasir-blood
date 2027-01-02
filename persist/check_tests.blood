@@ -19,6 +19,8 @@ enum Flaw {
     Prefix,
     /// Does not look at the term, or loses it.
     Anybody, NoTerm,
+    /// Leaves out a number of the log, or begins it anew.
+    Skips, Repeats,
 }
 /// Refuses every tenth batch.
 layer Bad(flaw: Flaw): Store {
@@ -30,7 +32,7 @@ layer Bad(flaw: Flaw): Store {
     }
     fn read(name: str, from: u64, most: u64) -> Vec<Record> fails { StoreError } { all.with { mut s => bad_read(flaw, s.0, name, from, most) } }
     fn reopen() fails { StoreError } { if flaw is .Early { all.with { mut s => s.0 = s.1.clone() } } }
-    fn shares() -> bool { false }
+    fn shares() -> bool { flaw is .Skips || flaw is .Repeats }
 }
 fn new_bad() -> std.sync.Mutex<(Shelf, Shelf, u64)> { std.sync.Mutex.new((Shelf.new(), Shelf.new(), 0u64)) }
 fn drop_bad(move m: std.sync.Mutex<(Shelf, Shelf, u64)>) { let _ = m.into_inner() }
@@ -47,6 +49,11 @@ fn bad_append(flaw: Flaw, mut s: (Shelf, Shelf, u64), changes: [Change]) -> bool
         .Wipes => { for c in changes { if c is .Drop { name, .. } { for r in s.0.read(name, 0, 9999) { let _ = s.0.apply([.Drop { name: name.clone(), first: r.number, last: r.number }]) } } else { let _ = s.0.apply([c.clone()]) } }; true }
         .Cuts => { for c in changes { let _ = s.0.apply([match c { .Put { name, record } if record.body.len() > 50_000 => .Put { name: name.clone(), record: Record { body: "cut", ..record.clone() } }, _ => c.clone() }]) }; true }
         .Anybody | .NoTerm => { let some: Vec<Change> = []; for c in changes { if !(c is .Under { .. }) && !(flaw is .NoTerm && c is .Claim { .. }) { some.push(c.clone()) } }; s.0.apply(some[0..]) || flaw is .Anybody }
+        .Skips | .Repeats => {
+            let some: Vec<Change> = []
+            for c in changes { if c is .Next { name, body } { let r = s.0.read(name, 0, 9999); let n = if r.len() == 0 { 1 } else if flaw is .Skips { r[r.len() - 1].number + 2 } else { r.len() }; some.push(.Put { name: name.clone(), record: Record { number: n, whole: false, body: body.clone() } }) } else { some.push(c.clone()) } }
+            s.0.apply(some[0..])
+        }
         _ => s.0.apply(changes)
     }
 }
@@ -74,7 +81,7 @@ test "check: failures alone are no reason" {
 
 test "check: every flaw is found" {
     let left: Vec<str> = []
-    for (name, flaw) in [("half", Flaw.Half), ("half and a failure", .HalfFailed), ("keeps", .Keeps), ("wipes", .Wipes), ("early", .Early), ("few", .Few), ("turned", .Turned), ("cuts", .Cuts), ("prefix", .Prefix), ("anybody", .Anybody), ("no term", .NoTerm)] {
+    for (name, flaw) in [("half", Flaw.Half), ("half and a failure", .HalfFailed), ("keeps", .Keeps), ("wipes", .Wipes), ("early", .Early), ("few", .Few), ("turned", .Turned), ("cuts", .Cuts), ("prefix", .Prefix), ("anybody", .Anybody), ("no term", .NoTerm), ("skips", .Skips), ("repeats", .Repeats)] {
         let found = false
         for seed in 0..10u64 {
             let tape = std.tape.fresh(seed)

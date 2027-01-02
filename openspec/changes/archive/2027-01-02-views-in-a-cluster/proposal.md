@@ -2,7 +2,7 @@
 
 ## Why
 
-How much money is in all accounts together? With one program, a [view](../../../persist/README.md#the-events-of-all-actors) knows that, because the journal keeps a log of the events of all actors. In a cluster there is no such log: each program would only write down its own events. So whoever grows from one program to three loses all views.
+How much money is in all accounts together? With one program, a [view](../../../../persist/README.md#the-events-of-all-actors) knows that, because the journal keeps a log of the events of all actors. In a cluster there is no such log: each program would only write down its own events. So whoever grows from one program to three loses all views.
 
 ## What Changes
 
@@ -12,7 +12,7 @@ How much money is in all accounts together? With one program, a [view](../../../
 - The log belongs to the store. When one program turns it on, all of them write it. A program that does not know about it is refused instead of leaving a gap.
 - The list of readers that need the log belongs to the store as well, so an old program cannot remove what a new view still needs.
 - The market example gets a view with the turnover of all shops, and the checks compare it with the payments.
-- **BREAKING** for those who have written their own store: `append` also gives out the numbers of the log.
+- **BREAKING** for those who have written their own store that several programs share: it also gives out the numbers of the log. A `match` over `StoreError` or `Change` has one more case.
 
 **Out of scope**
 
@@ -40,7 +40,7 @@ None.
 
 ## Impact
 
-- `persist`: the journal keeps a log in a shared store, `View.new` and `Reader.named` take a title, `Store.append` changes, `check_store` checks more
+- `persist`: the journal keeps a log in a shared store, `View.new` and `Reader.named` take a title, `Change` has `Next`, `check_store` checks more
 - `persist_postgres`: `Shared` gives out the numbers of the log
 - `cluster`: nothing in the code, a view is an actor in `Settings.always`. The guide shows it
 - `examples/market`, `checks/roll.py`, `checks/town.py`, `checks/kube.py`: a view of the turnover

@@ -27,8 +27,10 @@ pub struct View<S, M> {
 
 /// Stores its state under `name`, which no actor uses, and begins with `blank` if there is nothing.
 /// `key` is the number of a timer that nothing else in this actor uses.
-pub fn View.new<S: std.Clone, M>(key: u64, name: str, journal: kvasir.actor.Ref<Call<M>>, blank: S, viewing: Viewing = Viewing {}) -> View<S, M> {
-    View { viewing, reader: Reader.new(key, journal, viewing.from), saved: Saved.new(key, name, journal, Bookmark<S> { place: viewing.from.number, state: blank.clone() }), since: 0 }
+///
+/// If several programs share the store, it needs a `title`. An actor of a cluster passes on the one that it was given.
+pub fn View.new<S: std.Clone, M>(key: u64, name: str, journal: kvasir.actor.Ref<Call<M>>, blank: S, viewing: Viewing = Viewing {}, title: Option<Title> = .None) -> View<S, M> {
+    View { viewing, reader: Reader.new(key, journal, viewing.from), saved: Saved.new(key, name, journal, Bookmark<S> { place: viewing.from.number, state: blank.clone() }, Saving {}, title), since: 0 }
 }
 /// For `renew`: the same again. It goes on with the state that was stored last.
 pub fn View.renewed<S: std.Clone, M>(v: View<S, M>) -> View<S, M> { View { viewing: v.viewing, reader: v.reader.renewed(), saved: v.saved.renewed(), since: 0 } }

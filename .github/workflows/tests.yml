@@ -53,6 +53,8 @@ jobs:
       - name: A database for each of them
         run: for d in kill deliver town roll; do psql "$SERVER/postgres" -c "CREATE DATABASE $d"; done
       - run: KVASIR_POSTGRES="$SERVER/kill?sslmode=disable" python3 checks/kill.py
+      - run: python3 checks/crash.py
+        if: ${{ !cancelled() }}
       - run: python3 checks/cut.py
         if: ${{ !cancelled() }}
       - run: KVASIR_POSTGRES="$SERVER/deliver?sslmode=disable" python3 checks/deliver.py

@@ -36,7 +36,7 @@ an actor: with its own memory and its own clock, and it talks to others only by 
 - **State that survives the end of the program.** An answer goes out when everything before it is safe on the disk. You choose where:
   files, SQLite, PostgreSQL or a store of your own. [How](persist/README.md).
 - **Views over all actors.** What is the sum of all accounts? An actor adds up the events of all others, and counts each one exactly
-  once, whatever crashes. [How](persist/README.md#the-events-of-all-actors).
+  once, whatever crashes. In a cluster it follows the actors of all programs. [How](persist/README.md#the-events-of-all-actors).
 - **Actors in several programs.** Tell, ask and watch an actor on another machine. If the connection breaks for a moment, nobody
   notices, and nothing arrives twice. If the other program is gone, everybody is told. [How](remote/README.md).
 - **Messages that are kept until they are finished.** A shop and a bank that store what they have can both be killed at any moment, and
@@ -145,6 +145,7 @@ of 1 µs for each element is done almost 4 times as fast.
 **Persistence.** A thousand actors that each wait until their event is safe store 470,000 events per second in files, 170,000 in
 PostgreSQL and 120,000 in SQLite. A recovery reads between one and four million events per second.
 If a view follows all of them, storing is 5 to 15% slower. The view knows of an event a few microseconds after it is safe.
+For three programs with one log and one view it is about 20% slower, and events of other programs take 0.05 seconds.
 
 **Between two programs.** On one machine, two lanes carry 1.6 million messages per second, and four carry 2.2 million. With a
 thousand questions at the same time, 0.5 million per second are answered. A single one takes 0.1 ms.
@@ -175,7 +176,7 @@ The designs of [the core](openspec/changes/archive/2026-12-29-actor-core/design.
 
 ## How it is tested
 
-Blood's [`verify`](https://github.com/anomalyco/blood/tree/HEAD/pkg/verify) explores every reachable state of sixteen models,
+Blood's [`verify`](https://github.com/anomalyco/blood/tree/HEAD/pkg/verify) explores every reachable state of seventeen models,
 up to 819,592 of them: the life cycle, the scheduler, watching, asking, timers, streams, the journal and its log, a session between two
 programs, and reliable delivery. It checks the code against the first one in 82,085 steps, and also against those of asking, timers,
 streams, the journal, its log, the session, reliable delivery, moving in a cluster, and two programs with one store.
@@ -186,13 +187,13 @@ restarts, and three more came to light in streams. They are described in the des
 
 The stores lose their power on a simulated disk thousands of times, at random operations, and programs with real files, SQLite and
 PostgreSQL are killed in the middle of their work, again and again. Everything they had called safe was there afterwards, and
-a view had counted each event once.
+a view had counted each event once. PostgreSQL itself is stopped in the middle as well, while three programs store in it.
 
 Two real programs send each other payments while one of them is killed or stopped, or the connection is cut. In more than a million
 payments none arrived twice or out of order, and none was lost in silence.
 
 Four programs of a cluster are killed, stopped, cut off from each other, replaced and deprived of their folders, while shops pay into accounts.
-Every payment counted once. In thousands of random courses, nobody ever voted twice, no actor lived twice, and nothing that was agreed on got lost.
+Every payment counted once, also in a view over all accounts. In thousands of random courses, nobody ever voted twice, no actor lived twice, and nothing that was agreed on got lost.
 
 With reliable delivery, shops and banks in two programs are killed hundreds of times, and both store. In the end, each bank has exactly what its
 shop has paid.

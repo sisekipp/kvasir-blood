@@ -61,6 +61,13 @@ pub fn Trial.life(mut t: Trial, mut tape: std.Tape, steps: u64) -> Option<str> n
                 let outdated = terms(now, mut batch, mut tape)
                 let _ = after.apply(batch[0..])
                 for _ in 0..1 + tape.pick(4) { grow(mut after, mut batch, mut tape) }
+                // Sometimes the log has records already, and sometimes none, or none any more.
+                if Store.shares() && tape.pick(2) == 0 {
+                    let more: Vec<Change> = []
+                    for _ in 0..1 + tape.pick(3) { more.push(.Next { name: LOG, body: body_at(mut tape) }) }
+                    let _ = after.apply(more[0..])
+                    for c in more { batch.push(c.clone()) }
+                }
                 if outdated {
                     match try Store.append(batch[0..]) {
                         .Ok(_) => { return .Some("somebody whose term is over could store") }

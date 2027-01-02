@@ -139,6 +139,7 @@ priv fn write_all(mut db: bsqlite.Database, mut put: bsqlite.Statement, before: 
                 let gone = db.returning_params("DELETE FROM kvasir_record WHERE name = ? AND number BETWEEN ? AND ? RETURNING checksum", [bsqlite.OwnedVal.text(name), .Int(first.to_i64()), .Int(last.to_i64())])?
                 for i in 0..gone.len() { if gone.cell(i, 0) is .Some(.Int(sum)) { t = Total { records: t.records - 1, checksum: t.checksum ^ sum } } }
             }
+            .Next { .. } => fail bsqlite.Error.Unsupported
             .Claim { .. } | .Under { .. } => {}
         }
     }
