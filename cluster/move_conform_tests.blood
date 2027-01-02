@@ -71,7 +71,7 @@ impl verify.Sut<Trip, TripDeed> for Removal {
             let habits = Habits { rest: 40 * MS, end: hour, wait: hour, most: 100 }
             o.places[i] = o.r.start(Ua.Part { node: "n$i", part: Part<Um> { one: .Place(Box.new(place_new(0, o.halls[i].self_ref(), habits, []))) }, news: [] })
         }
-        let town = Town<Um> { hall: o.halls[0].self_ref(), places: kvasir.actor.Refs.of([o.places[0]]) }
+        let town = Town<Um> { hall: o.halls[0].self_ref(), board: o.halls[0].self_ref(), places: kvasir.actor.Refs.of([o.places[0]]) }
         for k: u8 in 0..2 { o.tell(k, Say<Um> { what: Box.new(What<Um>.Town(town.clone())) }); let _ = o.learn(k) }
     }
     fn apply(mut o: Self, a: TripDeed) fails { verify.Refused } {

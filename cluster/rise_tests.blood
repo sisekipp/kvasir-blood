@@ -87,7 +87,7 @@ impl kvasir.testkit.Scene<Labs, Ua, Um, Uf> for Ascent {
     fn begin(_t: Self, r: kvasir.actor.Rehearsal<Labs, Ua, Um, Uf>) {
         let script: kvasir.actor.Ref<Say<Um>> = r.start(Ua.Script(Script { levels: [1, 2, 3] }))
         let place: kvasir.actor.Ref<Say<Um>> = r.start(Ua.Part { node: "n1", part: Part<Um> { one: .Place(Box.new(place_new(0, script, Habits { rest: 0, end: 1000 * MS, wait: 1000 * MS, most: 10 }, []))) }, news: [] })
-        let town = Town<Um> { hall: script, places: kvasir.actor.Refs.of([place]) }
+        let town = Town<Um> { hall: script, board: script, places: kvasir.actor.Refs.of([place]) }
         let _ = r.me().tell(place, Say<Um> { what: Box.new(What<Um>.Town(town.clone())) }).is_ok()
         let to: Someone<Deal, Seen, Um> = town.find("till", "anna")
         for d in [Deal.Pay { n: 1 }, .Pay { n: 2 }, .Pay { n: 3 }] { let _ = to.tell(r.me(), d.clone()).is_ok() }

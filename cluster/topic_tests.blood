@@ -1,0 +1,108 @@
+/// What subscribers of a topic get, in one program and in several.
+namespace kvasir.cluster
+
+fn listens(r: kvasir.actor.Rehearsal<Labs, Ua, Um, Uf>, node: str, t: Town<Um>, names: [str]) -> kvasir.actor.Ref<Um> { r.start(Ua.Ear(Ear { node: node.clone(), town: t.clone(), names: names.to_vec() })) }
+/// What each of them has got, in the order of their start.
+fn heard_all(r: kvasir.actor.Rehearsal<Labs, Ua, Um, Uf>) -> Vec<Vec<u64>> { let out: Vec<(str, Vec<u64>)> = []; for s in r.picture().states() { if s is .Ear(x) { out.push((x.node.clone(), x.got.clone())) } }; out.sort_by({ a, b => a.0.cmp(b.0) }); let all: Vec<Vec<u64>> = []; for (_, g) in out { all.push(g.clone()) }; all }
+fn say_price(r: kvasir.actor.Rehearsal<Labs, Ua, Um, Uf>, t: Town<Um>, name: str, n: u64) -> bool { let to: Topic<Deal, Um> = t.topic("price", name); to.publish(r.me(), Deal.Pay { n }).is_ok() }
+fn wall_of(r: kvasir.actor.Rehearsal<Labs, Ua, Um, Uf>, node: str) -> Option<Board<Um>> { for s in r.picture().states() { if s is .Part { node: n, part, .. } { if n == node { if part.one is .Board(b) { return .Some(b.view().to_owned()) } } } }; .None }
+fn all_settled(r: kvasir.actor.Rehearsal<Labs, Ua, Um, Uf>) -> bool { for s in r.picture().states() { if s is .Part { part, .. } { if part.one is .Board(b) { if !b.view().is_settled() { return false } } } }; true }
+
+test "topic: one program alone, and every subscriber gets each message once" {
+    let r = lab(64)
+    let _ = add_alone(r, 4)
+    r.advance(secs(3))
+    let .Some(t) = town_of(r, "n1") else { assert false; return }
+    assert say_price(r, t, "bread", 1)
+    let a = listens(r, "a", t, ["bread"])
+    // The same topic twice is only one subscription.
+    let b = listens(r, "b", t, ["bread", "milk", "bread"])
+    r.settle()
+    for i in 2..5 { assert say_price(r, t, "bread", i) }
+    assert say_price(r, t, "milk", 9) && say_price(r, t, "beer", 10)
+    r.settle()
+    assert heard_all(r) == [[2, 3, 4], [2, 3, 4, 9]]
+    // One that is started again stays, and one that has taken it back gets nothing.
+    let _ = r.me().tell(a, Um.Heard(.Fail))
+    let _ = r.me().tell(b, Um.Go)
+    r.settle()
+    r.advance(secs(1))
+    assert say_price(r, t, "bread", 5) && say_price(r, t, "milk", 5)
+    r.settle()
+    assert heard_all(r) == [[2, 3, 4, 5], [2, 3, 4, 9]]
+    let _ = r.me().tell(a, Um.Heard(.End))
+    r.settle()
+    let .Some(x) = wall_of(r, "n1") else { assert false; return }
+    assert x.topics.all.len() == 0 && x.who.all.len() == 0
+    r.close()
+}
+
+test "topic: three programs, and one message for each of them" {
+    let r = lab(256)
+    let .Some(t) = trio(r) else { assert false; return }
+    for i in 0..5 { let _ = listens(r, "a$i", t.a, ["bread"]) }
+    for i in 0..5 { let _ = listens(r, "b$i", t.b, ["bread"]) }
+    r.settle()
+    // Nobody has to wait for a beat.
+    for i in 0..10 { assert say_price(r, t.a, "bread", i); assert say_price(r, t.c, "milk", 99) }
+    r.settle()
+    let all = heard_all(r)
+    assert all.len() == 10
+    for g in all { assert g == [0, 1, 2, 3, 4, 5, 6, 7, 8, 9] }
+    let (.Some(a), .Some(d)) = (wall_of(r, "n1"), wall_of(r, "n3")) else { assert false; return }
+    // Only those who want to hear it are sent anything.
+    for f in a.friends { assert f.talk.hears.all.len() == (if f.name == "n2" { 1 } else { 0 }) }
+    for f in d.friends { assert f.talk.hears.all.contains("price/bread") && !f.talk.hears.all.contains("price/milk") }
+    r.advance(secs(5))
+    assert all_settled(r)
+    r.close()
+}
+
+test "topic: whoever goes or comes back is known without any help" {
+    let r = lab(400)
+    let .Some(t) = trio(r) else { assert false; return }
+    let a = listens(r, "a", t.a, ["bread"])
+    let _ = listens(r, "b", t.b, ["bread"])
+    r.settle()
+    let _ = r.me().tell(a, Um.Heard(.End))
+    r.settle()
+    let .Some(x) = wall_of(r, "n3") else { assert false; return }
+    for f in x.friends { assert f.talk.hears.all.contains("price/bread") == (f.name == "n2") }
+    kill(r, t.nodes[1])
+    r.advance(secs(20))
+    let .Some(y) = wall_of(r, "n3") else { assert false; return }
+    for f in y.friends { assert f.name == "n1" && f.talk.hears.all.len() == 0 }
+    let again = add(r, settings("n2", 3, 8), t.hub)
+    r.advance(secs(20))
+    let .Some(n) = town_of(r, "n2") else { assert false; return }
+    let _ = listens(r, "c", n, ["bread"])
+    r.settle()
+    assert say_price(r, t.c, "bread", 7) && say_price(r, n, "bread", 8)
+    r.settle()
+    let all = heard_all(r)
+    assert all[1].contains(7) && all[1].contains(8) && all[1].len() == 2
+    r.advance(secs(5))
+    assert all_settled(r)
+    let _ = again
+    r.close()
+}
+
+test "topic: the board fails, and nobody has to subscribe again" {
+    let r = lab(256)
+    let .Some(t) = trio(r) else { assert false; return }
+    let _ = listens(r, "a", t.a, ["bread"])
+    let b = listens(r, "b", t.b, ["bread"])
+    r.settle()
+    for x in [t.a.board, t.b.board, t.c.board] { assert r.me().tell(x.widen<Say<Um>, Um>(), Um.Trip).is_ok() }
+    r.advance(secs(1))
+    assert say_price(r, t.c, "bread", 1) && say_price(r, t.a, "bread", 2)
+    r.settle()
+    let all = heard_all(r)
+    assert all[0].len() == 2 && all[1].len() == 2
+    // It still hears when somebody ends.
+    let _ = r.me().tell(b, Um.Heard(.End))
+    r.settle()
+    let .Some(x) = wall_of(r, "n2") else { assert false; return }
+    assert x.topics.all.len() == 0
+    r.close()
+}

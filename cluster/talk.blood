@@ -1,0 +1,115 @@
+/// How two boards tell each other what their subscribers want to hear. This only calculates, so that a model and
+/// random courses can check it: no clock, no actor and no network.
+///
+/// Each side writes a **book** for the other one, page after page. A new book begins with everything, and each
+/// further page says what has changed. Whoever misses a page asks for a new book. Pages can get lost, but they never
+/// overtake each other, because all of them take one way.
+namespace kvasir.cluster
+
+@derive(Eq, Hash, Show)
+struct Talk {
+    /// What we tell. `due` is not on any page yet: `true` for a topic that somebody wants to hear from now on.
+    book: u64, page: u64 = 0, due: Table<str, bool>,
+    /// The last page that the other side has read, and for how many beats nothing has come. After `patience` of them we ask.
+    read: u64 = 0, silence: u64 = 0, patience: u64 = PATIENT,
+    /// How many beats old the book is. The other side has asked, but maybe before it got this one.
+    age: u64 = 0, doubt: bool = false,
+    /// What the other side tells.
+    their_book: u64 = 0, their_page: u64 = 0, hears: Table<str, bool>,
+    /// Whether we have to say how far we have read, whether we miss something, and whether we have said so.
+    owes: bool = false, asks: bool = true, asked: bool = false,
+}
+const PATIENT: u64 = 2
+const MOST_PATIENT: u64 = 32
+/// A page is full when its topics have so many bytes.
+const SHEET: u64 = 50_000
+
+/// `book` is a number that was never used before, not even by an earlier life of this program, and not 0.
+fn talk_new(book: u64, topics: [str]) -> Talk {
+    let t = Talk { book, due: table_new(), hears: table_new() }
+    for x in topics { t.due.all.insert(x.clone(), true) }
+    t
+}
+/// Begins again with everything.
+fn Talk.restart(mut t: Talk, book: u64, topics: [str]) {
+    t.book = book
+    t.page = 0
+    t.read = 0
+    t.age = 0
+    t.doubt = false
+    t.silence = 0
+    t.due = table_new()
+    for x in topics { t.due.all.insert(x.clone(), true) }
+}
+/// The first subscriber of a topic has come, or the last one has gone.
+fn Talk.change(mut t: Talk, topic: str, begins: bool) { t.due.all.insert(topic.clone(), begins) }
+
+/// Whether there is something to say now.
+fn Talk.has_news(t: Talk) -> bool { t.due.all.len() > 0 || t.page == 0 || t.asks && !t.asked }
+/// Whether both sides know everything, as far as this one can tell.
+fn Talk.is_settled(t: Talk) -> bool { t.due.all.len() == 0 && t.page > 0 && t.read == t.page && !t.owes && !t.asks && !t.doubt }
+
+/// What to send now. It counts as sent when `sent` is called with it.
+fn Talk.write(t: Talk, nags: bool) -> Roll {
+    let r = Roll { book: t.book, page: t.page, read_book: t.their_book, read_page: t.their_page, asks: t.asks, nags }
+    if t.due.all.len() == 0 && t.page > 0 { return r }
+    r.page += 1
+    r.is_page = true
+    let size: u64 = 0
+    for i in 0..t.due.all.len() {
+        let topic = t.due.all.keys_view()[i]
+        size += topic.len() + 4
+        if i > 0 && size > SHEET { break }
+        if t.due.all.values_view()[i] { r.begins.push(topic.clone()) } else { r.ends.push(topic.clone()) }
+    }
+    r
+}
+fn Talk.sent(mut t: Talk, r: Roll) {
+    for x in r.begins { let _ = t.due.all.remove(x) }
+    for x in r.ends { let _ = t.due.all.remove(x) }
+    t.page = r.page
+    t.owes = false
+    if t.asks { t.asked = true }
+}
+
+/// What the other side has said. `true` if it needs a new book, which is then begun with `restart`.
+fn Talk.hear(mut t: Talk, r: Roll) -> bool {
+    if r.is_page && r.page == 1 && r.book != t.their_book {
+        t.their_book = r.book
+        t.their_page = 0
+        t.hears = table_new()
+    }
+    if r.book != t.their_book || r.page > t.their_page + (if r.is_page { 1 } else { 0 }) { t.asks = true }
+    else {
+        t.asks = false
+        t.asked = false
+        if r.is_page {
+            if r.page > t.their_page {
+                t.their_page = r.page
+                for x in r.begins { t.hears.all.insert(x.clone(), true) }
+                for x in r.ends { let _ = t.hears.all.remove(x) }
+            }
+            t.owes = true
+        }
+        if r.nags { t.owes = true }
+    }
+    if r.read_book == t.book && r.read_page > t.read { t.read = r.read_page; t.silence = 0; t.patience = PATIENT }
+    if !r.asks || (r.read_book == t.book && r.read_page >= t.page) { return false }
+    // A young book may still be on its way.
+    if t.age > 0 { return true }
+    t.doubt = true
+    false
+}
+/// Once in a while. Says whether to send something in any case, whether to nag, and whether a new book is needed.
+fn Talk.beat(mut t: Talk) -> (bool, bool, bool) {
+    let again = t.doubt && t.read < t.page
+    t.doubt = false
+    t.age += 1
+    let nags = false
+    if t.read < t.page || t.asks {
+        t.silence += 1
+        // Somebody with an older version never answers.
+        if t.silence >= t.patience { t.silence = 0; t.patience = std.num.min(t.patience * 2, MOST_PATIENT); nags = true }
+    }
+    (t.owes || nags, nags, again)
+}
