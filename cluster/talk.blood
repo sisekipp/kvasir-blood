@@ -81,6 +81,7 @@ fn Talk.hear(mut t: Talk, r: Roll) -> bool {
     }
     if r.book != t.their_book || r.page > t.their_page + (if r.is_page { 1 } else { 0 }) { t.asks = true }
     else {
+        if t.asks { t.silence = 0; t.patience = PATIENT }
         t.asks = false
         t.asked = false
         if r.is_page {
@@ -94,6 +95,12 @@ fn Talk.hear(mut t: Talk, r: Roll) -> bool {
         if r.nags { t.owes = true }
     }
     if r.read_book == t.book && r.read_page > t.read { t.read = r.read_page; t.silence = 0; t.patience = PATIENT }
+    if r.read_book != t.book && r.read_book != 0 {
+        // It has read another book. Maybe ours is still on its way, or something from an old connection came late and
+        // has brought the other side back to an old book.
+        t.read = 0
+        return t.age > 1
+    }
     if !r.asks || (r.read_book == t.book && r.read_page >= t.page) { return false }
     // A young book may still be on its way.
     if t.age > 0 { return true }

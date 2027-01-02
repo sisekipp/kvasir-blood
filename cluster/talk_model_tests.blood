@@ -1,0 +1,133 @@
+/// Two boards that tell each other what they want to hear, over a connection that can break at any moment. The
+/// model runs the code of `Talk` itself, and `verify` tries every order of what happens around it.
+namespace kvasir.cluster
+
+/// One board. `on` is the connection that it knows, and `wants` what its subscribers want to hear.
+@derive(Eq, Hash, Show) struct Herald { wants: Vec<str> = [], talk: Talk, on: u64 = 1 }
+/// A page on its way to board `to`, on this connection.
+impl std.Hash for Roll { fn hash(r: Self) -> u64 { r.encode().hash() } }
+@derive(Eq, Hash, Show) struct Poster { to: u64, on: u64, roll: Roll }
+@derive(Eq, Hash, Show) struct Market { two: Vec<Herald>, air: Vec<Poster> = [], on: u64 = 1, books: u64, changes: u8 = 0, beats: u8 = 0, lost: u8 = 0 }
+@derive(Copy, Eq, Hash, Show) enum Turn { Change(u64, u64), Arrives(u64), Vanishes(u64), Breaks, Meets(u64), Beat(u64) }
+/// The mistakes that are planted.
+@derive(Copy, Eq) enum Slip { None, NoNumber, TrustsOldBook, IgnoresGap, NoAnswer, NeverNags }
+@derive(Copy) struct Trade { topics: u64 = 1, changes: u8 = 2, breaks: u64 = 1, beats: u8 = 2, lost: u8 = 0, slip: Slip = Slip.None }
+const GOODS: [str; 2] = ["a/1", "a/2"]
+
+fn Market.book(mut w: Market) -> u64 { w.books += 1; w.books }
+/// What the actor does after every message.
+fn Market.speak(mut w: Market, i: u64, must: bool, nags: bool, slip: Slip) {
+    let now = must
+    while now || w.two[i].talk.has_news() {
+        now = false
+        let r = w.two[i].talk.write(nags)
+        w.two[i].talk.sent(r)
+        // The other side cannot see that this page is a new one.
+        if slip == .NoNumber && r.is_page && r.page > 1 { r.is_page = false; r.page -= 1; w.two[i].talk.page -= 1 }
+        if w.two[i].on == w.on { w.air.push(Poster { to: 1 - i, on: w.on, roll: move r }) }
+    }
+}
+fn Market.again(mut w: Market, i: u64) { let n = w.book(); let all = w.two[i].wants.clone(); w.two[i].talk.restart(n, all) }
+fn Market.arrives(mut w: Market, k: u64, slip: Slip) {
+    let .Some(x) = (try w.air.remove(k)).ok() else { return }
+    let i = x.to
+    let r = x.roll.clone()
+    if slip == .IgnoresGap && r.is_page && r.book == w.two[i].talk.their_book && r.page > w.two[i].talk.their_page { w.two[i].talk.their_page = r.page - 1 }
+    if slip == .TrustsOldBook && r.read_book != w.two[i].talk.book { r.read_book = 0 }
+    if w.two[i].talk.hear(r) { w.again(i) }
+    if slip == .NoAnswer { w.two[i].talk.owes = false }
+    w.speak(i, false, false, slip)
+}
+fn Market.meets(mut w: Market, i: u64, slip: Slip) {
+    w.two[i].on = w.on
+    let n = w.book()
+    w.two[i].talk = talk_new(n, w.two[i].wants)
+    w.speak(i, false, false, slip)
+}
+fn Market.beat(mut w: Market, i: u64, slip: Slip) {
+    let (must, nags, again) = w.two[i].talk.beat()
+    if again { w.again(i) }
+    if slip == .NeverNags && nags { return }
+    w.speak(i, must, nags, slip)
+}
+/// From now on nothing breaks any more. Says what is wrong after a while, if anything is.
+fn Market.rest(w: Market, slip: Slip) -> Option<str> {
+    let x = w.clone()
+    for i in 0..2 { if x.two[i].on != x.on { x.meets(i, slip) } }
+    for _ in 0..80 {
+        let n: u64 = 0
+        while x.air.len() > 0 { x.arrives(0, slip); n += 1; if n > 200 { return .Some("they never stop") } }
+        let idle = true
+        // An actor without a timer does nothing.
+        for i in 0..2 { if !x.two[i].talk.is_settled() { idle = false; x.beat(i, slip) } }
+        if idle {
+            for i in 0..2 {
+                if x.two[i].wants.len() != x.two[1 - i].talk.hears.all.len() { return .Some("one does not know what the other one wants") }
+                for g in x.two[i].wants { if !x.two[1 - i].talk.hears.all.contains(g) { return .Some("one does not know what the other one wants") } }
+            }
+            return .None
+        }
+    }
+    .Some("they do not come to rest")
+}
+impl verify.Named<Turn> for Trade { fn action_name(_m: Self, a: Turn) -> str { "$a" } }
+impl verify.Model<Market, Turn> for Trade {
+    fn init(m: Self, mut out: Vec<Market>) {
+        let w = Market { two: [Herald { talk: talk_new(1, []) }, Herald { talk: talk_new(2, []) }], books: 2 }
+        w.speak(0, false, false, m.slip)
+        w.speak(1, false, false, m.slip)
+        out.push(move w)
+    }
+    fn actions(m: Self, w: Market, mut out: Vec<Turn>) {
+        if w.on <= m.breaks { out.push(.Breaks) }
+        for i in 0..2 {
+            if w.changes < m.changes { for t in 0..m.topics { out.push(.Change(i, t)) } }
+            if w.two[i].on != w.on { out.push(.Meets(i)) }
+            if w.beats < m.beats && !w.two[i].talk.is_settled() { out.push(.Beat(i)) }
+        }
+        for k in 0..w.air.len() {
+            // On one connection nothing overtakes anything.
+            let first = true
+            for j in 0..k { if w.air[j].to == w.air[k].to && w.air[j].on == w.air[k].on { first = false } }
+            if first { out.push(.Arrives(k)) }
+            // A mailbox can be full, and a connection that has ended delivers only a part.
+            if w.air[k].on != w.on || w.lost < m.lost { out.push(.Vanishes(k)) }
+        }
+    }
+    fn step(m: Self, old: Market, a: Turn) -> Option<Market> {
+        let w = old.clone()
+        match a {
+            .Change(i, t) => {
+                w.changes += 1
+                let g = GOODS[t]
+                let begins = !w.two[i].wants.contains(g)
+                if begins { w.two[i].wants.push(g.clone()) } else { w.two[i].wants.retain { x => x != g } }
+                w.two[i].talk.change(g, begins)
+                w.speak(i, false, false, m.slip)
+            }
+            .Arrives(k) => w.arrives(k, m.slip)
+            .Vanishes(k) => { if w.air[k].on == w.on { w.lost += 1 }; let _ = try w.air.remove(k) }
+            .Breaks => w.on += 1
+            .Meets(i) => w.meets(i, m.slip)
+            .Beat(i) => { w.beats += 1; w.beat(i, m.slip) }
+        }
+        .Some(move w)
+    }
+    fn check(m: Self, w: Market, mut broken: Vec<verify.FailureId>) { if w.rest(m.slip) is .Some(x) { broken.push(verify.FailureId.invariant("topics", .Custom(x))) } }
+}
+fn trade(m: Trade) -> verify.Spec<Trade, Market, Turn, verify.Exact<Trade, Market>> { verify.spec<Trade, Market, Turn>(m) }
+fn proves(m: Trade, least: u64) needs { std.test.Asserts } {
+    let n = trade(m).explore(.{ name: "topics", max_states: .Some(3_000_000) }).states_len()
+    if n < least { std.test.fail_msg("only $n") }
+}
+test "topic model: in the end both know what the other one wants, whenever the connection breaks" { proves(Trade {}, 500_000) }
+test "topic model: and whatever gets lost" { proves(Trade { breaks: 0, lost: 2, changes: 3 }, 100_000) }
+test "topic model: and with two connections and two topics" { proves(Trade { breaks: 2, topics: 2, beats: 1, changes: 1 }, 1_000_000) }
+test "topic model: every planted mistake is found" {
+    let all: Vec<verify.BreakVerdict> = []
+    for (name, b) in [("a change without a number", Slip.NoNumber), ("nobody notices that an old list has come back", .TrustsOldBook), ("nobody notices a gap", .IgnoresGap), ("nobody says what has been read", .NoAnswer), ("nobody asks again", .NeverNags)] {
+        let m = if b == .TrustsOldBook { Trade { slip: b } } else { Trade { topics: 2, breaks: 0, lost: 1, slip: b } }
+        all.push(verify.breaks(name, trade(m).try_explore(.{ name: "topics", max_states: .Some(3_000_000) }).verdict, .{}))
+    }
+    verify.assert_all_break(all)
+}
